@@ -10,7 +10,14 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+#if !defined(MESFLOW_COMPILE_ONLY_UNVERIFIED_PRODUCT)
+#error "The JC4827 full-app profile is compile-only and must be explicitly marked as such"
+#endif
+#include <Arduino_GFX_Library.h>
+#else
 #include <Adafruit_ILI9341.h>
+#endif
 #include <WebServer.h>
 #include <stdarg.h>
 #include <DNSServer.h>
@@ -36,6 +43,14 @@
 #include "mesflow_device_identity.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_vietnamese_font.h"
+
+#if defined(MESFLOW_COMPILE_ONLY_UNVERIFIED_PRODUCT)
+#define MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS 0
+#define MESFLOW_JC_LAYOUT_ACCEPTED 0
+#else
+#define MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS 1
+#define MESFLOW_JC_LAYOUT_ACCEPTED 1
+#endif
 
 #ifndef MESFLOW_UI_SCREENSHOT
 #define MESFLOW_UI_SCREENSHOT 1
@@ -101,7 +116,11 @@ char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
 #define FW_VERSION "5.6.17"
 #define FW_BUILD "20261128.0007"
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+#define HW_MODEL "JC4827W543-COMPILE-ONLY"
+#else
 #define HW_MODEL "ES3C28P"
+#endif
 static const char* USB_PROVISION_PROTOCOL = "MESFLOW-KIOSK-USB-ENROLLMENT-V1";
 const char* APP_VERSION  = "ESP32-KIOSK-5.6.17-KIMEX-INTEGRATED";
 // Hardware profile + build id are injected per profile by
@@ -114,7 +133,11 @@ const char* APP_VERSION  = "ESP32-KIOSK-5.6.17-KIMEX-INTEGRATED";
 #endif
 #endif
 #ifndef MESFLOW_HW_PROFILE
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+#define MESFLOW_HW_PROFILE "jc4827w543-nv3041a-qspi-test-only"
+#else
 #define MESFLOW_HW_PROFILE ""
+#endif
 #endif
 #ifndef MESFLOW_BUILD_ID
 #define MESFLOW_BUILD_ID FW_BUILD
@@ -187,7 +210,19 @@ constexpr uint32_t WIFI_SETUP_HOLD_MS = 10000;
 constexpr uint32_t WIFI_SETUP_BOOT_VERIFY_MS = 1500;
 constexpr uint32_t FINISH_SUCCESS_HOLD_MS = 20000; // Confirm worker, operation, and quantity
 
-// -------------------- LCD PINS -------------------------------
+// -------------------- Display and board profile ----------------
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+#define MESFLOW_JC_DISPLAY_CS 45
+#define MESFLOW_JC_DISPLAY_SCK 47
+#define MESFLOW_JC_DISPLAY_D0 21
+#define MESFLOW_JC_DISPLAY_D1 48
+#define MESFLOW_JC_DISPLAY_D2 40
+#define MESFLOW_JC_DISPLAY_D3 39
+#define MESFLOW_JC_DISPLAY_BL 1
+#define MESFLOW_JC_LCD_WIDTH 480
+#define MESFLOW_JC_LCD_HEIGHT 272
+#define TFT_BL MESFLOW_JC_DISPLAY_BL
+#else
 #define TFT_MISO 13
 #define TFT_MOSI 11
 #define TFT_SCLK 12
@@ -195,6 +230,7 @@ constexpr uint32_t FINISH_SUCCESS_HOLD_MS = 20000; // Confirm worker, operation,
 #define TFT_DC   46
 #define TFT_RST  -1
 #define TFT_BL   45
+#endif
 
 // UART scanner connector P2 on ES3C28P / ES3N28P.
 // Wiring verified by standalone scanner test:
@@ -225,7 +261,13 @@ HardwareSerial ScannerSerial(1);
 // stores that baud in NVS (mesflow_cfg/scan_baud).
 static const uint32_t SCANNER_BAUD_CANDIDATES[] = {115200, 9600, 57600, 38400, 19200};
 static bool scannerBaudConfirmed = false;
-static void reattachScanner(uint32_t b){scannerBaud=b;ScannerSerial.end();ScannerSerial.begin(scannerBaud,SERIAL_8N1,44,-1);while(ScannerSerial.available()>0)ScannerSerial.read();}
+static void reattachScanner(uint32_t b){
+#if MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  scannerBaud=b;ScannerSerial.end();ScannerSerial.begin(scannerBaud,SERIAL_8N1,SCANNER_RX_PIN,-1);while(ScannerSerial.available()>0)ScannerSerial.read();
+#else
+  (void)b;
+#endif
+}
 void noteScannerFrameGarbage(){
   if(scannerBaudConfirmed)return;
   const size_t n=sizeof(SCANNER_BAUD_CANDIDATES)/sizeof(SCANNER_BAUD_CANDIDATES[0]);
@@ -242,12 +284,17 @@ void noteScannerFrameValid(){
   p.end();
 }
 String applyScannerBaudCommand(const String& arg){
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  (void)arg;
+  return "scanner-baud: DISABLED; scanner wiring is unverified in compile-only profile\n";
+#else
   const uint32_t b=(uint32_t)arg.toInt();
   if(!validScannerBaud(b))return "scanner-baud: gia tri khong hop le (1200/2400/4800/9600/19200/38400/57600/115200)\n";
   Preferences p;p.begin("mesflow_cfg",false);p.putUInt("scan_baud",b);p.end();
   reattachScanner(b);scannerBaudConfirmed=false;
   Serial.printf("[SCANNER] baud=%lu (luu NVS)\n",(unsigned long)scannerBaud);
   return String("scanner-baud => ")+String(scannerBaud)+" (da luu, ap dung ngay)\n";
+#endif
 }
 static uint8_t scannerFrame[SCANNER_FRAME_MAX] = {0};
 static size_t scannerFrameLength = 0;
@@ -283,7 +330,9 @@ static uint32_t scannerLastByteAt = 0;
 static uint32_t scannerByteCount = 0;
 static uint32_t scannerFrameCount = 0;
 
-// Capacitive touch (FT6336G capacitive touch, I2C address 0x38)
+// Capacitive touch (FT6336G capacitive touch, I2C address 0x38). These pins
+// remain the verified legacy profile only; the JC compile-only target never
+// configures or scans this bus until its peripheral wiring is evidenced.
 #define TOUCH_SDA 16
 #define TOUCH_SCL 15
 #define TOUCH_RST 18
@@ -351,6 +400,82 @@ int16_t maintenancePendingOverride = -1;
 
 static uint16_t* uiShadowFramebuffer = nullptr;
 
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+// Adafruit_GFX-compatible drawing facade. Shared UI code retains its existing
+// API while NV3041A QSPI owns only the documented JC display pins. The
+// compile-only profile does not imply acceptable runtime speed or layout.
+class MesflowDisplay : public Adafruit_GFX {
+public:
+  explicit MesflowDisplay(Arduino_GFX* panel)
+      : Adafruit_GFX(MESFLOW_JC_LCD_WIDTH, MESFLOW_JC_LCD_HEIGHT), panel_(panel) {}
+
+  bool begin(int32_t speed) { return panel_->begin(speed); }
+  void setRotation(uint8_t rotation) override {
+    panel_->setRotation(rotation);
+    Adafruit_GFX::setRotation(rotation);
+  }
+  void invertDisplay(bool invert) override { panel_->invertDisplay(invert); }
+  void drawPixel(int16_t x, int16_t y, uint16_t color) override {
+    panel_->drawPixel(x, y, color);
+    mirrorPixel(x, y, color);
+  }
+  void writePixel(int16_t x, int16_t y, uint16_t color) override {
+    panel_->writePixel(x, y, color);
+    mirrorPixel(x, y, color);
+  }
+  void writeFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color) override {
+    panel_->writeFastHLine(x, y, w, color); mirrorRect(x, y, w, 1, color);
+  }
+  void writeFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color) override {
+    panel_->writeFastVLine(x, y, h, color); mirrorRect(x, y, 1, h, color);
+  }
+  void writeFillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) override {
+    panel_->writeFillRect(x, y, w, h, color); mirrorRect(x, y, w, h, color);
+  }
+  void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color) override {
+    panel_->drawFastHLine(x, y, w, color); mirrorRect(x, y, w, 1, color);
+  }
+  void drawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color) override {
+    panel_->drawFastVLine(x, y, h, color); mirrorRect(x, y, 1, h, color);
+  }
+  void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) override {
+    panel_->fillRect(x, y, w, h, color); mirrorRect(x, y, w, h, color);
+  }
+  void fillScreen(uint16_t color) override {
+    panel_->fillScreen(color); mirrorRect(0, 0, 240, 320, color);
+  }
+  void drawLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t color) override {
+    panel_->drawLine(x0, y0, x1, y1, color);
+  }
+  void drawRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) override {
+    panel_->drawRect(x, y, w, h, color);
+  }
+
+private:
+  Arduino_GFX* panel_;
+  static void mirrorPixel(int16_t x, int16_t y, uint16_t color) {
+#if MESFLOW_UI_SCREENSHOT
+    if (uiShadowFramebuffer && x >= 0 && x < 240 && y >= 0 && y < 320)
+      uiShadowFramebuffer[y * 240 + x] = color;
+#endif
+  }
+  static void mirrorRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+#if MESFLOW_UI_SCREENSHOT
+    if (!uiShadowFramebuffer || w <= 0 || h <= 0) return;
+    const int16_t x0 = max<int16_t>(0, x), y0 = max<int16_t>(0, y);
+    const int16_t x1 = min<int16_t>(240, x + w), y1 = min<int16_t>(320, y + h);
+    for (int16_t yy = y0; yy < y1; ++yy)
+      for (int16_t xx = x0; xx < x1; ++xx) uiShadowFramebuffer[yy * 240 + xx] = color;
+#endif
+  }
+};
+
+Arduino_ESP32QSPI jcDisplayBus(MESFLOW_JC_DISPLAY_CS, MESFLOW_JC_DISPLAY_SCK,
+                              MESFLOW_JC_DISPLAY_D0, MESFLOW_JC_DISPLAY_D1,
+                              MESFLOW_JC_DISPLAY_D2, MESFLOW_JC_DISPLAY_D3);
+Arduino_NV3041A jcDisplayPanel(&jcDisplayBus, GFX_NOT_DEFINED, 0, true);
+MesflowDisplay tft(&jcDisplayPanel);
+#else
 class MesflowDisplay : public Adafruit_ILI9341 {
 public:
   MesflowDisplay(SPIClass* spi, int8_t dc, int8_t cs, int8_t rst)
@@ -385,6 +510,7 @@ private:
 
 SPIClass lcdSPI(FSPI);
 MesflowDisplay tft(&lcdSPI, TFT_DC, TFT_CS, TFT_RST);
+#endif
 Preferences prefs;
 
 // Web Device Manager telemetry (technical data is shown only on the web console).
@@ -2897,6 +3023,12 @@ static String executeRemoteCommand(String line, bool& delayedReboot, bool& openS
   String cmd = line;
   cmd.toLowerCase();
   remoteLogf("WEB command: %s", cmd.c_str());
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  if (cmd.startsWith("keypad") || cmd.startsWith("test-keypad") || cmd.startsWith("calibrate-keypad"))
+    return "Keypad DISABLED: JC peripheral wiring is unverified.\n";
+  if (cmd == "touch-test" || cmd == "touch")
+    return "Touch DISABLED: JC peripheral wiring is unverified.\n";
+#endif
 
   if (cmd == "help" || cmd == "?") return remoteHelpText();
   if (cmd == "status" || cmd == "diag") return buildRemoteStatusText();
@@ -3598,6 +3730,10 @@ void drawAnimatedHeader(const char* base, uint8_t frame, uint16_t color = C_TEXT
 }
 
 bool touchReadRegister(uint8_t reg, uint8_t* data, size_t len) {
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  (void)reg; (void)data; (void)len;
+  return false;
+#else
   touchWire.beginTransmission(TOUCH_ADDR);
   touchWire.write(reg);
   if (touchWire.endTransmission(false) != 0) return false;
@@ -3605,9 +3741,15 @@ bool touchReadRegister(uint8_t reg, uint8_t* data, size_t len) {
   if (got != len) { while (touchWire.available()) touchWire.read(); return false; }
   for (size_t i = 0; i < len; ++i) data[i] = touchWire.read();
   return true;
+#endif
 }
 
 bool initTouch() {
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  touchAvailable = false;
+  Serial.println("[TOUCH] DISABLED: JC compile-only profile has no verified touch wiring.");
+  return false;
+#else
   pinMode(TOUCH_RST, OUTPUT);
   pinMode(TOUCH_INT, INPUT_PULLUP);
 
@@ -3652,6 +3794,7 @@ bool initTouch() {
     remoteLogf("TOUCH FT6336G NOT FOUND addr=0x%02X", TOUCH_ADDR);
   }
   return touchAvailable;
+#endif
 }
 
 bool readTouchPoint(uint16_t& x, uint16_t& y) {
@@ -4275,6 +4418,9 @@ static void putLe32(uint8_t* out, uint32_t value) {
 // Reads the actual ILI9341 display RAM (RAMRD 0x2E) and converts its 18-bit
 // RGB response directly to one BGR888 BMP row. No full-screen framebuffer.
 static void readLcdBmpRow(uint16_t y, uint8_t* bgr) {
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+  (void)y; (void)bgr;
+#else
   tft.setAddrWindow(0, y, SW, 1);
   tft.startWrite();
   tft.writeCommand(0x2E);
@@ -4284,6 +4430,7 @@ static void readLcdBmpRow(uint16_t y, uint8_t* bgr) {
     bgr[x * 3] = b; bgr[x * 3 + 1] = g; bgr[x * 3 + 2] = r;
   }
   tft.endWrite();
+#endif
 }
 
 static void readShadowBmpRow(uint16_t y, uint8_t* bgr) {
@@ -4298,6 +4445,10 @@ static void readShadowBmpRow(uint16_t y, uint8_t* bgr) {
 
 static void handleDebugScreenshot() {
   if (!debugAccessAllowed()) { provisionWeb.send(403, "text/plain", "Forbidden"); return; }
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+  provisionWeb.send(501, "text/plain", "LCD screenshot readback is unavailable in JC compile-only profile");
+  return;
+#else
   constexpr uint32_t rowBytes = SW * 3U;
   constexpr uint32_t imageBytes = rowBytes * SH;
   constexpr uint32_t fileBytes = 54U + imageBytes;
@@ -4319,6 +4470,7 @@ static void handleDebugScreenshot() {
     if ((y & 15) == 0) delay(0);
   }
   if (!uiShadowFramebuffer) tft.setSPISpeed(20000000);
+#endif
 }
 
 static void handleDebugUiState() {
@@ -6261,6 +6413,11 @@ static bool kioskSleepBusy(bool allowQueuedTelemetry = false) {
          keypadTestActive || keypadCalibrationRequested || keypadCalibrationInProgress || recoveryMenuActive || enrollmentPending;
 }
 static bool startKioskSleep(uint32_t seconds, bool allowQueuedTelemetry = false) {
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  (void)seconds; (void)allowQueuedTelemetry;
+  Serial.println("[KIOSK SLEEP] DISABLED: no verified JC backlight/sleep policy in compile-only profile.");
+  return false;
+#else
   if (!seconds || kioskSleepBusy(allowQueuedTelemetry)) {
     Serial.printf("[KIOSK SLEEP] REFUSED ui=%s pending=%d offline=%u action=%u worker=%d op=%d session=%d open=%u frame=%u ota=%d checking=%d available=%d maint=%d setup=%d diag=%d calibration=%d recovery=%d enroll=%d\n", stateName(uiState), int(hasPendingTransaction()), unsigned(countPendingOfflineEvents()), unsigned(actionQueueCount()), int(rt.hasWorker), int(rt.hasOperation), rt.activeSessionId, unsigned(openOpCount), unsigned(scannerFrameLength), int(otaInstallInProgress), int(otaCheckTaskRunning), int(otaAvailableSince!=0), int(maintenanceMode), int(setupPortalActive), int(keypadTestActive), int(keypadCalibrationRequested||keypadCalibrationInProgress), int(recoveryMenuActive), int(enrollmentPending));
     return false;
@@ -6274,6 +6431,7 @@ static bool startKioskSleep(uint32_t seconds, bool allowQueuedTelemetry = false)
   Serial.printf("[KIOSK SLEEP] START seconds=%lu scanner_power=UNCHANGED\n",(unsigned long)seconds);
   Serial.flush(); digitalWrite(TFT_BL, LOW); delay(100); esp_deep_sleep_start();
   digitalWrite(TFT_BL, HIGH); portENTER_CRITICAL(&otaSleepMux); otaSleepGate.endSleep(); portEXIT_CRITICAL(&otaSleepMux); Serial.println("[KIOSK SLEEP] ERROR RETURNED"); return false;
+#endif
 }
 static void serviceKioskSleep() {
   if (!kioskSleep.enabled || millis()<120000UL || kioskSleepBusy() ||
@@ -6478,6 +6636,10 @@ static bool scannerProbeProfileSupported() {
 }
 
 static void runScannerProbe() {
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  Serial.println("[SCANNER PROBE] DISABLED: compile-only profile has no verified scanner/UART pin map.");
+  return;
+#else
   const bool idle = uiState == UiState::READY || uiState == UiState::OFFLINE;
   const mfmt::ScannerProbeInputs in{
       maintenanceMode,
@@ -6536,12 +6698,23 @@ static void runScannerProbe() {
                 static_cast<unsigned long>(minimumPulseUs == UINT32_MAX ? 0 : minimumPulseUs),
                 static_cast<unsigned long>(estimatedBaud), static_cast<unsigned long>(scannerBaud),
                 static_cast<unsigned long>(probeBytes));
+#endif
 }
 
 static bool handleConsoleCommand(String line) {
   line.trim();
   String cmd = line;
   cmd.toLowerCase();
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  if (cmd.startsWith("keypad") || cmd.startsWith("calibrate-keypad")) {
+    Serial.println("[KEYPAD] DISABLED: JC peripheral wiring is unverified.");
+    return true;
+  }
+  if (cmd == "touch-test" || cmd == "touch") {
+    Serial.println("[TOUCH] DISABLED: JC peripheral wiring is unverified.");
+    return true;
+  }
+#endif
 
   if (cmd == "help" || cmd == "?") { consolePrintHelp(); return true; }
   if (cmd == "status") { consolePrintStatus(); return true; }
@@ -7437,6 +7610,13 @@ static char keypadPairToKey(uint8_t pair) {
 }
 
 bool initKeypad() {
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  keypadAvailable = false;
+  keypadMappingReady = false;
+  keypadAddress = 0;
+  Serial.println("[KEYPAD] DISABLED: JC compile-only profile has no verified keypad/I2C wiring.");
+  return false;
+#else
   keypadAvailable = false;
   keypadMappingReady = false;
   keypadAddress = 0;
@@ -7468,6 +7648,7 @@ bool initKeypad() {
                 TOUCH_SDA, TOUCH_SCL);
   Serial.println("[KEYPAD MAP] 0..9=nhap so, #=OK, *=xoa; tai XAC NHAN: 1/#=OK, 2/*=SUA.");
   return keypadMappingReady;
+#endif
 }
 
 
@@ -7872,6 +8053,11 @@ static void markKeypadNeedsCalibration(const char* reason) {
   keypadCalibrationReason = reason;
 }
 static void serviceKeypadPresence() {
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  keypadAvailable = false;
+  keypadMappingReady = false;
+  return;
+#else
   if (!keypadAvailable) {
     if (millis() - keypadLastProbeAt < 3000) return;
     keypadLastProbeAt = millis();
@@ -7899,9 +8085,15 @@ static void serviceKeypadPresence() {
   // Status only (console/heartbeat show NEEDS CALIBRATION). Calibration is
   // started exclusively by an explicit maintenance/serial request.
   if (keypadMappingReady && keypadWantsCalibration && strcmp(keypadCalibrationReason, "UNKNOWN_KEY_PAIR") != 0) keypadWantsCalibration = false;
+#endif
 }
 
 void serviceKeypad() {
+  if (!MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS) {
+    keypadAvailable = false;
+    keypadMappingReady = false;
+    return;
+  }
   serviceKeypadPresence();
   if (keypadTestActive && millis() - keypadTestLastActivity > 10UL * 60UL * 1000UL)
     stopKeypadTestMode();  // Never leave a kiosk in the test view indefinitely.
@@ -8286,6 +8478,31 @@ void maintainConnection() {
 // Arduino setup/loop
 // ============================================================
 void setup() {
+#if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
+  // This target is deliberately non-operational if someone accidentally
+  // loads it. It exercises the full application link, then initializes only
+  // the documented display and halts before NVS, Wi-Fi, auth or MES traffic.
+  Serial.begin(115200);
+  pinMode(MESFLOW_JC_DISPLAY_BL, OUTPUT);
+  digitalWrite(MESFLOW_JC_DISPLAY_BL, LOW);
+  const bool displayStarted = tft.begin(40000000);
+  digitalWrite(MESFLOW_JC_DISPLAY_BL, HIGH);
+  tft.setRotation(LCD_ROTATION);
+  tft.setTextWrap(false);
+  tft.fillScreen(C_BG);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.setTextSize(2);
+  tft.setCursor(12, 24);
+  tft.println("COMPILE ONLY");
+  tft.setTextSize(1);
+  tft.setCursor(12, 58);
+  tft.println("JC4827W543 NV3041A");
+  tft.setCursor(12, 78);
+  tft.println("Peripheral inputs disabled");
+  Serial.printf("[TEST ONLY] display_begin=%s geometry=%dx%d UI_LAYOUT=UNACCEPTED; halted before NVS/WiFi/MES\n",
+                displayStarted ? "OK" : "FAIL", tft.width(), tft.height());
+  while (true) delay(1000);
+#else
   // Capture BEFORE anything else can reset it. This is the one fact that
   // separates "the watchdog below force-rebooted us" (TASK-WDT) from "the
   // supply sagged when the scanner lit up" (BROWNOUT) from "somebody power
@@ -8513,6 +8730,7 @@ void setup() {
     lastHeartbeatAt = millis();
     Serial.println("[READY] Quet the nhan vien.");
   }
+ #endif
 }
 
 void loop() {
