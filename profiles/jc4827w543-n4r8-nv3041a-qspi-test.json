@@ -7,6 +7,8 @@
   "flash_size": "4MB",
   "psram": "8MB-OPI",
   "display": "NV3041A-QSPI-480x272",
+  "layout_status": "UNACCEPTED_COMPILE_ONLY",
+  "logical_ui_geometry": "existing kiosk UI 240x320; no 480x272 reflow or visual acceptance",
   "display_pins": {
     "cs": 45,
     "sck": 47,
@@ -34,7 +36,8 @@
   "scanner_interface": "UNVERIFIED_NOT_CONNECTED",
   "touch_interface": "UNVERIFIED_VARIANT_AND_PINOUT",
   "notes": [
-    "This profile is consumed only by the standalone compile proof. It is not selected by release builders.",
+    "This profile is consumed only by compile-only display and full-app targets. It is not selected by release builders.",
+    "Full-app compile-only setup starts the documented display, shows a test-only marker, then halts before NVS, Wi-Fi, auth, or MES requests. The 240x320 shared UI layout remains unaccepted on the 480x272 panel.",
     "GPIO45 is QSPI CS here but is used as the legacy application deep-sleep backlight pin; do not combine these adapters without a verified board-specific sleep policy.",
     "Public IO PDF maps GPIO44 as U0RXD, which collides with the legacy GM65 RX44 assignment unless UART/debug routing is explicitly resolved.",
     "Public IO PDF lists touch I2C on GPIO8/4; this is a public candidate map only, not verified for this test board revision.",
