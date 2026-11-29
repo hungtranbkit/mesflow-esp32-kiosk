@@ -1,0 +1,44 @@
+{
+  "profile_id": "jc4827w543-n4r8-nv3041a-qspi-test",
+  "status": "TEST_ONLY_UNVERIFIED_PRODUCT",
+  "evidence": "Repository test receipt docs/hardware/JC4827W543_TEST_PROFILE.md and public vendor/library references; not joined to any production kiosk UUID.",
+  "hardware_model": "JC4827W543_TEST_BOARD",
+  "chip": "esp32s3",
+  "flash_size": "4MB",
+  "psram": "8MB-OPI",
+  "display": "NV3041A-QSPI-480x272",
+  "display_pins": {
+    "cs": 45,
+    "sck": 47,
+    "d0": 21,
+    "d1": 48,
+    "d2": 40,
+    "d3": 39,
+    "backlight": 1
+  },
+  "public_io_distribution_candidate": {
+    "touch_scl": 4,
+    "touch_sda": 8,
+    "touch_int": 3,
+    "touch_reset": 38,
+    "uart1_tx": 17,
+    "uart1_rx": 18,
+    "uart0_tx": 43,
+    "uart0_rx": 44
+  },
+  "fqbn": "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=huge_app,PSRAM=opi,CDCOnBoot=cdc",
+  "partition_scheme": "huge_app",
+  "app_slot_size": 3145728,
+  "ota_capable": false,
+  "release_eligible": false,
+  "scanner_interface": "UNVERIFIED_NOT_CONNECTED",
+  "touch_interface": "UNVERIFIED_VARIANT_AND_PINOUT",
+  "notes": [
+    "This profile is consumed only by the standalone compile proof. It is not selected by release builders.",
+    "GPIO45 is QSPI CS here but is used as the legacy application deep-sleep backlight pin; do not combine these adapters without a verified board-specific sleep policy.",
+    "Public IO PDF maps GPIO44 as U0RXD, which collides with the legacy GM65 RX44 assignment unless UART/debug routing is explicitly resolved.",
+    "Public IO PDF lists touch I2C on GPIO8/4; this is a public candidate map only, not verified for this test board revision.",
+    "Do not infer GM65, keypad, touch, or product wiring from USB descriptors or this display-only test receipt.",
+    "huge_app is a single application slot for this 4MB test setting; OTA and rollback capability are not established."
+  ]
+}
