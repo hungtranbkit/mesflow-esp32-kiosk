@@ -63,7 +63,7 @@ char DEVICE_NAME[64] = "Máy 2";
 char DEVICE_UUID[40] = "0f2d2ad3-06d7-417f-a1e7-da3d2457db39";
 char SERVER_BASE[192] = "https://mesflow.net:443";
 mfidentity::DisplayChanges identityDisplayChanges;
-constexpr int C_OK = 1, C_BG = 0, C_TEXT = 2, C_MUTED = 3, C_PANEL_2 = 4;
+constexpr int C_OK = 1, C_BG = 0, C_TEXT = 2, C_MUTED = 3, C_PANEL_2 = 4, C_INFO = 5;
 constexpr int SW = 240, HEADER_H = 36, CLOCK_X = 150, FONT_SECTION = 16, FONT_HEADER = 12;
 enum class TextAlign { LEFT };
 struct Tft {
@@ -72,7 +72,7 @@ struct Tft {
 } tft;
 std::string lcdLabel;
 void drawTextBox(const char*, int, int, int, int, int, int, int, TextAlign, int, bool) {}
-void printText(int, int, const char* text, int, int) { lcdLabel = text; }
+void printText(int, int, const char* text, int, int, bool = false) { lcdLabel = text; }
 void serviceNetworkIndicator(bool) {}
 """
 
@@ -186,6 +186,7 @@ int main() {
                 "static bool adoptServerDisplayNumber(",
             ):
                 code += function(source, signature) + "\n"
+            code += "void drawLastScanHeaderRow() {}\nstatic void drawFirmwareBuildLabel() {}\n"
             code += header + MAIN
         with tempfile.TemporaryDirectory(prefix="esp-display-number-") as tmp:
             unit, exe = Path(tmp) / "main.cpp", Path(tmp) / "test"

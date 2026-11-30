@@ -49,6 +49,7 @@
 #include "mesflow_link_state_policy.h"
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
+#include "mesflow_last_scan_policy.h"
 #include "mesflow_vietnamese_font.h"
 
 #if defined(MESFLOW_COMPILE_ONLY_UNVERIFIED_PRODUCT)
@@ -305,11 +306,35 @@ String applyScannerBaudCommand(const String& arg){
 }
 static uint8_t scannerFrame[SCANNER_FRAME_MAX] = {0};
 static size_t scannerFrameLength = 0;
+static uint32_t scannerFrameObservedBytes = 0;
+static bool scannerFrameOverflow = false;
+static uint32_t scannerLastByteAt = 0;
+static uint32_t scannerByteCount = 0;
+static uint32_t scannerFrameCount = 0;
+static uint32_t scannerSuppressedByteCount = 0;
+struct LastScanState {
+  mfls::Summary summary;
+  mfls::Source source = mfls::Source::UART;
+  mfls::Result result = mfls::Result::NONE;
+  uint32_t count = 0;
+  uint32_t atMs = 0;
+  uint32_t lookupMs = 0;
+  uint32_t elapsedMs = 0;
+  int httpStatus = 0;
+  uint16_t frameBytes = 0;
+};
+static LastScanState lastScan;
+static uint32_t lastScanHeaderSecond = UINT32_MAX;
+static bool scannerDispatchInProgress = false;
+static uint32_t scannerHttpGeneration = 0;
 // This is input suppression only. GM65 TX is wired to ESP RX; there is no
 // verified ESP-to-scanner control wire or power switch on this profile.
 static mfscan::Config scannerRest{true, 22 * 60, 6 * 60};
 static bool scannerSuppressed = false;
 static bool scannerRestClockValid = false;
+void drawReady(uint8_t frame = 0);
+static void drawLastScanHeaderRow();
+static void scannerRestDisplayChanged();
 static void loadScannerRestConfig() {
   Preferences p;
   if (!p.begin("scanner_rest", true)) return;
@@ -325,17 +350,14 @@ static void updateScannerRest() {
   const uint16_t minute = valid ? local.tm_hour * 60 + local.tm_min : 0;
   const bool next = mfscan::suppressed(scannerRest, valid, minute);
   if (next != scannerSuppressed || valid != scannerRestClockValid) {
-    // Discard partial frames both on entering and leaving the window.
-    scannerFrameLength = 0;
-    while (ScannerSerial.available() > 0) ScannerSerial.read();
+    // A partial frame never crosses the business-input boundary. During rest,
+    // readScannerCommands() captures a bounded, masked diagnostic frame only.
+    scannerFrameLength = 0; scannerFrameObservedBytes = 0; scannerFrameOverflow = false;
     scannerSuppressed = next; scannerRestClockValid = valid;
     Serial.printf("[SCANNER WINDOW] input=%s clock=%s (power unchanged)\n", next ? "SUPPRESSED" : "ACTIVE", valid ? "VALID" : "UNAVAILABLE");
+    scannerRestDisplayChanged();
   }
 }
-
-static uint32_t scannerLastByteAt = 0;
-static uint32_t scannerByteCount = 0;
-static uint32_t scannerFrameCount = 0;
 
 // Capacitive touch (FT6336G capacitive touch, I2C address 0x38). These pins
 // remain the verified legacy profile only; the JC compile-only target never
@@ -525,7 +547,7 @@ static uint32_t lastInputAtMs = 0;
 static uint32_t inputEventCount = 0;
 static bool lastInputWasVirtual = false;
 static bool lastInputWasKeypad = false;
-static char lastInputPreview[72] = "";
+static char lastInputPreview[24] = "";  // masked type/code only; never raw QR text
 static uint32_t lastHealthRequestAtMs = 0;
 
 // -------------------- UI -------------------------------------
@@ -3444,11 +3466,15 @@ static String executeRemoteCommand(String line, bool& delayedReboot, bool& openS
     String payload = line.substring(5);
     payload.trim();
     if (!payload.length()) return "Thieu QR/so. Vi du: scan WF|EMP|E001\n";
-    remoteLogf("VIRTUAL SCAN: %s", payload.c_str());
+    const mfls::Summary summary = mfls::summarize(
+        reinterpret_cast<const uint8_t*>(payload.c_str()), payload.length(), SCANNER_FRAME_MAX);
+    remoteLogf("VIRTUAL SCAN source=USB_VIRTUAL kind=%s bytes=%u",
+               mfls::kindName(summary.kind), static_cast<unsigned>(payload.length()));
     lastInputWasVirtual = true;
     lastInputWasKeypad = false;
     handleSerialLine(payload);
-    return "Da gui vao kiosk nhu may quet: " + payload + "\n" + buildRemoteStatusText();
+    return String("Da gui input USB_VIRTUAL (bytes=") + String(payload.length()) +
+           ", type=" + mfls::kindName(summary.kind) + "); payload da an.\n" + buildRemoteStatusText();
   }
   if (cmd == "touch-test" || cmd == "touch") { setUi(UiState::TOUCH_TEST); return "Da mo man hinh test cam ung.\n"; }
   if (cmd.startsWith("scanner-baud")) return cmd.length() > 13 ? applyScannerBaudCommand(cmd.substring(13)) : String("scanner-baud = ") + String(scannerBaud) + "\n";
@@ -3614,6 +3640,24 @@ static void handleDeviceHealthApi() {
   hardware["last_input_age_ms"] = lastInputAtMs == 0 ? 0 : now - lastInputAtMs;
   hardware["input_event_count"] = inputEventCount;
   hardware["last_input_preview"] = lastInputPreview;
+  hardware["scanner_window_enabled"] = scannerRest.enabled;
+  hardware["scanner_suppressed"] = scannerSuppressed;
+  hardware["scanner_clock_valid"] = scannerRestClockValid;
+  hardware["scanner_byte_count"] = scannerByteCount;
+  hardware["scanner_last_byte_age_ms"] = scannerLastByteAt ? now - scannerLastByteAt : 0;
+  hardware["scanner_frame_count"] = scannerFrameCount;
+  hardware["scanner_suppressed_byte_count"] = scannerSuppressedByteCount;
+  hardware["last_scan_kind"] = mfls::kindName(lastScan.summary.kind);
+  hardware["last_scan_source"] = lastScan.count ? mfls::sourceName(lastScan.source) : "NONE";
+  hardware["last_scan_result"] = scannerSuppressed ? "REST_SUPPRESSED" : mfls::resultName(lastScan.result);
+  hardware["last_scan_preview"] = lastScan.count ? lastScan.summary.preview : "";
+  hardware["last_scan_bytes"] = lastScan.frameBytes;
+  hardware["last_scan_count"] = lastScan.count;
+  hardware["last_scan_age_ms"] = lastScan.count ? now - lastScan.atMs : 0;
+  hardware["last_scan_lookup_ms"] = lastScan.lookupMs;
+  hardware["last_scan_elapsed_ms"] = lastScan.elapsedMs;
+  hardware["last_scan_http_status"] = lastScan.httpStatus;
+  hardware["last_scan_frame_error"] = lastScan.result == mfls::Result::FRAME_ERROR;
   hardware["free_heap"] = heapFree;
   hardware["min_free_heap"] = ESP.getMinFreeHeap();
   hardware["largest_free_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
@@ -4390,16 +4434,136 @@ void handleTouch() {
   refreshTouchTestHeader();
 }
 
+static const char* lastScanResultShort(mfls::Result result) {
+  switch (result) {
+    case mfls::Result::LOOKUP: return "DANG TRA CUU";
+    case mfls::Result::SUCCESS: return "HTTP 200";
+    case mfls::Result::NOT_FOUND: return "404 KHONG TIM";
+    case mfls::Result::API_ERROR: return "LOI API";
+    case mfls::Result::REJECTED: return "TU CHOI";
+    case mfls::Result::REST: return "TAM NGHI";
+    case mfls::Result::UNKNOWN: return "QR KHONG NHAN";
+    case mfls::Result::FRAME_ERROR: return "FRAME LOI";
+    case mfls::Result::DUPLICATE: return "QUET LAP";
+    case mfls::Result::SAFE_MODE: return "SAFE MODE";
+    default: return "WAIT";
+  }
+}
+
+static uint16_t lastScanResultColor(mfls::Result result) {
+  if (result == mfls::Result::SUCCESS) return C_OK;
+  if (result == mfls::Result::NOT_FOUND || result == mfls::Result::API_ERROR ||
+      result == mfls::Result::FRAME_ERROR || result == mfls::Result::REJECTED) return C_ERR;
+  if (result == mfls::Result::REST || result == mfls::Result::LOOKUP ||
+      result == mfls::Result::SAFE_MODE) return C_WARN;
+  return C_MUTED;
+}
+
+static const char* lastScanSourceShort(mfls::Source source) {
+  switch (source) {
+    case mfls::Source::UART: return "UART";
+    case mfls::Source::USB_VIRTUAL: return "USB-V";
+    case mfls::Source::USB_SERIAL: return "USB-S";
+    case mfls::Source::KEYPAD: return "KEY";
+  }
+  return "?";
+}
+
+static void drawLastScanHeaderRow() {
+  char preview[16]; safeCopy(preview, sizeof(preview), lastScan.summary.preview);
+  if (strncmp(preview, "EMP ", 4) == 0) memmove(preview + 3, preview + 4, strlen(preview + 4) + 1);
+  else if (strncmp(preview, "OPID ", 5) == 0) {
+    memmove(preview + 2, preview + 5, strlen(preview + 5) + 1);
+    preview[0] = 'I'; preview[1] = 'D';
+  }
+  char row[44];
+  const uint32_t now = millis();
+  const uint32_t ageSeconds = lastScan.count ? (now - lastScan.atMs) / 1000UL : 0;
+  const bool privacyExpired = lastScan.count && ageSeconds >= 60UL;
+  const bool hasPreview = lastScan.count && !privacyExpired;
+  const char* result = scannerSuppressed ? "TAM NGHI QUET" : lastScanResultShort(lastScan.result);
+  if (!lastScan.count) {
+    if (scannerSuppressed)
+      snprintf(row, sizeof(row), "TAM NGHI QUET %02u:%02u-%02u:%02u · CHUA CO FRAME",
+               scannerRest.start / 60, scannerRest.start % 60,
+               scannerRest.end / 60, scannerRest.end % 60);
+    else snprintf(row, sizeof(row), "UART CHUA NHAN MA · %lu BYTE",
+                  static_cast<unsigned long>(scannerByteCount));
+  } else if (hasPreview) {
+    const char* source = lastScanSourceShort(lastScan.source);
+    snprintf(row, sizeof(row), "%s %s %s %uB %lus", source, preview, result,
+             static_cast<unsigned>(lastScan.frameBytes),
+             static_cast<unsigned long>(ageSeconds));
+  } else {
+    snprintf(row, sizeof(row), "%s LAST %uB %s %lus", lastScanSourceShort(lastScan.source),
+             static_cast<unsigned>(lastScan.frameBytes), result,
+             static_cast<unsigned long>(ageSeconds));
+  }
+  tft.fillRect(0, HEADER_H, SW, 15, C_BG);
+  drawTextBox(row, 6, HEADER_H, SW - 12, 15, FONT_HEADER, FONT_HEADER, 1,
+              TextAlign::LEFT, lastScanResultColor(scannerSuppressed ? mfls::Result::REST : lastScan.result), true);
+  lastScanHeaderSecond = now / 1000UL;
+}
+
+static void drawFirmwareBuildLabel() {
+  const char* suffix = strrchr(FW_BUILD_ID, '.');
+  suffix = suffix ? suffix + 1 : FW_BUILD_ID;
+  if (*suffix == 'g') ++suffix;
+  char label[24];
+  snprintf(label, sizeof(label), "%.6s %.7s", FW_VERSION, suffix);
+  // A single 8-pixel line below the clock; the scan strip is below the header.
+  tft.fillRect(136, 28, 83, 8, C_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(C_MUTED, C_BG);
+  tft.setCursor(136, 28);
+  tft.print(label);
+}
+
+static void serviceLastScanDisplay() {
+  const uint32_t second = millis() / 1000UL;
+  if (second != lastScanHeaderSecond) drawLastScanHeaderRow();
+}
+
+static void drawLastScanReadyDetail() {
+  char line[64];
+  if (scannerSuppressed) {
+    drawCenteredTextFit("TẠM NGHỈ QUÉT", SCREEN_LEFT_MARGIN, 204, 216, 24,
+                        FONT_HEADER, FONT_HEADER, 1, C_WARN, true);
+    if (!lastScan.count) snprintf(line, sizeof(line), "UART: 0 BYTE · CHƯA NHẬN MÃ");
+    else if (millis() - lastScan.atMs < 60000UL)
+      snprintf(line, sizeof(line), "%s · %uB · %lus", lastScan.summary.preview,
+               static_cast<unsigned>(lastScan.frameBytes),
+               static_cast<unsigned long>((millis() - lastScan.atMs) / 1000UL));
+    else snprintf(line, sizeof(line), "UART: LAST %u BYTE · MA DA AN",
+                  static_cast<unsigned>(lastScan.frameBytes));
+  } else if (!lastScan.count) {
+    const uint32_t age = scannerLastByteAt ? (millis() - scannerLastByteAt) / 1000UL : 0;
+    if (scannerLastByteAt)
+      snprintf(line, sizeof(line), "UART %lu BYTE · %lus · CHƯA NHẬN MÃ",
+               static_cast<unsigned long>(scannerByteCount), static_cast<unsigned long>(age));
+    else snprintf(line, sizeof(line), "UART: 0 BYTE · CHƯA NHẬN MÃ");
+  } else {
+    snprintf(line, sizeof(line), "%s · %uB · %s · %lus", lastScan.summary.preview,
+             static_cast<unsigned>(lastScan.frameBytes), lastScanResultShort(lastScan.result),
+             static_cast<unsigned long>((millis() - lastScan.atMs) / 1000UL));
+  }
+  drawCenteredTextFit(line, SCREEN_LEFT_MARGIN, 230, 216, 24,
+                      FONT_HEADER, FONT_HEADER, 1, C_MUTED, false);
+}
+
 void drawIndustrialHeader(uint16_t statusColor = C_OK) {
   // One consistent header on every production screen.
   tft.fillRect(0, 0, SW, HEADER_H, C_BG);
   // Use the Vietnamese font and UTF-8 aware fitting for editable names.
   drawTextBox(DEVICE_NAME, 10, 1, CLOCK_X - 16, 21,
               FONT_SECTION, FONT_HEADER, 1, TextAlign::LEFT, C_TEXT, true);
-  char number[11], label[16];
-  mfidentity::formatDisplayNumber(effectiveDisplayNumber(), number);
-  snprintf(label, sizeof(label), "ID %s", number);
-  printText(10, 21, label, FONT_HEADER, C_MUTED);
+  char displayNumber[11], label[20];
+  mfidentity::formatDisplayNumber(effectiveDisplayNumber(), displayNumber);
+  snprintf(label, sizeof(label), "ID %s", displayNumber);
+  tft.fillRect(8, 19, 104, 15, C_BG);
+  printText(10, 19, label, 12, C_INFO, true);
+  drawLastScanHeaderRow();
+  drawFirmwareBuildLabel();
   identityDisplayChanges.drawn();
   // Worker screens expose only signal strength; detailed network state remains
   // in hidden Maintenance and logs.
@@ -4466,7 +4630,7 @@ void drawStatusGlyph(int16_t cx, int16_t cy, uint16_t color, char glyph) {
   printCentered(text, cx, cy - 13, 4, C_HEADER, true);
 }
 
-void drawReady(uint8_t frame = 0) {
+void drawReady(uint8_t frame) {
   (void)frame;
   if (!rt.bound && enrollmentPending && enrollmentCode[0]) {
     // Fresh server: the admin approves THIS kiosk by matching this code on
@@ -4482,10 +4646,18 @@ void drawReady(uint8_t frame = 0) {
   tft.fillScreen(C_BG);
   drawIndustrialHeader(rt.online ? C_OK : C_ERR);
   drawPageTitle(rt.online ? "QUÉT THẺ NHÂN VIÊN" : "MẤT KẾT NỐI", rt.online ? C_TEXT : C_ERR);
-  drawCenteredTextFit("Đưa mã vào máy quét", SCREEN_LEFT_MARGIN, 166, 216, 36, FONT_SECTION, FONT_SECTION, 1, C_MUTED);
+  drawCenteredTextFit(scannerSuppressed ? "ĐƯA MÃ: ĐANG TẠM NGHỈ" : "Đưa mã vào máy quét",
+                      SCREEN_LEFT_MARGIN, 154, 216, 36, FONT_SECTION, FONT_SECTION, 1,
+                      scannerSuppressed ? C_WARN : C_MUTED);
+  drawLastScanReadyDetail();
   if(!fsReady||!offlineJournalHealthy)drawFooter("LỖI LƯU TRỮ — GIỮ NGUYÊN DỮ LIỆU","BÁO QUẢN LÝ");
   else if(!backgroundMemoryAllowed())drawFooter("BỘ NHỚ THẤP — TẠM DỪNG TÁC VỤ NỀN","");
   else drawFooter("", "");
+}
+
+static void scannerRestDisplayChanged() {
+  if (uiState == UiState::READY) drawReady(0);
+  else drawLastScanHeaderRow();
 }
 
 void drawLoading(const char* title, const char* line) {
@@ -5605,6 +5777,26 @@ void setUi(UiState next) {
 // ============================================================
 // HTTP
 // ============================================================
+static void logHttpEndpoint(const char* method, const char* path) {
+  const char* query = path ? strchr(path, '?') : nullptr;
+  const size_t visible = query ? static_cast<size_t>(query - path) : (path ? strlen(path) : 0);
+  Serial.printf("[%s] endpoint=%.*s%s\n", method, static_cast<int>(visible), path ? path : "",
+                query ? " query=[redacted]" : "");
+}
+
+static void noteScannerHttpRequest(const char* baseOverride) {
+  if (scannerDispatchInProgress && !baseOverride && scannerHttpGeneration < UINT32_MAX)
+    ++scannerHttpGeneration;
+}
+
+struct ScannerLookupTiming {
+  bool active = false;
+  uint32_t startedAt = 0;
+  ~ScannerLookupTiming() {
+    if (active && lastScan.count) lastScan.lookupMs = millis() - startedAt;
+  }
+};
+
 const char* friendlyApiError(int status, const char* code, const char* message) {
   const char* c = code ? code : "";
   String detail = message ? String(message) : String();
@@ -5757,6 +5949,8 @@ static bool waitForWifiBriefly(uint32_t maxWaitMs = 3000) {
 }
 
 bool httpGetJson(const char* path, DynamicJsonDocument& response, bool auth = true, JsonDocument* filter = nullptr, const char* baseOverride = nullptr, bool trackLinkState = true) {
+  noteScannerHttpRequest(baseOverride);
+  ScannerLookupTiming lookupTiming{scannerDispatchInProgress && !baseOverride, millis()};
   // Only the operator-facing MES channel waits. trackLinkState=false is, by
   // construction, the background OTA-agent channel (the only caller passing
   // it) -- it already fails closed by design on this fleet and must not stall
@@ -5769,7 +5963,7 @@ bool httpGetJson(const char* path, DynamicJsonDocument& response, bool auth = tr
 
   char url[384];
   snprintf(url, sizeof(url), "%s%s", (baseOverride && baseOverride[0]) ? baseOverride : SERVER_BASE, path);
-  Serial.printf("\n[GET] %s\n", url);
+  logHttpEndpoint("GET", path);
 
   int lastStatus = 0;
   String lastMessage = "Ket noi API that bai";
@@ -5844,6 +6038,7 @@ bool httpPostJson(const char* path,
                   bool auth,
                   bool quick,
                   const char* baseOverride) {
+  noteScannerHttpRequest(baseOverride);
   // Same reconnect-window fix as httpGetJson(), with one exception: `quick`
   // callers skip this explicit Wi-Fi wait and use shorter transport timeouts.
   // They still block the loop during DNS/TLS/response handling; those settings
@@ -5876,7 +6071,7 @@ bool httpPostJson(const char* path,
     return false;
   }
 
-  Serial.printf("\n[POST] %s\n", url);
+  logHttpEndpoint("POST", path);
   // Request bodies can contain device_secret, tokens, Wi-Fi and enrollment data.
   // Keep payloads out of serial/remote logs; status and response diagnostics
   // below are sufficient for transport troubleshooting.
@@ -7592,6 +7787,56 @@ static bool handleConsoleCommand(String line) {
   return false;
 }
 
+static void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source source,
+                           mfls::Result result, size_t observedBytes = SIZE_MAX) {
+  lastScan.summary = mfls::summarize(bytes, length, SCANNER_FRAME_MAX);
+  lastScan.source = source;
+  lastScan.result = result;
+  lastScan.count++;
+  lastScan.atMs = millis();
+  lastScan.lookupMs = 0;
+  lastScan.elapsedMs = 0;
+  lastScan.httpStatus = 0;
+  const size_t shownBytes = observedBytes == SIZE_MAX ? length : observedBytes;
+  lastScan.frameBytes = static_cast<uint16_t>(shownBytes > UINT16_MAX ? UINT16_MAX : shownBytes);
+  lastInputAtMs = lastScan.atMs;
+  inputEventCount++;
+  lastInputWasKeypad = false;
+  lastInputWasVirtual = source == mfls::Source::USB_VIRTUAL;
+  safeCopy(lastInputPreview, sizeof(lastInputPreview), lastScan.summary.preview);
+  drawLastScanHeaderRow();
+}
+
+static mfls::Result classifyLastScanCompletion(int httpStatus, bool attempted) {
+  if (safeDegradedMode) return mfls::Result::SAFE_MODE;
+  if (httpStatus == 404) return mfls::Result::NOT_FOUND;
+  if (httpStatus <= 0 && !attempted && uiState == UiState::ERROR_STATE) return mfls::Result::REJECTED;
+  if (httpStatus > 0 && httpStatus < 200) return mfls::Result::REJECTED;
+  const bool accepted = (httpStatus >= 200 && httpStatus < 300 && uiState != UiState::ERROR_STATE) ||
+      uiState == UiState::WORKER_OK || uiState == UiState::OPERATION_OK ||
+      uiState == UiState::INPUT_GOOD || uiState == UiState::INPUT_DEFECT ||
+      uiState == UiState::START_SUCCESS || uiState == UiState::FINISH_SUCCESS;
+  return mfls::lookupResult(httpStatus, accepted, attempted);
+}
+
+struct LastScanCompletion {
+  bool active = false;
+  uint32_t startedAt = 0;
+  uint32_t previousHttpGeneration = 0;
+  bool ownsDispatchFlag = false;
+  ~LastScanCompletion() {
+    if (!active || !lastScan.count) return;
+    const uint32_t now = millis();
+    lastScan.elapsedMs = now - startedAt;
+    const bool attempted = scannerHttpGeneration != previousHttpGeneration;
+    lastScan.httpStatus = attempted ? rt.lastHttpStatus : 0;
+    if (lastScan.result == mfls::Result::LOOKUP)
+      lastScan.result = classifyLastScanCompletion(lastScan.httpStatus, attempted);
+    drawLastScanHeaderRow();
+    if (ownsDispatchFlag) scannerDispatchInProgress = false;
+  }
+};
+
 void handleSerialLine(String line) {
   line.trim();
   if (!line.length()) return;
@@ -7599,9 +7844,17 @@ void handleSerialLine(String line) {
     Serial.println("[KEYPAD TEST] Bo qua scanner/scan gia lap trong che do test.");
     return;
   }
-  lastInputAtMs = millis();
-  inputEventCount++;
-  safeCopy(lastInputPreview, sizeof(lastInputPreview), line.c_str());
+  LastScanCompletion completion;
+  if (!scannerDispatchInProgress && !lastInputWasKeypad) {
+    scannerDispatchInProgress = true;
+    completion.ownsDispatchFlag = true;
+    const mfls::Source source = lastInputWasVirtual ? mfls::Source::USB_VIRTUAL : mfls::Source::USB_SERIAL;
+    recordLastScan(reinterpret_cast<const uint8_t*>(line.c_str()), line.length(), source,
+                   mfls::Result::LOOKUP);
+    completion.active = true;
+    completion.startedAt = lastScan.atMs;
+    completion.previousHttpGeneration = scannerHttpGeneration;
+  }
 
   // Console/admin commands are NOT handled here: this path also carries LAN
   // console `scan` payloads, GM65 frames and keypad digits. Only the USB CDC
@@ -7644,7 +7897,8 @@ void handleSerialLine(String line) {
     else if (uiState == UiState::START_SUCCESS) releaseKioskAfterStart();
     beginSessionTrace();
     emitActionEvent("EMPLOYEE_SCANNED", "USER_ACTION", "RECEIVED");
-    Serial.printf("[SCAN EMP] %s\n", line.c_str());
+    Serial.printf("[SCAN EMP] source=%s bytes=%u\n",
+                  mfls::sourceName(lastScan.source), static_cast<unsigned>(line.length()));
     if (offlineMode || WiFi.status() != WL_CONNECTED || serverLinkState==ServerLinkState::UNREACHABLE || serverLinkState==ServerLinkState::WIFI_DOWN) {
       offlineMode = true;
       if (!offlineLookupWorker(line.c_str())) return;
@@ -7664,7 +7918,8 @@ void handleSerialLine(String line) {
 
   if (isOperationQr(line.c_str())) {
     emitActionEvent("OPERATION_SCANNED", "USER_ACTION", "RECEIVED");
-    Serial.printf("[SCAN OP] %s\n", line.c_str());
+    Serial.printf("[SCAN OP] source=%s bytes=%u\n",
+                  mfls::sourceName(lastScan.source), static_cast<unsigned>(line.length()));
     if (!rt.hasWorker || !rt.workerQr[0]) {
       setError(0, "QUET THE TRUOC");
       emitActionEvent("OPERATION_REJECTED", "USER_ERROR", "REJECTED", 0, 0,
@@ -7825,7 +8080,8 @@ void handleSerialLine(String line) {
                   line.startsWith("WF|") ? "QR_FORMAT_UNSUPPORTED" : "INPUT_UNRECOGNIZED",
                   inputType);
   setError(0, line.startsWith("WF|") ? "QR KHONG HO TRO" : "DU LIEU KHONG HOP LE");
-  Serial.printf("[BO QUA] %s\n", line.c_str());
+  Serial.printf("[BO QUA] source=%s bytes=%u\n",
+                mfls::sourceName(lastScan.source), static_cast<unsigned>(line.length()));
 }
 
 // USB CDC serial line: console administration first, then normal input.
@@ -7874,7 +8130,7 @@ void readSerialCommands() {
         if (lowerLine.startsWith("usb-provision-config ")) Serial.println("[SERIAL RX] usb-provision-config [redacted]");
         else if (lowerLine.startsWith("usb-provision-proof ")) Serial.println("[SERIAL RX] usb-provision-proof [redacted]");
         else if (lowerLine.startsWith("usb-provision-commit ")) Serial.println("[SERIAL RX] usb-provision-commit [redacted]");
-        else Serial.printf("[SERIAL RX] %s\n", line.c_str());
+    else Serial.printf("[SERIAL RX] input received; bytes=%u\n", static_cast<unsigned>(line.length()));
         lastInputWasVirtual = false;
         lastInputWasKeypad = false;
         handleUsbConsoleLine(line);
@@ -7892,7 +8148,7 @@ void readSerialCommands() {
     if (lowerLine.startsWith("usb-provision-config ")) Serial.println("[SERIAL RX/TIMEOUT] usb-provision-config [redacted]");
     else if (lowerLine.startsWith("usb-provision-proof ")) Serial.println("[SERIAL RX/TIMEOUT] usb-provision-proof [redacted]");
     else if (lowerLine.startsWith("usb-provision-commit ")) Serial.println("[SERIAL RX/TIMEOUT] usb-provision-commit [redacted]");
-    else Serial.printf("[SERIAL RX/TIMEOUT] %s\n", line.c_str());
+    else Serial.printf("[SERIAL RX/TIMEOUT] input received; bytes=%u\n", static_cast<unsigned>(line.length()));
     lastInputWasVirtual = false;
     lastInputWasKeypad = false;
     handleUsbConsoleLine(line);
@@ -7900,130 +8156,143 @@ void readSerialCommands() {
   }
 }
 
+static void clearScannerFrame() {
+  scannerFrameLength = 0;
+  scannerFrameObservedBytes = 0;
+  scannerFrameOverflow = false;
+}
+
+static void finishSuppressedScannerFrame(const char* reason) {
+  if (!scannerFrameObservedBytes) return;
+  scannerFrameCount++;
+  const mfls::Result result = scannerFrameOverflow ? mfls::Result::FRAME_ERROR : mfls::Result::REST;
+  recordLastScan(scannerFrame, scannerFrameLength, mfls::Source::UART, result,
+                 scannerFrameObservedBytes);
+  const uint32_t room = UINT32_MAX - scannerSuppressedByteCount;
+  scannerSuppressedByteCount += scannerFrameObservedBytes > room ? room : scannerFrameObservedBytes;
+  Serial.printf("[SCANNER FRAME] source=UART result=%s bytes=%lu reason=%s rest=1\n",
+                mfls::resultName(result), static_cast<unsigned long>(scannerFrameObservedBytes), reason);
+  clearScannerFrame();
+}
+
 void dispatchScannerFrame(const char* reason) {
-  if (scannerFrameLength == 0) return;
-  if(safeDegradedMode){
-    scannerFrameLength=0;
-    drawSimple("SAFE MODE","Kiem tra he thong","Hang doi duoc giu","USB maintenance de phuc hoi",C_WARN);
+  if (!scannerFrameObservedBytes) return;
+  scannerFrameCount++;
+  if (scannerFrameOverflow) {
+    recordLastScan(scannerFrame, scannerFrameLength, mfls::Source::UART,
+                   mfls::Result::FRAME_ERROR, scannerFrameObservedBytes);
+    Serial.printf("[SCANNER FRAME] source=UART result=FRAME_ERROR bytes=%lu reason=%s\n",
+                  static_cast<unsigned long>(scannerFrameObservedBytes), reason);
+    clearScannerFrame();
+    return;  // never dispatch a truncated QR prefix
+  }
+
+  // Snapshot safe metadata before filtering NUL/control bytes, classifying QR,
+  // checking the worker guard, or starting any network operation.
+  recordLastScan(scannerFrame, scannerFrameLength, mfls::Source::UART,
+                 safeDegradedMode ? mfls::Result::SAFE_MODE : mfls::Result::LOOKUP,
+                 scannerFrameObservedBytes);
+  if (safeDegradedMode) {
+    drawSimple("SAFE MODE", "Kiem tra he thong", "Hang doi duoc giu", "USB maintenance de phuc hoi", C_WARN);
+    clearScannerFrame();
     return;
   }
 
-  scannerFrameCount++;
   char decoded[SCANNER_FRAME_MAX + 1] = {0};
-  size_t decodedLength = 0;
-  size_t asciiPrintableCount = 0;
+  size_t decodedLength = 0, asciiPrintableCount = 0;
   for (size_t i = 0; i < scannerFrameLength; ++i) {
     const uint8_t value = scannerFrame[i];
     if (mfqr::isAsciiPrintable(value)) ++asciiPrintableCount;
-    if (mfqr::isDataByte(value)) {
-      if (decodedLength < SCANNER_FRAME_MAX) {
-        decoded[decodedLength++] = static_cast<char>(value);
-      }
-    }
+    if (mfqr::isDataByte(value) && decodedLength < SCANNER_FRAME_MAX)
+      decoded[decodedLength++] = static_cast<char>(value);
   }
   decoded[decodedLength] = '\0';
-
-  // Remove surrounding spaces in the same way as the virtual scanner input.
   String scannerText(decoded);
   scannerText.trim();
-
-  static String lastDispatchedScan;
-  static uint32_t lastDispatchedScanAt = 0;
   const uint32_t nowMs = millis();
-  if (mfqr::isRecentRepeat(scannerText.c_str(), lastDispatchedScan.c_str(),
-                           nowMs - lastDispatchedScanAt)) {
-    scannerFrameLength = 0;
-    Serial.printf("[SCANNER DUP] duplicate valid QR suppressed; length=%u\n",
-                  static_cast<unsigned>(scannerText.length()));
+
+  // Keep only a bounded fingerprint for duplicate suppression; never retain a
+  // full worker/operation payload in a global String.
+  uint64_t fingerprint = UINT64_C(14695981039346656037);
+  for (size_t i = 0; i < scannerText.length(); ++i) {
+    fingerprint ^= static_cast<uint8_t>(scannerText[i]);
+    fingerprint *= UINT64_C(1099511628211);
+  }
+  static uint64_t lastFingerprint = 0;
+  static uint32_t lastDispatchedScanAt = 0;
+  static bool hasFingerprint = false;
+  if (mfqr::isMesflowQr(scannerText.c_str()) && hasFingerprint && lastFingerprint == fingerprint &&
+      nowMs - lastDispatchedScanAt <= 3000UL) {
+    lastScan.result = mfls::Result::DUPLICATE;
+    Serial.printf("[SCANNER FRAME] source=UART result=DUPLICATE bytes=%u\n",
+                  static_cast<unsigned>(scannerFrameObservedBytes));
+    drawLastScanHeaderRow();
+    clearScannerFrame();
     return;
   }
   if (mfqr::isMesflowQr(scannerText.c_str())) {
-    lastDispatchedScan = scannerText;
+    lastFingerprint = fingerprint;
     lastDispatchedScanAt = nowMs;
+    hasFingerprint = true;
   }
 
-  Serial.println();
-  Serial.printf("========== SCANNER FRAME %lu / %s ==========\n",
-                static_cast<unsigned long>(scannerFrameCount), reason);
-  Serial.printf("Do dai: %u byte\n", static_cast<unsigned>(scannerFrameLength));
-  Serial.print("HEX  : ");
-  for (size_t i = 0; i < scannerFrameLength; ++i) {
-    if (scannerFrame[i] < 0x10) Serial.print('0');
-    Serial.print(scannerFrame[i], HEX);
-    Serial.print(' ');
-  }
-  Serial.println();
-  Serial.print("DATA : ");
-  for (size_t i = 0; i < scannerFrameLength; ++i) {
-    const uint8_t value = scannerFrame[i];
-    if (mfqr::isDataByte(value)) Serial.write(value);
-    else if (value == '\r') Serial.print("<CR>");
-    else if (value == '\n') Serial.print("<LF>");
-    else if (value == '\t') Serial.print("<TAB>");
-    else Serial.print('.');
-  }
-  Serial.println();
-  Serial.printf("[SCANNER STRING] len=%u data=%s\n",
-                static_cast<unsigned>(scannerText.length()),
-                scannerText.c_str());
-
-  if (otaInstallInProgress && (scannerText.startsWith("WF|EMP|") || isOperationQr(scannerText.c_str()))) {
-    // Never accept a new transaction while the update is being installed;
-    // nothing is recorded, the worker simply scans again after the reboot.
+  const bool employee = scannerText.startsWith("WF|EMP|");
+  const bool operation = isOperationQr(scannerText.c_str());
+  const bool acceptedFormat = employee || operation;
+  if (otaInstallInProgress && acceptedFormat) {
     noteScannerFrameValid();
-    Serial.println("[OTA] Dang cap nhat phan mem: tu choi luot quet moi (khong ghi giao dich).");
+    lastScan.result = mfls::Result::REJECTED;
     otaScanRefusedAt = millis();
-  } else if (scannerText.startsWith("WF|EMP|") || isOperationQr(scannerText.c_str())) {
+  } else if (acceptedFormat) {
     noteScannerFrameValid();
     lastInputWasVirtual = false;
     lastInputWasKeypad = false;
+    scannerDispatchInProgress = true;
+    LastScanCompletion completion;
+    completion.active = true;
+    completion.startedAt = millis();
+    completion.previousHttpGeneration = scannerHttpGeneration;
     handleSerialLine(scannerText);
+    scannerDispatchInProgress = false;
   } else {
-    Serial.println("[SCANNER DROP] Frame khong co chuoi QR MESFlow hop le; khong gui vao MES.");
-    // Garbage (unprintable bytes, or only a couple of characters for a whole
-    // scan) is what a wrong baud looks like: try the next likely baud. A clean
-    // non-MESFlow barcode at the right baud is all printable and is ignored.
-    if (asciiPrintableCount < 4 || asciiPrintableCount * 10 < scannerFrameLength * 8) noteScannerFrameGarbage();
+    lastScan.result = mfls::Result::UNKNOWN;
+    if (asciiPrintableCount < 4 || asciiPrintableCount * 10 < scannerFrameLength * 8)
+      noteScannerFrameGarbage();
   }
 
-  scannerFrameLength = 0;
+  Serial.printf("[SCANNER FRAME] source=UART type=%s result=%s bytes=%lu reason=%s\n",
+                mfls::kindName(lastScan.summary.kind), mfls::resultName(lastScan.result),
+                static_cast<unsigned long>(scannerFrameObservedBytes), reason);
+  drawLastScanHeaderRow();
+  clearScannerFrame();
 }
 
 void readScannerCommands() {
   updateScannerRest();
-  if (scannerSuppressed) { while (ScannerSerial.available() > 0) ScannerSerial.read(); scannerFrameLength = 0; return; }
   while (ScannerSerial.available() > 0) {
     const int raw = ScannerSerial.read();
     if (raw < 0) continue;
-
     const uint8_t value = static_cast<uint8_t>(raw);
-    scannerByteCount++;
+    if (scannerByteCount < UINT32_MAX) ++scannerByteCount;
     scannerLastByteAt = millis();
+    if (scannerFrameObservedBytes < UINT32_MAX) ++scannerFrameObservedBytes;
+    if (scannerFrameLength < SCANNER_FRAME_MAX) scannerFrame[scannerFrameLength++] = value;
+    else scannerFrameOverflow = true;
 
-    // Count bytes without echoing QR contents to the USB log. Payloads can
-    // contain worker/operation identifiers and are logged only by the
-    // frame-level diagnostic when a new, non-duplicate frame is dispatched.
-
-    if (scannerFrameLength < SCANNER_FRAME_MAX) {
-      scannerFrame[scannerFrameLength++] = value;
-    } else {
-      Serial.println("[SCANNER WARNING] Frame day; in frame hien tai va bat dau lai.");
-      dispatchScannerFrame("BUFFER_FULL");
-      scannerFrame[scannerFrameLength++] = value;
-    }
-    // Some GM65 configurations terminate each QR with CR or LF. Split here so
-    // two scans drained in one loop pass cannot be concatenated into one QR.
-    // The other byte of a CRLF pair becomes an empty frame and is discarded.
     if (value == '\r' || value == '\n') {
-      if (scannerFrameLength > 1) dispatchScannerFrame("CR_LF");
-      else scannerFrameLength = 0;
+      if (scannerFrameObservedBytes > 1) {
+        if (scannerSuppressed) finishSuppressedScannerFrame("CR_LF");
+        else dispatchScannerFrame("CR_LF");
+      } else clearScannerFrame();  // second byte of CRLF
     }
   }
 
-  // A quiet gap of 50 ms marks the end of one scanner frame.
-  if (scannerFrameLength > 0 &&
+  // A quiet gap of 50 ms marks the end of one scanner frame. During rest this
+  // path is diagnostic only; it cannot call the business dispatcher.
+  if (scannerFrameObservedBytes > 0 &&
       millis() - scannerLastByteAt >= SCANNER_FRAME_TIMEOUT_MS) {
-    dispatchScannerFrame("TIMEOUT");
+    if (scannerSuppressed) finishSuppressedScannerFrame("TIMEOUT");
+    else dispatchScannerFrame("TIMEOUT");
   }
 }
 
@@ -9589,6 +9858,7 @@ void loop() {
   if(lastLoopAliveAt){const uint32_t gap=loopNow-lastLoopAliveAt;if(gap>maxMainLoopGapMs)maxMainLoopGapMs=gap;}
   lastLoopAliveAt = loopNow;
   if(mainTaskWdtReady)esp_task_wdt_reset();
+  serviceLastScanDisplay();
   clearAbnormalBootStreakAfterStableHealth();
 
   if (keypadTestActive) {
