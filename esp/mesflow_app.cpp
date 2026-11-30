@@ -45,6 +45,7 @@
 #include "mesflow_background_memory_guard.h"
 #include "mesflow_http_buffer.h"
 #include "mesflow_link_state_policy.h"
+#include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_vietnamese_font.h"
 
@@ -753,6 +754,7 @@ uint8_t heartbeatFailCount = 0;
 uint32_t lastStateWatchdogAt = 0;
 uint32_t lastUserActionAt = 0;
 uint32_t lastLoopAliveAt = 0;
+static mfbackground::Turn backgroundTurn;
 // FINISH UI cleanup must run after HTTP/ArduinoJson stack frames are released.
 volatile bool deferredFinishReset = false;
 uint32_t stateRecoveryCount = 0;
@@ -3521,6 +3523,12 @@ static void handleDeviceHealthApi() {
   hardware["offline_last_ack_epoch"] = lastOfflineAckAtEpoch;
   hardware["loop_alive_age_ms"] = now - lastLoopAliveAt;
   hardware["main_loop_gap_max_ms"] = maxMainLoopGapMs;
+  hardware["background_last_work"] = mfbackground::name(backgroundTurn.lastWork());
+  hardware["background_last_ms"] = backgroundTurn.lastMs();
+  hardware["background_max_work"] = mfbackground::name(backgroundTurn.maxWork());
+  hardware["background_max_ms"] = backgroundTurn.maxMs();
+  hardware["background_dispatch_count"] = backgroundTurn.dispatchCount();
+  hardware["background_over_100ms_count"] = backgroundTurn.slowCount();
 
   JsonObject mes = doc.createNestedObject("mes");
   mes["bound"] = rt.bound;
@@ -5581,9 +5589,9 @@ bool httpPostJson(const char* path,
                   bool quick,
                   const char* baseOverride) {
   // Same reconnect-window fix as httpGetJson(), with one exception: `quick`
-  // callers (heartbeat, telemetry drain) are deliberately latency-capped and
-  // run unattended in the main loop -- nobody is standing there waiting for
-  // them, so they must keep failing fast rather than spend 3s per attempt.
+  // callers skip this explicit Wi-Fi wait and use shorter transport timeouts.
+  // They still block the loop during DNS/TLS/response handling; those settings
+  // are not a complete request deadline.
   // START/FINISH (quick=false) is an operator-facing action and gets the wait.
   const bool wifiUp = quick ? (WiFi.status() == WL_CONNECTED) : waitForWifiBriefly();
   if (!wifiUp) {
@@ -8823,6 +8831,26 @@ static void serviceWifiPreferredNetwork() {
   wifiBeginSlot(pick);
 }
 
+// Recheck hardware input at the actual dispatch boundary, including UART bytes
+// which arrived after readScannerCommands(). No HTTP or filesystem work here.
+static bool tryStartBackgroundWork(mfbackground::Work work) {
+  const uint32_t now = millis();
+  const mfbackground::Inputs inputs{
+      scannerFrameLength > 0 || ScannerSerial.available() > 0,
+      mfbackground::keypadPending(keypadAvailable, keypadMappingReady, keypadCandidatePair, keypadEmittedPair),
+      (lastUserActionAt && now - lastUserActionAt < 1500UL) ||
+          (lastWebCommandAcceptedAt && now - lastWebCommandAcceptedAt < 1500UL),
+      otaCheckTaskRunning || otaInstallInProgress,
+      safeDegradedMode || setupPortalActive || maintenanceMode || keypadTestActive ||
+          keypadCalibrationRequested || keypadCalibrationInProgress || recoveryMenuActive,
+  };
+  return backgroundTurn.tryStart(work, inputs, now);
+}
+
+struct BackgroundWorkTiming {
+  ~BackgroundWorkTiming() { backgroundTurn.finish(millis()); }
+};
+
 static void serviceHeartbeatIfDue(bool businessSyncPending) {
   const uint32_t now = millis();
   const bool recentOperatorAction = lastUserActionAt && now - lastUserActionAt < 1500UL;
@@ -8837,7 +8865,10 @@ static void serviceHeartbeatIfDue(bool businessSyncPending) {
       otaCheckTaskRunning || otaInstallInProgress,
       false,  // maintainConnection() is the sole foreground HTTP owner here.
   };
-  if (mflink::shouldScheduleHeartbeat(inputs)) sendHeartbeat();
+  if (mflink::shouldScheduleHeartbeat(inputs) && tryStartBackgroundWork(mfbackground::Work::HEARTBEAT)) {
+    BackgroundWorkTiming timing;
+    sendHeartbeat();
+  }
 }
 
 void maintainConnection() {
@@ -8879,6 +8910,8 @@ void maintainConnection() {
     // a non-destructive reconnect request at a controlled interval.
     if (wifiExtraNetworks() && disconnectedFor >= WIFI_SWITCH_AFTER_MS &&
         (!lastSsidSwitchAt || millis() - lastSsidSwitchAt >= WIFI_SWITCH_AFTER_MS)) {
+      if (!tryStartBackgroundWork(mfbackground::Work::WIFI_SCAN)) return;
+      BackgroundWorkTiming timing;
       lastSsidSwitchAt = millis();
       esp_task_wdt_reset();
       const int16_t n = WiFi.scanNetworks(false, true);
@@ -8922,6 +8955,8 @@ void maintainConnection() {
   if (!rt.bound && AUTO_BIND) {
     static uint32_t lastBindAttempt = 0;
     if (millis() - lastBindAttempt >= 15000) {
+      if (!tryStartBackgroundWork(mfbackground::Work::BIND)) return;
+      BackgroundWorkTiming timing;
       lastBindAttempt = millis();
       const bool boundNow = bindKiosk();
       if (!boundNow && uiState == UiState::BINDING) setUi(UiState::READY);
@@ -8943,7 +8978,12 @@ void maintainConnection() {
   if(scannerFrameLength>0||(lastUserActionAt&&millis()-lastUserActionAt<1500UL))return;
   if (rt.bound && hasPendingTransaction()) {
     rt.online = false;
-    if (millis() - lastPendingRetryAt >= PENDING_RETRY_MS) { lastPendingRetryAt = millis(); syncPendingTransaction(false); }
+    if (millis() - lastPendingRetryAt >= PENDING_RETRY_MS) {
+      if (!tryStartBackgroundWork(mfbackground::Work::PENDING_RETRY)) return;
+      BackgroundWorkTiming timing;
+      lastPendingRetryAt = millis();
+      syncPendingTransaction(false);
+    }
     else serviceHeartbeatIfDue(true);
     return;
   }
@@ -8953,6 +8993,8 @@ void maintainConnection() {
     offlineMode = true; // remain visibly offline/syncing until durable ACKs complete
     static const uint32_t retryDelays[] = {5000,10000,30000,60000,120000};
     if (!offlineNextSyncAt || static_cast<int32_t>(millis()-offlineNextSyncAt)>=0) {
+      if (!tryStartBackgroundWork(mfbackground::Work::OFFLINE_SYNC)) return;
+      BackgroundWorkTiming timing;
       lastOfflineSyncAt = millis();
       if(syncOneOfflineEvent()) offlineSyncFailures=0; else if(offlineSyncFailures<4) offlineSyncFailures++;
       const uint32_t base=retryDelays[min<uint8_t>(offlineSyncFailures,4)];
@@ -8977,6 +9019,8 @@ void maintainConnection() {
     const bool due=!lastCatalogAutoRefreshAt||sinceOk>=6UL*60UL*60UL*1000UL||(empty&&sinceOk>=CATALOG_EMPTY_RETRY_MS);
     if(due&&(!lastCatalogAutoAttemptAt||millis()-lastCatalogAutoAttemptAt>=CATALOG_FAIL_RETRY_MS)&&
        scannerFrameLength==0&&ScannerSerial.available()==0&&(!lastUserActionAt||millis()-lastUserActionAt>=10000UL)){
+      if (!tryStartBackgroundWork(mfbackground::Work::CATALOG)) return;
+      BackgroundWorkTiming timing;
       lastCatalogAutoAttemptAt=millis();String message;uint16_t workers=0,operations=0;
       if(refreshCatalogFromMes(message,workers,operations)){lastCatalogAutoRefreshAt=millis();Serial.printf("[OFFLINE] snapshot revision=%s workers=%u operations=%u\n",offlineSnapshotRevision,workers,operations);}
       else Serial.printf("[OFFLINE] snapshot refresh failed: %s\n",message.c_str());
@@ -8985,6 +9029,9 @@ void maintainConnection() {
   if (rt.bound && uiState==UiState::READY && scannerFrameLength==0 && ScannerSerial.available()==0 &&
       (!lastUserActionAt||millis()-lastUserActionAt>=1500UL) && canSendHeartbeat())
     serviceHeartbeatIfDue(false);
+  // Yield back to physical input after one synchronous background operation.
+  // Do not also start the existing OTA task in that same loop turn.
+  if (backgroundTurn.used()) return;
   scheduleOtaCheck();
   serviceWifiPreferredNetwork();
 }
@@ -9269,6 +9316,7 @@ void setup() {
 }
 
 void loop() {
+  backgroundTurn.beginLoop();
   otaLocalSelfCheck();
   otaUiTick();
   const uint32_t loopNow=millis();
@@ -9357,7 +9405,11 @@ void loop() {
   refreshDeviceIdentityDisplay();
   // Background telemetry is lowest priority. Do not let its HTTP POST delay a
   // recent Web Console command or scanner interaction.
-  if (millis() - lastWebCommandAcceptedAt > 8000) serviceActionEventQueue();
+  if (millis() - lastWebCommandAcceptedAt > 8000 &&
+      tryStartBackgroundWork(mfbackground::Work::TELEMETRY)) {
+    BackgroundWorkTiming timing;
+    serviceActionEventQueue();
+  }
   if (uiState != UiState::TOUCH_TEST) { drawTopClock(); serviceNetworkIndicator(); }
 
   // UI tinh: khong con chu QUET THE / QUET MA chay dau cham.
