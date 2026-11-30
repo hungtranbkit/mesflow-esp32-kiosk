@@ -44,6 +44,7 @@
 #include "mesflow_offline_journal_policy.h"
 #include "mesflow_background_memory_guard.h"
 #include "mesflow_http_buffer.h"
+#include "mesflow_link_state_policy.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_vietnamese_font.h"
 
@@ -711,6 +712,9 @@ UiState uiState = UiState::BOOT;
 uint32_t stateEnteredAt = 0;
 bool returnToReadyAfterError = false;
 uint32_t lastHeartbeatAt = 0;
+uint32_t lastHeartbeatSuccessAt = 0;
+int lastHeartbeatHttpStatus = 0;
+bool lastHeartbeatTransportOk = false;
 constexpr uint32_t HEARTBEAT_MS = 20000;
 // OTA polling is deliberately short for kiosk/test operation.  A successful
 // check/no-update sleeps 12s; network/Agent errors retry after 25s.
@@ -3455,6 +3459,19 @@ static void handleDeviceHealthApi() {
   network["server_url"] = SERVER_BASE;
   network["server_online"] = rt.online;
   network["last_http_status"] = rt.lastHttpStatus;
+  const bool businessSyncPending = hasPendingTransaction() || countPendingOfflineEvents() > 0;
+  const bool heartbeatFresh = lastHeartbeatTransportOk && lastHeartbeatSuccessAt &&
+      now - lastHeartbeatSuccessAt <= 2UL * HEARTBEAT_MS;
+  const mflink::HealthStatus linkHealth = mflink::classifyHealth(
+      wifiOk, safeDegradedMode, businessSyncPending, heartbeatFresh, rt.online);
+  network["server_online"] = linkHealth.serverOnline;
+  network["heartbeat_last_http_status"] = lastHeartbeatHttpStatus;
+  network["heartbeat_last_attempt_age_ms"] = lastHeartbeatAt ? now - lastHeartbeatAt : 0;
+  network["heartbeat_last_success_age_ms"] = lastHeartbeatSuccessAt ? now - lastHeartbeatSuccessAt : 0;
+  network["heartbeat_transport_reachable"] = linkHealth.transportReachable;
+  network["transport_state"] = !wifiOk ? "WIFI_DOWN" :
+      (heartbeatFresh ? "API_REACHABLE" : (lastHeartbeatAt ? "API_UNREACHABLE" : "UNKNOWN"));
+  network["operational_status"] = mflink::operationalStatusName(linkHealth.operational);
 
   JsonObject hardware = doc.createNestedObject("hardware");
   hardware["lcd"] = "ILI9341 READY";
@@ -3508,6 +3525,9 @@ static void handleDeviceHealthApi() {
   JsonObject mes = doc.createNestedObject("mes");
   mes["bound"] = rt.bound;
   mes["online"] = rt.online;
+  mes["operational_status"] = mflink::operationalStatusName(linkHealth.operational);
+  mes["transport_reachable"] = linkHealth.transportReachable;
+  mes["sync_state"] = businessSyncPending ? "SYNC_PENDING" : "SYNC_IDLE";
   mes["ui_state"] = stateName(uiState);
   mes["workers"] = workerCacheCount;
   mes["operations"] = operationCacheCount;
@@ -6142,6 +6162,8 @@ bool canSendHeartbeat() {
 bool sendHeartbeat() {
   if (!rt.bound || WiFi.status() != WL_CONNECTED) return false;
   if (!canSendHeartbeat()) return false;
+  lastHeartbeatAt = millis();
+  lastHeartbeatTransportOk = false;
 
   DynamicJsonDocument request(2048);
   DynamicJsonDocument response(1024);
@@ -6209,6 +6231,7 @@ bool sendHeartbeat() {
 
   mfhttp::InternalBuffer requestBuffer(mfhttp::kHeartbeatUrlCapacity + mfhttp::kHeartbeatBodyCapacity);
   if (!requestBuffer) {
+    lastHeartbeatHttpStatus = -4;
     if (heartbeatFailCount < 255) heartbeatFailCount++;
     recordServerResult(false, false, -4, "HB-buffer");
     Serial.println("[heartbeat] internal request buffer unavailable; no request sent");
@@ -6219,6 +6242,7 @@ bool sendHeartbeat() {
   const int urlLength = snprintf(url, mfhttp::kHeartbeatUrlCapacity,
                                  "%s/api/station/heartbeat", SERVER_BASE);
   if (urlLength < 0 || static_cast<size_t>(urlLength) >= mfhttp::kHeartbeatUrlCapacity) {
+    lastHeartbeatHttpStatus = -4;
     if (heartbeatFailCount < 255) heartbeatFailCount++;
     recordServerResult(false, false, -4, "HB-URL");
     Serial.println("[heartbeat] URL exceeds bounded request buffer; no request sent");
@@ -6227,6 +6251,7 @@ bool sendHeartbeat() {
 
   MesHttpSession net;
   if (!net.begin(url, 1500, 2500, 3)) {
+    lastHeartbeatHttpStatus = -2;
     heartbeatFailCount++;
     // BUG (found 2026-08-22): heartbeat used to write rt.online directly with
     // its own private threshold (HEARTBEAT_FAILS_TO_OFFLINE=3), completely
@@ -6256,6 +6281,8 @@ bool sendHeartbeat() {
   }
 
   int status = http.POST(reinterpret_cast<uint8_t*>(body), len);
+  lastHeartbeatHttpStatus = status;
+  lastHeartbeatTransportOk = status >= 200 && status < 300;
   String responseBody;
   bool responseJsonValid = false;
   if (status > 0) {
@@ -6282,7 +6309,10 @@ bool sendHeartbeat() {
 
   if (status >= 200 && status < 300) {
     heartbeatFailCount = 0;
-    recordServerResult(true);
+    lastHeartbeatSuccessAt = millis();
+    const bool businessSyncPending = hasPendingTransaction() || countPendingOfflineEvents() > 0;
+    if (mflink::mayPromoteOperationalLink(true, businessSyncPending, safeDegradedMode))
+      recordServerResult(true);
 
     if (response["server_epoch"].is<uint32_t>()) {
       syncClockFromServer(response["server_epoch"].as<uint32_t>());
@@ -6310,6 +6340,7 @@ bool sendHeartbeat() {
   }
 
   if (heartbeatFailCount < 255) heartbeatFailCount++;
+  lastHeartbeatTransportOk = false;
   recordServerResult(false, false, status, "HB");
 
   remoteLogf("HEARTBEAT FAIL HTTP=%d count=%u", status, static_cast<unsigned>(heartbeatFailCount));
@@ -8792,6 +8823,23 @@ static void serviceWifiPreferredNetwork() {
   wifiBeginSlot(pick);
 }
 
+static void serviceHeartbeatIfDue(bool businessSyncPending) {
+  const uint32_t now = millis();
+  const bool recentOperatorAction = lastUserActionAt && now - lastUserActionAt < 1500UL;
+  const mflink::HeartbeatScheduleInputs inputs{
+      WiFi.status() == WL_CONNECTED,
+      rt.bound,
+      safeDegradedMode,
+      now - lastHeartbeatAt >= HEARTBEAT_MS,
+      businessSyncPending,
+      scannerFrameLength > 0 || ScannerSerial.available() > 0,
+      !canSendHeartbeat() || recentOperatorAction,
+      otaCheckTaskRunning || otaInstallInProgress,
+      false,  // maintainConnection() is the sole foreground HTTP owner here.
+  };
+  if (mflink::shouldScheduleHeartbeat(inputs)) sendHeartbeat();
+}
+
 void maintainConnection() {
   if(safeDegradedMode)return;
   static uint32_t lastWifiAttempt = 0;
@@ -8894,11 +8942,14 @@ void maintainConnection() {
   // just-completed operator action is being handled by the foreground loop.
   if(scannerFrameLength>0||(lastUserActionAt&&millis()-lastUserActionAt<1500UL))return;
   if (rt.bound && hasPendingTransaction()) {
+    rt.online = false;
     if (millis() - lastPendingRetryAt >= PENDING_RETRY_MS) { lastPendingRetryAt = millis(); syncPendingTransaction(false); }
+    else serviceHeartbeatIfDue(true);
     return;
   }
   uint16_t queued = countPendingOfflineEvents();
   if (rt.bound && queued > 0) {
+    rt.online = false;
     offlineMode = true; // remain visibly offline/syncing until durable ACKs complete
     static const uint32_t retryDelays[] = {5000,10000,30000,60000,120000};
     if (!offlineNextSyncAt || static_cast<int32_t>(millis()-offlineNextSyncAt)>=0) {
@@ -8912,12 +8963,14 @@ void maintainConnection() {
         offlineMode = false;
         Serial.println("[OFFLINE SYNC] Queue da dong bo het; tro lai ONLINE.");
         compactEventLogIfNeeded();
+        rt.online = serverLinkState == ServerLinkState::AVAILABLE && !safeDegradedMode;
         if (uiState == UiState::READY) drawReady(0);
       }
-    }
+    } else serviceHeartbeatIfDue(true);
     return;
   }
   offlineMode = false;
+  rt.online = serverLinkState == ServerLinkState::AVAILABLE && !safeDegradedMode;
   if(rt.bound&&uiState==UiState::READY&&!hasPendingTransaction()&&countPendingOfflineEvents()==0){
     const uint32_t sinceOk=millis()-lastCatalogAutoRefreshAt;
     const bool empty=workerCacheCount==0||operationCacheCount==0;
@@ -8930,8 +8983,8 @@ void maintainConnection() {
     }
   }
   if (rt.bound && uiState==UiState::READY && scannerFrameLength==0 && ScannerSerial.available()==0 &&
-      (!lastUserActionAt||millis()-lastUserActionAt>=1500UL) &&
-      canSendHeartbeat() && millis() - lastHeartbeatAt >= HEARTBEAT_MS) { lastHeartbeatAt = millis(); sendHeartbeat(); }
+      (!lastUserActionAt||millis()-lastUserActionAt>=1500UL) && canSendHeartbeat())
+    serviceHeartbeatIfDue(false);
   scheduleOtaCheck();
   serviceWifiPreferredNetwork();
 }
