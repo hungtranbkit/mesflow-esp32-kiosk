@@ -41,6 +41,8 @@
 #include "mesflow_maintenance_policy.h"
 #include "mesflow_server_credential_policy.h"
 #include "mesflow_device_identity.h"
+#include "mesflow_offline_journal_policy.h"
+#include "mesflow_background_memory_guard.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_vietnamese_font.h"
 
@@ -589,6 +591,8 @@ bool emitActionEvent(const char* eventType, const char* category,
                      uint32_t durationMs = 0, const char* message = nullptr,
                      const char* errorCode = nullptr, const char* inputType = nullptr);
 void serviceActionEventQueue();
+bool backgroundMemoryAllowed();
+uint16_t actionQueueCount();
 void readScannerCommands();
 static bool requestRuntimeKeypadCalibration(const char* source);
 static bool startKeypadTestMode();
@@ -757,12 +761,38 @@ bool cancelTouchActive = false;
 // durable START/FINISH transaction journal.
 constexpr char ACTION_QUEUE_PATH[] = "/kiosk_action_queue.jsonl";
 constexpr char ACTION_QUEUE_TMP_PATH[] = "/kiosk_action_queue.tmp";
+constexpr char ACTION_QUEUE_BAK_PATH[] = "/kiosk_action_queue.jsonl.bak";
+constexpr char ACTION_QUEUE_BAD_PATH[] = "/kiosk_action_queue.corrupt.preserved";
 constexpr uint16_t ACTION_QUEUE_MAX = 100;
+constexpr size_t ACTION_QUEUE_MAX_BYTES = 64U * 1024U;
 constexpr uint32_t ACTION_QUEUE_RETRY_MS = 15000;
 char sessionTraceId[96] = "";
 uint32_t clientEventCounter = 0;
+uint32_t clientEventCounterLimit = 0;
+bool clientEventIdsReady = false;
+uint8_t actionQueueFailures = 0;
+uint32_t actionQueueNextRetryAt = 0;
+uint32_t kioskBootCount = 0;
+uint8_t abnormalBootStreak = 0;
+bool safeDegradedMode = false;
+char safeModeReason[48] = "";
+bool mainTaskWdtReady = false;
+uint32_t maxMainLoopGapMs = 0;
+uint32_t lowMemoryDeferrals = 0;
+mfmem::BackgroundMemoryGuard backgroundMemoryGuard;
+uint32_t lastOfflineAckAtEpoch = 0;
+uint32_t offlineSyncAttempts = 0;
+int lastOfflineSyncHttpStatus = 0;
+char lastOfflineSyncResult[32] = "NEVER";
 uint32_t lastActionQueueRetryAt = 0;
 uint32_t actionQueueDropped = 0;
+
+bool backgroundMemoryAllowed(){
+  const bool wasDeferred=backgroundMemoryGuard.deferred();
+  const bool allowed=backgroundMemoryGuard.allow(ESP.getFreeHeap(),heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  if(!allowed&&!wasDeferred)++lowMemoryDeferrals;
+  return allowed;
+}
 
 // -------------------- TOUCH TEST -----------------------------
 bool touchAvailable = false;
@@ -990,6 +1020,9 @@ const char* WORKER_CACHE_FILE = "/workers.bin";
 const char* OP_CACHE_FILE = "/operations.bin";
 const char* SESSION_FILE = "/offline_sessions.bin";
 const char* EVENT_LOG_FILE = "/offline_events.log";
+const char* EVENT_LOG_TMP_FILE = "/offline_events.compact.tmp";
+const char* EVENT_LOG_BAK_FILE = "/offline_events.compact.bak";
+const char* EVENT_LOG_BAD_FILE = "/offline_events.corrupt.preserved";
 
 struct CachedWorker {
   uint32_t magic = OFF_MAGIC;
@@ -1060,6 +1093,10 @@ uint32_t offlineNextSyncAt = 0;
 uint32_t lastOfflineSyncEpoch = 0;
 uint32_t lastCatalogAutoRefreshAt = 0, lastCatalogAutoAttemptAt = 0;
 bool offlineMode = false, fsReady = false, offlineBuffersReady = false;
+bool offlineJournalHealthy = true;
+bool pendingOfflineCountCacheValid = false;
+uint16_t pendingOfflineCountCache = 0;
+bool actionQueueHealthy = true;
 char offlineSnapshotRevision[32] = "unknown";
 
 // FORENSICS (2026-09-09): field report "de lau, quet ma lai la bi reset" --
@@ -1252,21 +1289,128 @@ int findOfflineSession(const char* workerQr){for(uint16_t i=0;i<offlineSessionCo
 
 bool saveOfflineSessions(){for(uint16_t i=0;i<offlineSessionCount;i++)sealObject(offlineSessions[i]);return saveArray(SESSION_FILE,offlineSessions,offlineSessionCount);}
 
+bool eventHasTerminalRecord(const char* eventId);
+bool knownOfflineLogRecordType(uint8_t type){return type==(uint8_t)LogRecordType::EVENT||type==(uint8_t)LogRecordType::ACK||type==(uint8_t)LogRecordType::REJECT;}
 uint16_t countPendingOfflineEvents() {
   if(!fsReady || !offlineBuffersReady)return 0; uint16_t ackCount=0,eventCount=0;
+  if(!offlineJournalHealthy)return offlineAckCapacity;
+  if(pendingOfflineCountCacheValid)return pendingOfflineCountCache;
+  if(!LittleFS.exists(EVENT_LOG_FILE)){pendingOfflineCountCache=0;pendingOfflineCountCacheValid=true;return 0;}
   File f=LittleFS.open(EVENT_LOG_FILE,"r"); if(!f)return 0; OfflineLogRecord r;
-  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r)){if(!validObject(r))continue;if((r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT)&&ackCount<offlineAckCapacity)safeCopy(offlineAckScratch[ackCount++],64,r.eventId);}
-  f.seek(0);while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r)){if(!validObject(r)||r.recordType!=(uint8_t)LogRecordType::EVENT)continue;bool ack=false;for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){ack=true;break;}if(!ack)eventCount++;}
-  f.close();return eventCount;
+  if(f.size()%sizeof(OfflineLogRecord)!=0){offlineJournalHealthy=false;f.close();Serial.println("[OFFLINE] journal has partial record; preserved and writes paused");return offlineAckCapacity;}
+  bool overflow=false;
+  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r)){
+    if(!validObject(r)||!knownOfflineLogRecordType(r.recordType)){offlineJournalHealthy=false;f.close();Serial.println("[OFFLINE] journal checksum/type invalid; preserved and writes paused");return offlineAckCapacity;}
+    if(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT){
+      bool duplicate=false;for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){duplicate=true;break;}
+      if(!duplicate){if(ackCount<offlineAckCapacity)safeCopy(offlineAckScratch[ackCount++],64,r.eventId);else overflow=true;}
+    }
+  }
+  f.seek(0);while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r)){
+    if(!validObject(r)||!knownOfflineLogRecordType(r.recordType)){offlineJournalHealthy=false;f.close();Serial.println("[OFFLINE] journal checksum/type invalid; preserved and writes paused");return offlineAckCapacity;}
+    if(r.recordType!=(uint8_t)LogRecordType::EVENT)continue;
+    bool answered=false;
+    if(!overflow){for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){answered=true;break;}}
+    else answered=eventHasTerminalRecord(r.eventId);
+    if(!answered)eventCount++;
+  }
+  f.close();pendingOfflineCountCache=eventCount;pendingOfflineCountCacheValid=true;return eventCount;
 }
 
+uint32_t countTerminalOfflineRecords() {
+  if(!fsReady||!LittleFS.exists(EVENT_LOG_FILE))return 0;
+  if(!offlineBuffersReady){File raw=LittleFS.open(EVENT_LOG_FILE,"r");if(!raw)return 0;OfflineLogRecord item;uint32_t total=0;while(raw.read((uint8_t*)&item,sizeof(item))==sizeof(item))if(validObject(item)&&(item.recordType==(uint8_t)LogRecordType::ACK||item.recordType==(uint8_t)LogRecordType::REJECT))total++;raw.close();return total;}
+  File f=LittleFS.open(EVENT_LOG_FILE,"r");if(!f)return 0;OfflineLogRecord r;uint16_t count=0;bool overflow=false;
+  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r))if(validObject(r)&&(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT)){
+    bool found=false;for(uint16_t i=0;i<count;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){found=true;break;}
+    if(!found){if(count<offlineAckCapacity)safeCopy(offlineAckScratch[count++],64,r.eventId);else overflow=true;}
+  }
+  if(overflow)count=offlineAckCapacity;
+  f.close();return count;
+}
+
+uint32_t oldestPendingOfflineAgeSeconds(){
+  const uint32_t now=currentEpoch();if(!now||!fsReady||!offlineBuffersReady)return 0;
+  uint16_t ackCount=0;bool overflow=false;OfflineLogRecord r;
+  File f=LittleFS.open(EVENT_LOG_FILE,"r");if(!f)return 0;
+  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r))if(validObject(r)&&(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT)){
+    bool duplicate=false;for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){duplicate=true;break;}
+    if(!duplicate){if(ackCount<offlineAckCapacity)safeCopy(offlineAckScratch[ackCount++],64,r.eventId);else overflow=true;}
+  }
+  f.seek(0);uint32_t oldest=0;
+  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r))if(validObject(r)&&r.recordType==(uint8_t)LogRecordType::EVENT){
+    bool answered=false;if(!overflow){for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){answered=true;break;}}else answered=eventHasTerminalRecord(r.eventId);
+    if(!answered&&r.eventEpoch&&r.eventEpoch<=now&&now-r.eventEpoch>oldest)oldest=now-r.eventEpoch;
+  }
+  f.close();return oldest;
+}
+
+bool sessionReferencesOfflineEvent(const char* eventId){
+  if(!eventId||!eventId[0]||!offlineSessions)return false;
+  for(uint16_t i=0;i<offlineSessionCount;i++)
+    if(!strcmp(offlineSessions[i].startEventId,eventId)||!strcmp(offlineSessions[i].finishEventId,eventId))return true;
+  return false;
+}
+
+uint32_t countRetainedSessionTerminalRecords(){
+  if(!fsReady||!offlineBuffersReady||!offlineSessions||!offlineSessionCount||
+     !LittleFS.exists(EVENT_LOG_FILE))return 0;
+  File f=LittleFS.open(EVENT_LOG_FILE,"r");if(!f)return offlineAckCapacity;
+  uint16_t count=0;bool overflow=false;OfflineLogRecord r;
+  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r)){
+    if(!validObject(r)||!knownOfflineLogRecordType(r.recordType)){
+      offlineJournalHealthy=false;overflow=true;break;
+    }
+    if(r.recordType!=(uint8_t)LogRecordType::ACK&&r.recordType!=(uint8_t)LogRecordType::REJECT)continue;
+    if(!sessionReferencesOfflineEvent(r.eventId))continue;
+    bool duplicate=false;for(uint16_t i=0;i<count;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){duplicate=true;break;}
+    if(!duplicate){if(count<offlineAckCapacity)safeCopy(offlineAckScratch[count++],64,r.eventId);else overflow=true;}
+  }
+  f.close();return overflow?offlineAckCapacity:count;
+}
+
+bool compactEventLogIfNeeded();
+bool eventHasTerminalRecord(const char* eventId){
+  if(!fsReady||!eventId||!eventId[0])return false;
+  File f=LittleFS.open(EVENT_LOG_FILE,"r");if(!f)return false;OfflineLogRecord r;
+  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r))
+    if(validObject(r)&&(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT)&&!strcmp(r.eventId,eventId)){f.close();return true;}
+  f.close();return false;
+}
 bool appendLogRecord(OfflineLogRecord &r) {
-  if(!fsReady)return false;
+  if(!fsReady||!offlineJournalHealthy)return false;
   const size_t total=LittleFS.totalBytes(),used=LittleFS.usedBytes();
-  if(total&&used*100U/total>=95U){setError(-41,"BỘ NHỚ ĐÃ ĐẦY - BÁO QUẢN LÝ");return false;}
+  const bool terminal=r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT;
+  if(terminal&&countTerminalOfflineRecords()>=offlineAckCapacity){
+    compactEventLogIfNeeded();
+    if(countTerminalOfflineRecords()>=offlineAckCapacity){setError(-41,"NHAT KY OFFLINE CAN PHUC HOI");return false;}
+  }
+  if(total){
+    const uint32_t pending=countPendingOfflineEvents();
+    const uint32_t retained=countRetainedSessionTerminalRecords();
+    uint32_t liveRecords=pending+retained+2U;
+    if(terminal){
+      // Reserve for a successful response's ACK and atomic compacted journal.
+      // Pending count includes the event being acknowledged, so this is
+      // deliberately conservative and leaves room for referenced session ACKs.
+      liveRecords=pending+retained+2U;
+    }else{
+      // The newly admitted business event must itself retain enough space for
+      // its eventual ACK/REJECT and the atomic compacted output.
+      liveRecords=pending+1U+retained+2U;
+    }
+    const size_t reserve=mfoj::compactedJournalReserve(liveRecords,sizeof(r),4096U);
+    if(!mfoj::canAppendRecordWithReserve(total,used,sizeof(r),reserve)){
+      setError(-41,"BỘ NHỚ ĐÃ ĐẦY - KHÔNG LƯU ĐƯỢC GIAO DỊCH");return false;
+    }
+  }
   if(total&&used*100U/total>=85U)Serial.printf("[OFFLINE] storage warning used=%u%%\n",(unsigned)(used*100U/total));
   sealObject(r); File f=LittleFS.open(EVENT_LOG_FILE,"a");if(!f)return false;
-  size_t n=f.write((uint8_t*)&r,sizeof(r));f.flush();f.close();return n==sizeof(r);
+  size_t n=f.write((uint8_t*)&r,sizeof(r));f.flush();f.close();
+  if(n!=sizeof(r)){offlineJournalHealthy=false;Serial.println("[OFFLINE] partial record write; journal preserved and writes paused");return false;}
+  pendingOfflineCountCacheValid=false;
+  if(terminal&&mfoj::shouldCompactAckJournal(countTerminalOfflineRecords(),offlineAckCapacity))compactEventLogIfNeeded();
+  return true;
 }
 bool appendAck(const char* eventId){OfflineLogRecord a;memset(&a,0,sizeof(a));a.magic=OFF_MAGIC;a.version=OFF_VERSION;a.recordType=(uint8_t)LogRecordType::ACK;safeCopy(a.eventId,sizeof(a.eventId),eventId);return appendLogRecord(a);}
 bool appendReject(const char* eventId,const char* reason){OfflineLogRecord a;memset(&a,0,sizeof(a));a.magic=OFF_MAGIC;a.version=OFF_VERSION;a.recordType=(uint8_t)LogRecordType::REJECT;safeCopy(a.eventId,sizeof(a.eventId),eventId);safeCopy(a.operationName,sizeof(a.operationName),reason);return appendLogRecord(a);}
@@ -1328,6 +1472,36 @@ bool eventAnswered(const char* eventId){
   File f=LittleFS.open(EVENT_LOG_FILE,"r");if(!f)return false;OfflineLogRecord r;
   while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r)){if(validObject(r)&&(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT)&&!strcmp(r.eventId,eventId)){f.close();return true;}}
   f.close();return false;
+}
+
+static bool abnormalResetReason(esp_reset_reason_t reason){
+  return reason==ESP_RST_TASK_WDT||reason==ESP_RST_INT_WDT||reason==ESP_RST_WDT||reason==ESP_RST_PANIC;
+}
+
+static void recordBootHealth(){
+  Preferences bootPrefs;
+  if(!bootPrefs.begin("mesflow",false)){safeDegradedMode=true;safeCopy(safeModeReason,sizeof(safeModeReason),"BOOT_GUARD_NVS_UNAVAILABLE");return;}
+  kioskBootCount=bootPrefs.getULong("boot_count",0)+1;
+  abnormalBootStreak=bootPrefs.getUChar("abn_boots",0);
+  if(abnormalResetReason(bootResetReason)&&abnormalBootStreak<255)abnormalBootStreak++;
+  const bool countOk=bootPrefs.putULong("boot_count",kioskBootCount)==sizeof(kioskBootCount);
+  const bool streakOk=bootPrefs.putUChar("abn_boots",abnormalBootStreak)==sizeof(abnormalBootStreak);
+  bootPrefs.end();
+  safeDegradedMode=!countOk||!streakOk||mfoj::shouldEnterSafeMode(abnormalBootStreak);
+  if(safeDegradedMode)safeCopy(safeModeReason,sizeof(safeModeReason),countOk&&streakOk?"WATCHDOG_OR_PANIC_STREAK":"BOOT_GUARD_NVS_WRITE_FAILED");
+  else safeModeReason[0]='\0';
+}
+
+static void clearAbnormalBootStreakAfterStableHealth(){
+  static uint32_t healthySince=0;
+  if(!abnormalBootStreak||safeDegradedMode||!rt.online||WiFi.status()!=WL_CONNECTED||heartbeatFailCount||
+     !lastHeartbeatAt||millis()-lastHeartbeatAt>2*HEARTBEAT_MS||hasPendingTransaction()||
+     countPendingOfflineEvents()>0||otaInstallInProgress){healthySince=0;return;}
+  if(!healthySince){healthySince=millis();return;}
+  if(millis()-healthySince<10UL*60UL*1000UL)return;
+  Preferences p;if(!p.begin("mesflow",false))return;
+  const bool cleared=p.putUChar("abn_boots",0)==sizeof(uint8_t);p.end();
+  if(cleared){abnormalBootStreak=0;healthySince=millis();}
 }
 bool finishPendingFor(const char* workerQr,const char* opQr,int opId){
   if(!fsReady||!offlineBuffersReady||countPendingOfflineEvents()==0)return false;
@@ -1419,28 +1593,112 @@ void recoverOfflineSessionIntents(){
   if(!fsReady)return; bool changed=false;
   for(uint16_t i=0;i<offlineSessionCount;i++){
     OfflineSession &s=offlineSessions[i];
-    if(s.startEventId[0] && !eventExistsInLog(s.startEventId)) appendOfflineEventWithIdentity(OfflineEventType::START,s.startEventId,s.startSequence,s.localSessionId,s.workerQr,s.workerName,s.operationQr,s.operationName,0,0,s.startEpoch);
+    if(s.startEventId[0] && !eventExistsInLog(s.startEventId) && !eventAnswered(s.startEventId)) appendOfflineEventWithIdentity(OfflineEventType::START,s.startEventId,s.startSequence,s.localSessionId,s.workerQr,s.workerName,s.operationQr,s.operationName,0,0,s.startEpoch);
     if(s.finishPending && s.finishEventId[0]){
-      if(!eventExistsInLog(s.finishEventId)) appendOfflineEventWithIdentity(OfflineEventType::FINISH,s.finishEventId,s.finishSequence,s.localSessionId,s.workerQr,s.workerName,s.operationQr,s.operationName,s.finishGoodQty,s.finishDefectQty,s.finishEpoch,strncmp(s.workerName,"RW:",3)==0?atoi(s.workerName+3):0);
+      if(!eventExistsInLog(s.finishEventId) && !eventAnswered(s.finishEventId)) appendOfflineEventWithIdentity(OfflineEventType::FINISH,s.finishEventId,s.finishSequence,s.localSessionId,s.workerQr,s.workerName,s.operationQr,s.operationName,s.finishGoodQty,s.finishDefectQty,s.finishEpoch,strncmp(s.workerName,"RW:",3)==0?atoi(s.workerName+3):0);
       for(uint16_t j=i+1;j<offlineSessionCount;j++)offlineSessions[j-1]=offlineSessions[j];offlineSessionCount--;i--;changed=true;
     }
   }
   if(changed)saveOfflineSessions();
 }
 
-// The append-only log was never compacted: after ~250 START/FINISH cycles the
-// 500-entry ACK scratch overflowed, answered events looked pending again and
-// were resent forever ("BO NHO OFFLINE DAY"), and every loop re-read a growing
-// file. Once EVERYTHING is answered the log carries no information the server
-// does not have, so it is dropped. Open local sessions are kept (their own
-// file); a START re-added at boot by recoverOfflineSessionIntents() is
-// answered "duplicate" by the server (same client_event_id).
 constexpr size_t EVENT_LOG_COMPACT_BYTES = 48U * 1024U;
-void compactEventLogIfDrained(){
-  if(!fsReady||!LittleFS.exists(EVENT_LOG_FILE))return;
-  File f=LittleFS.open(EVENT_LOG_FILE,"r");if(!f)return;const size_t size=f.size();f.close();
-  if(size<EVENT_LOG_COMPACT_BYTES||countPendingOfflineEvents()!=0)return;
-  if(LittleFS.remove(EVENT_LOG_FILE))Serial.printf("[OFFLINE] nhat ky da dong bo het (%u bytes) -> xoa\n",(unsigned)size);
+bool validateEventLogFile(const char* path){
+  if(!LittleFS.exists(path))return false;
+  File f=LittleFS.open(path,"r");if(!f)return false;
+  if(f.size()%sizeof(OfflineLogRecord)!=0){f.close();return false;}
+  OfflineLogRecord r;bool valid=true;
+  while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r))if(!validObject(r)||!knownOfflineLogRecordType(r.recordType)){valid=false;break;}
+  f.close();return valid;
+}
+bool recoverEventLogCompaction(){
+  if(!fsReady)return false;
+  if(LittleFS.exists(EVENT_LOG_FILE)){
+    if(!validateEventLogFile(EVENT_LOG_FILE)){
+      if(!LittleFS.exists(EVENT_LOG_BAK_FILE)||!validateEventLogFile(EVENT_LOG_BAK_FILE)||LittleFS.exists(EVENT_LOG_BAD_FILE))return false;
+      if(!LittleFS.rename(EVENT_LOG_FILE,EVENT_LOG_BAD_FILE))return false;
+      if(!LittleFS.rename(EVENT_LOG_BAK_FILE,EVENT_LOG_FILE))return false;
+      if(LittleFS.exists(EVENT_LOG_TMP_FILE))LittleFS.remove(EVENT_LOG_TMP_FILE);
+      Serial.println("[OFFLINE] invalid primary preserved; restored verified journal backup");
+      return true;
+    }
+    if(LittleFS.exists(EVENT_LOG_TMP_FILE))LittleFS.remove(EVENT_LOG_TMP_FILE);
+    if(LittleFS.exists(EVENT_LOG_BAK_FILE))LittleFS.remove(EVENT_LOG_BAK_FILE);
+    return true;
+  }
+  if(LittleFS.exists(EVENT_LOG_BAK_FILE)){
+    if(!validateEventLogFile(EVENT_LOG_BAK_FILE))return false;
+    if(!LittleFS.rename(EVENT_LOG_BAK_FILE,EVENT_LOG_FILE))return false;
+    if(LittleFS.exists(EVENT_LOG_TMP_FILE))LittleFS.remove(EVENT_LOG_TMP_FILE);
+    Serial.println("[OFFLINE] compact interrupted; restored original journal backup");
+    return true;
+  }
+  // A temp file without either source file is not promoted automatically.
+  // Keep it for diagnosis and fail closed instead of guessing its completeness.
+  if(LittleFS.exists(EVENT_LOG_TMP_FILE))return false;
+  return true;
+}
+
+bool compactEventLogIfNeeded(){
+  if(!fsReady||!offlineBuffersReady||!LittleFS.exists(EVENT_LOG_FILE))return false;
+  File in=LittleFS.open(EVENT_LOG_FILE,"r");if(!in)return false;
+  const size_t size=in.size();
+  if(size%sizeof(OfflineLogRecord)!=0){offlineJournalHealthy=false;in.close();Serial.println("[OFFLINE] journal size invalid; preserved without compaction");return false;}
+  const uint32_t terminalCount=countTerminalOfflineRecords();
+  if(terminalCount==0){in.close();return false;}
+  if(size<EVENT_LOG_COMPACT_BYTES&&!mfoj::shouldCompactAckJournal(terminalCount,offlineAckCapacity)){in.close();return false;}
+
+  uint16_t ackCount=0;bool overflow=false;OfflineLogRecord r;
+  while(in.read((uint8_t*)&r,sizeof(r))==sizeof(r)){
+    if(!validObject(r)||!knownOfflineLogRecordType(r.recordType)){offlineJournalHealthy=false;in.close();Serial.println("[OFFLINE] invalid record; preserved without compaction");return false;}
+    if(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT){
+      bool duplicate=false;for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){duplicate=true;break;}
+      if(!duplicate){if(ackCount<offlineAckCapacity)safeCopy(offlineAckScratch[ackCount++],64,r.eventId);else overflow=true;}
+    }
+  }
+  if(!in.seek(0)){in.close();return false;}
+  if(LittleFS.exists(EVENT_LOG_TMP_FILE))LittleFS.remove(EVENT_LOG_TMP_FILE);
+  File out=LittleFS.open(EVENT_LOG_TMP_FILE,"w");if(!out){in.close();return false;}
+  size_t kept=0;
+  while(in.read((uint8_t*)&r,sizeof(r))==sizeof(r)){
+    if(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT){
+      if(sessionReferencesOfflineEvent(r.eventId)){
+        if(out.write((uint8_t*)&r,sizeof(r))!=sizeof(r)){in.close();out.close();LittleFS.remove(EVENT_LOG_TMP_FILE);return false;}
+        kept++;
+      }
+      continue;
+    }
+    if(r.recordType!=(uint8_t)LogRecordType::EVENT)continue;
+    bool answered=false;
+    if(!overflow){for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){answered=true;break;}}
+    else answered=eventHasTerminalRecord(r.eventId);
+    if(!answered){if(out.write((uint8_t*)&r,sizeof(r))!=sizeof(r)){in.close();out.close();LittleFS.remove(EVENT_LOG_TMP_FILE);return false;}kept++;}
+  }
+  in.close();out.flush();out.close();
+
+  File verify=LittleFS.open(EVENT_LOG_TMP_FILE,"r");if(!verify)return false;
+  size_t verified=0;while(verify.read((uint8_t*)&r,sizeof(r))==sizeof(r)){
+    const bool event=r.recordType==(uint8_t)LogRecordType::EVENT;
+    const bool retainedTerminal=(r.recordType==(uint8_t)LogRecordType::ACK||r.recordType==(uint8_t)LogRecordType::REJECT)&&sessionReferencesOfflineEvent(r.eventId);
+    if(!validObject(r)||(!event&&!retainedTerminal)){verify.close();return false;}
+    verified++;
+  }
+  const bool valid=verify.size()==verified*sizeof(OfflineLogRecord)&&verified==kept;verify.close();if(!valid)return false;
+
+  if(LittleFS.exists(EVENT_LOG_BAK_FILE))LittleFS.remove(EVENT_LOG_BAK_FILE);
+  if(!LittleFS.rename(EVENT_LOG_FILE,EVENT_LOG_BAK_FILE))return false;
+  if(!LittleFS.rename(EVENT_LOG_TMP_FILE,EVENT_LOG_FILE)){
+    LittleFS.rename(EVENT_LOG_BAK_FILE,EVENT_LOG_FILE);
+    return false;
+  }
+  // New primary is already verified. If power fails before this cleanup, boot
+  // trusts the primary and removes the redundant backup.
+  LittleFS.remove(EVENT_LOG_BAK_FILE);
+  pendingOfflineCountCacheValid=false;
+  Serial.printf("[OFFLINE] journal compacted records=%u terminal=%lu bytes=%u->%u\n",
+                (unsigned)kept,(unsigned long)terminalCount,(unsigned)size,
+                (unsigned)(kept*sizeof(OfflineLogRecord)));
+  return true;
 }
 
 bool readOldestPendingEvent(OfflineLogRecord &out){
@@ -1463,16 +1721,20 @@ static void backgroundError(int status,const char* message){
 }
 
 bool syncOneOfflineEvent(){
-  if(!rt.bound||WiFi.status()!=WL_CONNECTED)return false;OfflineLogRecord e;if(!readOldestPendingEvent(e))return true;
+  if(safeDegradedMode||!rt.bound||WiFi.status()!=WL_CONNECTED||scannerFrameLength||ScannerSerial.available()>0||
+     (lastUserActionAt&&millis()-lastUserActionAt<1500UL)||!backgroundMemoryAllowed())return false;
+  OfflineLogRecord e;if(!readOldestPendingEvent(e))return true;
+  ++offlineSyncAttempts;
   DynamicJsonDocument req(2304),resp(2048);req["device_id"]=DEVICE_ID;req["kiosk_id"]=DEVICE_ID;req["station_code"]=STATION_CODE;req["app_version"]=APP_VERSION;
   JsonArray events=req.createNestedArray("events");JsonObject x=events.createNestedObject();x["client_event_id"]=e.eventId;x["event_id"]=e.eventId;x["event_type"]=e.eventType==(uint8_t)OfflineEventType::START?"START":"FINISH";x["local_session_id"]=e.localSessionId;x["session_trace_id"]=e.localSessionId;x["worker_qr"]=e.workerQr;x["operation_qr"]=e.operationQr;x["good_qty"]=e.goodQty;x["defect_qty"]=e.defectQty;x["repairable_qty"]=(e.eventType==(uint8_t)OfflineEventType::FINISH&&strncmp(e.workerName,"RW:",3)==0)?atoi(e.workerName+3):0;x["scrap_qty"]=e.defectQty-(int)x["repairable_qty"];x["local_sequence"]=e.sequence;x["device_sequence"]=e.sequence;x["boot_id"]=String(e.bootId,HEX);x["device_uptime_ms"]=0;x["event_time_epoch"]=e.eventEpoch;x["time_quality"]=e.eventEpoch?"synced":"unknown";x["offline_snapshot_revision"]=offlineSnapshotRevision;x["offline"]=true;x["sync_status"]="pending";
   suppressNetworkUiErrors=true;
   const bool posted=httpPostJson(OFFLINE_SYNC_PATH,req,resp,true,true);
   suppressNetworkUiErrors=false;
-  if(!posted)return false;
-  JsonArray results=resp["results"].as<JsonArray>();if(results.isNull()||!results.size()){backgroundError(-49,"SYNC KHONG CO ACK");return false;}
+  lastOfflineSyncHttpStatus=rt.lastHttpStatus;
+  if(!posted){safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),"HTTP_OR_TRANSPORT_FAIL");return false;}
+  JsonArray results=resp["results"].as<JsonArray>();if(results.isNull()||!results.size()){safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),"ACK_MISSING");backgroundError(-49,"SYNC KHONG CO ACK");return false;}
   const char* status=results[0]["status"]|"";const char* ackId=results[0]["event_id"]|"";
-  if(strcmp(ackId,e.eventId)!=0){backgroundError(-50,"ACK SAI EVENT");return false;}
+  if(strcmp(ackId,e.eventId)!=0){safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),"ACK_ID_MISMATCH");backgroundError(-50,"ACK SAI EVENT");return false;}
   if(!strcmp(status,"rejected")){
     // BUG (found 2026-08-22, round 3): the server correctly rejects a
     // business-invalid offline START/FINISH (e.g. Operation's PO already
@@ -1498,7 +1760,7 @@ bool syncOneOfflineEvent(){
     // Session Exceptions path which never covers an ordinary offline reject).
     sendKioskEvent("OFFLINE_SYNC_REJECTED","ERROR",notifyMsg,"Kiem tra OP/PO va bao quan doc",0);
     if(!appendReject(e.eventId,reasonCode)){backgroundError(-52,"KHONG LUU DUOC REJECT");return false;}
-    lastOfflineSyncEpoch=currentEpoch();
+    lastOfflineSyncEpoch=currentEpoch();lastOfflineAckAtEpoch=lastOfflineSyncEpoch;safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),"REJECTED");
     // On-device visibility for whoever is at the kiosk right now. Short,
     // no-diacritic text -- same convention as every other setError() call
     // in this file -- rather than the raw (possibly long, diacritic) server
@@ -1506,9 +1768,9 @@ bool syncOneOfflineEvent(){
     setError(0,isStart?"BI TU CHOI - PO CHUA/DA XONG":"BI TU CHOI - BAO QUAN DOC");
     return true;
   }
-  if(strcmp(status,"accepted")&&strcmp(status,"duplicate")){backgroundError(-51,"SERVER TAM THOI TU CHOI");return false;}
-  if(!appendAck(e.eventId)){backgroundError(-52,"KHONG LUU DUOC ACK");return false;}
-  lastOfflineSyncEpoch=currentEpoch();Serial.printf("[OFFLINE SYNC] %s -> %s, pending=%u\n",e.eventId,status,countPendingOfflineEvents());return true;
+  if(strcmp(status,"accepted")&&strcmp(status,"duplicate")){safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),"UNKNOWN_ACK_STATUS");backgroundError(-51,"SERVER TAM THOI TU CHOI");return false;}
+  if(!appendAck(e.eventId)){safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),"ACK_NOT_DURABLE");backgroundError(-52,"KHONG LUU DUOC ACK");return false;}
+  lastOfflineSyncEpoch=currentEpoch();lastOfflineAckAtEpoch=lastOfflineSyncEpoch;safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),status);Serial.printf("[OFFLINE SYNC] %s -> %s, pending=%u\n",e.eventId,status,countPendingOfflineEvents());return true;
 }
 
 bool convertPendingTransactionToOfflineQueue(){
@@ -3123,7 +3385,7 @@ static String formatUptime(uint32_t seconds) {
 }
 
 static void handleDeviceHealthApi() {
-  DynamicJsonDocument doc(4096);
+  DynamicJsonDocument doc(5120);
   const bool wifiOk = WiFi.status() == WL_CONNECTED;
   const uint32_t now = millis();
   const uint32_t heapTotal = ESP.getHeapSize();
@@ -3147,7 +3409,11 @@ static void handleDeviceHealthApi() {
   device["station"] = STATION_CODE;
   device["uptime_seconds"] = now / 1000UL;
   device["uptime"] = formatUptime(now / 1000UL);
-  device["reset_reason"] = "See boot log";
+  device["reset_reason"] = resetReasonName(bootResetReason);
+  device["boot_count"] = kioskBootCount;
+  device["abnormal_reset_streak"] = abnormalBootStreak;
+  device["safe_mode"] = safeDegradedMode;
+  device["safe_mode_reason"] = safeDegradedMode ? safeModeReason : "";
 
   JsonObject cpu = doc.createNestedObject("cpu");
   cpu["frequency_mhz"] = ESP.getCpuFreqMHz();
@@ -3162,6 +3428,8 @@ static void handleDeviceHealthApi() {
   memory["heap_largest_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
   memory["psram_total"] = psramTotal;
   memory["psram_free"] = psramFree;
+  memory["background_deferred"] = backgroundMemoryGuard.deferred();
+  memory["low_memory_deferrals"] = lowMemoryDeferrals;
 
   JsonObject storage = doc.createNestedObject("storage");
   storage["flash_size"] = ESP.getFlashChipSize();
@@ -3209,6 +3477,27 @@ static void handleDeviceHealthApi() {
   hardware["last_input_age_ms"] = lastInputAtMs == 0 ? 0 : now - lastInputAtMs;
   hardware["input_event_count"] = inputEventCount;
   hardware["last_input_preview"] = lastInputPreview;
+  hardware["free_heap"] = heapFree;
+  hardware["min_free_heap"] = ESP.getMinFreeHeap();
+  hardware["largest_free_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  hardware["psram_total"] = psramTotal;
+  hardware["psram_free"] = psramFree;
+  hardware["littlefs_total_bytes"] = fsTotal;
+  hardware["littlefs_used_bytes"] = fsUsed;
+  hardware["littlefs_free_bytes"] = fsTotal >= fsUsed ? fsTotal - fsUsed : 0;
+  hardware["telemetry_queue_count"] = actionQueueCount();
+  hardware["telemetry_dropped_count"] = actionQueueDropped;
+  hardware["background_memory_deferred"] = backgroundMemoryGuard.deferred();
+  hardware["low_memory_deferrals"] = lowMemoryDeferrals;
+  hardware["offline_ack_records"] = countTerminalOfflineRecords();
+  hardware["offline_oldest_age_seconds"] = oldestPendingOfflineAgeSeconds();
+  hardware["offline_sync_attempts"] = offlineSyncAttempts;
+  hardware["offline_sync_http_status"] = lastOfflineSyncHttpStatus;
+  hardware["offline_sync_result"] = lastOfflineSyncResult;
+  hardware["offline_sync_retries"] = offlineSyncFailures;
+  hardware["offline_last_ack_epoch"] = lastOfflineAckAtEpoch;
+  hardware["loop_alive_age_ms"] = now - lastLoopAliveAt;
+  hardware["main_loop_gap_max_ms"] = maxMainLoopGapMs;
 
   JsonObject mes = doc.createNestedObject("mes");
   mes["bound"] = rt.bound;
@@ -3217,6 +3506,18 @@ static void handleDeviceHealthApi() {
   mes["workers"] = workerCacheCount;
   mes["operations"] = operationCacheCount;
   mes["offline_queue"] = countPendingOfflineEvents();
+  mes["telemetry_queue"] = actionQueueCount();
+  mes["telemetry_dropped"] = actionQueueDropped;
+  mes["offline_oldest_age_seconds"] = oldestPendingOfflineAgeSeconds();
+  mes["offline_sync_result"] = lastOfflineSyncResult;
+  mes["offline_sync_http_status"] = lastOfflineSyncHttpStatus;
+  mes["offline_sync_attempts"] = offlineSyncAttempts;
+  mes["offline_sync_retries"] = offlineSyncFailures;
+  mes["offline_last_ack_epoch"] = lastOfflineAckAtEpoch;
+  mes["storage_status"] = !fsReady ? "MOUNT_FAILED" : (offlineJournalHealthy ? "READY" : "JOURNAL_FAULT_PRESERVED");
+  mes["telemetry_storage_status"] = actionQueueHealthy ? "READY" : "RECOVERY_FAILED_PRESERVED";
+  mes["safe_mode"] = safeDegradedMode;
+  mes["safe_mode_reason"] = safeModeReason;
   mes["pending_transaction"] = hasPendingTransaction();
   mes["last_error"] = rt.lastError;
 
@@ -4014,7 +4315,9 @@ void drawReady(uint8_t frame = 0) {
   drawIndustrialHeader(rt.online ? C_OK : C_ERR);
   drawPageTitle(rt.online ? "QUÉT THẺ NHÂN VIÊN" : "MẤT KẾT NỐI", rt.online ? C_TEXT : C_ERR);
   drawCenteredTextFit("Đưa mã vào máy quét", SCREEN_LEFT_MARGIN, 166, 216, 36, FONT_SECTION, FONT_SECTION, 1, C_MUTED);
-  drawFooter("", "");
+  if(!fsReady||!offlineJournalHealthy)drawFooter("LỖI LƯU TRỮ — GIỮ NGUYÊN DỮ LIỆU","BÁO QUẢN LÝ");
+  else if(!backgroundMemoryAllowed())drawFooter("BỘ NHỚ THẤP — TẠM DỪNG TÁC VỤ NỀN","");
+  else drawFooter("", "");
 }
 
 void drawLoading(const char* title, const char* line) {
@@ -4530,17 +4833,30 @@ void endSessionTrace() {
   sessionTraceId[0] = '\0';
 }
 
-void nextClientEventId(char* out, size_t outSize) {
-  ++clientEventCounter;
-  snprintf(out, outSize, "%s-%08lu", DEVICE_ID, static_cast<unsigned long>(clientEventCounter));
-  if ((clientEventCounter & 0x0F) == 0) {
-    prefs.begin("mesflow", false);
-    prefs.putULong("evt_counter", clientEventCounter);
-    prefs.end();
-  }
+bool reserveClientEventIdBlock() {
+  constexpr uint32_t BLOCK_SIZE = 16;
+  uint32_t limit=0;
+  if (!DEVICE_UUID[0] || !mfoj::nextTelemetryCounterLimit(clientEventCounter,BLOCK_SIZE,limit)) return false;
+  if(!prefs.begin("mesflow", false))return false;
+  const size_t written = prefs.putULong("evt_counter", limit);
+  prefs.end();
+  if (written != sizeof(limit)) return false;
+  clientEventCounterLimit = limit;
+  return true;
 }
 
-bool postActionPayload(const String& payload) {
+bool nextClientEventId(char* out, size_t outSize) {
+  if (!clientEventIdsReady || !out || !outSize) return false;
+  if (clientEventCounter >= clientEventCounterLimit && !reserveClientEventIdBlock()) {
+    clientEventIdsReady = false;
+    return false;
+  }
+  ++clientEventCounter;
+  return mfoj::formatTelemetryId(DEVICE_UUID, clientEventCounter, out, outSize);
+}
+
+bool postActionPayload(const String& payload, int* responseStatus = nullptr) {
+  if (responseStatus) *responseStatus = 0;
   if (!rt.bound || WiFi.status() != WL_CONNECTED) return false;
   MesHttpSession net;
   char url[320];
@@ -4551,6 +4867,7 @@ bool postActionPayload(const String& payload) {
   addAuthHeaders(http);
   int status = http.POST(payload);
   net.end();
+  if (responseStatus) *responseStatus = status;
   // Deliberately do not call setError(): telemetry must never change kiosk UI.
   return status >= 200 && status < 300;
 }
@@ -4564,30 +4881,106 @@ uint16_t actionQueueCount() {
   f.close();
   return count;
 }
+bool validateActionQueueFile(const char* path){
+  if(!LittleFS.exists(path))return false;
+  File f=LittleFS.open(path,"r");if(!f)return false;
+  bool valid=true;
+  while(f.available()){
+    String line=f.readStringUntil('\n');if(!line.length())continue;
+    DynamicJsonDocument doc(2048);if(deserializeJson(doc,line)||!doc.is<JsonObject>()){valid=false;break;}
+  }
+  f.close();return valid;
+}
+
+bool recoverActionQueueFiles(){
+  if(LittleFS.exists(ACTION_QUEUE_PATH)){
+    if(!validateActionQueueFile(ACTION_QUEUE_PATH)){
+      if(!LittleFS.exists(ACTION_QUEUE_BAK_PATH)||!validateActionQueueFile(ACTION_QUEUE_BAK_PATH)||LittleFS.exists(ACTION_QUEUE_BAD_PATH)){
+        actionQueueHealthy=false;return false;
+      }
+      if(!LittleFS.rename(ACTION_QUEUE_PATH,ACTION_QUEUE_BAD_PATH)||!LittleFS.rename(ACTION_QUEUE_BAK_PATH,ACTION_QUEUE_PATH)){
+        actionQueueHealthy=false;return false;
+      }
+      if(LittleFS.exists(ACTION_QUEUE_TMP_PATH))LittleFS.remove(ACTION_QUEUE_TMP_PATH);
+      Serial.println("[TELEMETRY] invalid queue preserved; restored verified backup");return true;
+    }
+    if(LittleFS.exists(ACTION_QUEUE_TMP_PATH))LittleFS.remove(ACTION_QUEUE_TMP_PATH);
+    if(LittleFS.exists(ACTION_QUEUE_BAK_PATH))LittleFS.remove(ACTION_QUEUE_BAK_PATH);
+    return true;
+  }
+  if(LittleFS.exists(ACTION_QUEUE_BAK_PATH)){
+    if(!validateActionQueueFile(ACTION_QUEUE_BAK_PATH)||!LittleFS.rename(ACTION_QUEUE_BAK_PATH,ACTION_QUEUE_PATH)){
+      actionQueueHealthy=false;return false;
+    }
+    if(LittleFS.exists(ACTION_QUEUE_TMP_PATH))LittleFS.remove(ACTION_QUEUE_TMP_PATH);
+    Serial.println("[TELEMETRY] interrupted replacement; restored verified backup");return true;
+  }
+  if(LittleFS.exists(ACTION_QUEUE_TMP_PATH)){
+    if(!validateActionQueueFile(ACTION_QUEUE_TMP_PATH)||!LittleFS.rename(ACTION_QUEUE_TMP_PATH,ACTION_QUEUE_PATH)){
+      actionQueueHealthy=false;return false;
+    }
+    Serial.println("[TELEMETRY] recovered verified complete temp queue");
+  }
+  return true;
+}
+size_t actionQueueBytes(){
+  if(!LittleFS.exists(ACTION_QUEUE_PATH))return 0;
+  File f=LittleFS.open(ACTION_QUEUE_PATH,"r");if(!f)return 0;
+  const size_t size=f.size();f.close();return size;
+}
+
+// Remove one acknowledged/dropped telemetry line by verified temp + backup
+// replacement. The durable offline business journal is a separate file.
+bool rewriteActionQueueSkippingFirst(){
+  File in=LittleFS.open(ACTION_QUEUE_PATH,"r");
+  if(!in)return true;
+  if(LittleFS.exists(ACTION_QUEUE_TMP_PATH))LittleFS.remove(ACTION_QUEUE_TMP_PATH);
+  File out=LittleFS.open(ACTION_QUEUE_TMP_PATH,"w");if(!out){in.close();return false;}
+  bool skipped=false;bool writeOk=true;
+  while(in.available()){
+    String line=in.readStringUntil('\n');if(!line.length())continue;
+    if(!skipped){skipped=true;continue;}
+    if(out.println(line)==0){writeOk=false;break;}
+  }
+  in.close();out.flush();out.close();
+  if(!writeOk){LittleFS.remove(ACTION_QUEUE_TMP_PATH);return false;}
+  File verify=LittleFS.open(ACTION_QUEUE_TMP_PATH,"r");if(!verify)return false;
+  bool valid=true;while(verify.available()){String line=verify.readStringUntil('\n');if(!line.length())continue;DynamicJsonDocument doc(2048);if(deserializeJson(doc,line)){valid=false;break;}}
+  verify.close();if(!valid)return false;
+  if(LittleFS.exists(ACTION_QUEUE_BAK_PATH))LittleFS.remove(ACTION_QUEUE_BAK_PATH);
+  if(!LittleFS.rename(ACTION_QUEUE_PATH,ACTION_QUEUE_BAK_PATH))return false;
+  if(!LittleFS.rename(ACTION_QUEUE_TMP_PATH,ACTION_QUEUE_PATH)){
+    LittleFS.rename(ACTION_QUEUE_BAK_PATH,ACTION_QUEUE_PATH);return false;
+  }
+  LittleFS.remove(ACTION_QUEUE_BAK_PATH);
+  return true;
+}
 
 bool enqueueActionPayload(const String& payload) {
-  if (!fsReady) return false;
-  // Keep the newest ACTION_QUEUE_MAX events. Rewrite only when at capacity.
-  uint16_t count = actionQueueCount();
-  if (count >= ACTION_QUEUE_MAX) {
-    File in = LittleFS.open(ACTION_QUEUE_PATH, "r");
-    File out = LittleFS.open(ACTION_QUEUE_TMP_PATH, "w");
-    if (!in || !out) { if (in) in.close(); if (out) out.close(); return false; }
-    bool skipped = false;
-    while (in.available()) {
-      String line = in.readStringUntil('\n');
-      if (!line.length()) continue;
-      if (!skipped) { skipped = true; ++actionQueueDropped; continue; }
-      out.println(line);
-    }
-    in.close(); out.close();
-    LittleFS.remove(ACTION_QUEUE_PATH);
-    LittleFS.rename(ACTION_QUEUE_TMP_PATH, ACTION_QUEUE_PATH);
+  if (!fsReady || !actionQueueHealthy || payload.length() > 2048 || payload.length()+1 > ACTION_QUEUE_MAX_BYTES) return false;
+  if(!backgroundMemoryAllowed()){++actionQueueDropped;return false;}
+  const size_t fsTotal=LittleFS.totalBytes(),fsUsed=LittleFS.usedBytes();
+  const uint32_t pending=countPendingOfflineEvents();
+  const uint32_t retained=countRetainedSessionTerminalRecords();
+  const size_t reserve=mfoj::compactedJournalReserve(pending+retained+2U,sizeof(OfflineLogRecord),4096U);
+  if(fsTotal&&!mfoj::canAppendRecordWithReserve(fsTotal,fsUsed,payload.length()+1,reserve)){
+    ++actionQueueDropped;return false;
   }
+  // Keep the newest ACTION_QUEUE_MAX telemetry records. The business journal
+  // is separate and is never evicted by telemetry pressure.
+  uint16_t count = actionQueueCount();
+  size_t bytes = actionQueueBytes();
+  while ((count >= ACTION_QUEUE_MAX || bytes + payload.length() + 1 > ACTION_QUEUE_MAX_BYTES) && count > 0) {
+    if(!rewriteActionQueueSkippingFirst())return false;
+    ++actionQueueDropped;count=actionQueueCount();bytes=actionQueueBytes();
+  }
+  if(count>=ACTION_QUEUE_MAX||bytes+payload.length()+1>ACTION_QUEUE_MAX_BYTES)return false;
   File f = LittleFS.open(ACTION_QUEUE_PATH, "a");
   if (!f) return false;
-  bool ok = f.println(payload) > 0;
+  const size_t expected=payload.length()+1;
+  bool ok = f.println(payload) == expected;
   f.close();
+  if(!ok){actionQueueHealthy=false;Serial.println("[TELEMETRY] partial queue append; preserved and writes paused");}
   return ok;
 }
 
@@ -4596,7 +4989,7 @@ bool emitActionEvent(const char* eventType, const char* category,
                      uint32_t durationMs, const char* message,
                      const char* errorCode, const char* inputType) {
   DynamicJsonDocument event(2048);
-  char eventId[112]; nextClientEventId(eventId, sizeof(eventId));
+  char eventId[112]; if (!nextClientEventId(eventId, sizeof(eventId))) return false;
   event["client_event_id"] = eventId;
   event["session_trace_id"] = sessionTraceId;
   event["device_id"] = DEVICE_ID;
@@ -4627,7 +5020,8 @@ bool emitActionEvent(const char* eventType, const char* category,
 }
 
 void serviceActionEventQueue() {
-  if (!fsReady || !rt.bound || WiFi.status() != WL_CONNECTED) return;
+  if (safeDegradedMode || !fsReady || !actionQueueHealthy || !rt.bound || WiFi.status() != WL_CONNECTED ||
+      scannerFrameLength || ScannerSerial.available()>0 || (lastUserActionAt&&millis()-lastUserActionAt<1500UL)) return;
   if (hasPendingTransaction()) return;
   if (uiState == UiState::STARTING || uiState == UiState::FINISHING ||
       uiState == UiState::SYNC_PENDING || uiState == UiState::LOOKUP_WORKER ||
@@ -4635,36 +5029,30 @@ void serviceActionEventQueue() {
   if (millis() - lastActionQueueRetryAt < ACTION_QUEUE_RETRY_MS) return;
   lastActionQueueRetryAt = millis();
   if (!LittleFS.exists(ACTION_QUEUE_PATH)) return;
+  if(actionQueueNextRetryAt && static_cast<int32_t>(millis()-actionQueueNextRetryAt)<0)return;
 
-  // Send at most one telemetry event per pass. Never drain the entire file in
-  // one loop because repeated POST/open/close cycles can starve the scanner UI
-  // and destabilize the Wi-Fi driver immediately after a quantity submission.
-  File in = LittleFS.open(ACTION_QUEUE_PATH, "r");
-  File out = LittleFS.open(ACTION_QUEUE_TMP_PATH, "w");
-  if (!in || !out) { if (in) in.close(); if (out) out.close(); return; }
-
-  bool firstPendingHandled = false;
-  bool sendSucceeded = false;
-  while (in.available()) {
-    String line = in.readStringUntil('\n');
-    if (!line.length()) continue;
-    if (!firstPendingHandled) {
-      firstPendingHandled = true;
-      sendSucceeded = postActionPayload(line);
-      if (sendSucceeded) continue;
+  File in=LittleFS.open(ACTION_QUEUE_PATH,"r");if(!in)return;
+  String line=in.readStringUntil('\n');in.close();if(!line.length())return;
+  int status=0;
+  const bool sent=postActionPayload(line,&status);
+  if(sent){
+    if(rewriteActionQueueSkippingFirst()){
+      actionQueueFailures=0;actionQueueNextRetryAt=0;
     }
-    out.println(line);
+    return;
   }
-  in.close();
-  out.close();
-  LittleFS.remove(ACTION_QUEUE_PATH);
-  if (LittleFS.exists(ACTION_QUEUE_TMP_PATH)) {
-    File check = LittleFS.open(ACTION_QUEUE_TMP_PATH, "r");
-    const bool hasRemaining = check && check.size() > 0;
-    if (check) check.close();
-    if (hasRemaining) LittleFS.rename(ACTION_QUEUE_TMP_PATH, ACTION_QUEUE_PATH);
-    else LittleFS.remove(ACTION_QUEUE_TMP_PATH);
+  // A malformed telemetry event is isolated after a definitive client error;
+  // auth, throttling and server/network failures retain the head for retry.
+  if(status==400||status==422){
+    if(rewriteActionQueueSkippingFirst())++actionQueueDropped;
+    Serial.printf("[TELEMETRY] discarded non-retryable client event status=%d dropped=%lu\n",status,(unsigned long)actionQueueDropped);
+    actionQueueFailures=0;actionQueueNextRetryAt=0;return;
   }
+  if(actionQueueFailures<8)++actionQueueFailures;
+  uint32_t backoff=ACTION_QUEUE_RETRY_MS;
+  for(uint8_t i=1;i<actionQueueFailures&&backoff<300000;i++)backoff=min<uint32_t>(backoff*2,300000);
+  const uint32_t jitter=esp_random()%(backoff/10+1);
+  actionQueueNextRetryAt=millis()+backoff+jitter;
 }
 
 uint32_t maxStateDurationMs(UiState state) {
@@ -4702,7 +5090,7 @@ uint32_t maxStateDurationMs(UiState state) {
 bool sendKioskEvent(const char* eventType, const char* severity, const char* message,
                     const char* recoveryAction, uint32_t stateAgeMs) {
   if (!rt.bound || WiFi.status() != WL_CONNECTED) return false;
-  DynamicJsonDocument request(1536);
+  DynamicJsonDocument request(1792);
   request["device_id"] = DEVICE_ID;
   request["device_name"] = DEVICE_NAME;
   request["station_code"] = STATION_CODE;
@@ -4710,14 +5098,19 @@ bool sendKioskEvent(const char* eventType, const char* severity, const char* mes
   request["event_type"] = eventType;
   request["event_category"] = "SYSTEM";
   request["session_trace_id"] = sessionTraceId;
-  char technicalEventId[112]; nextClientEventId(technicalEventId, sizeof(technicalEventId));
+  char technicalEventId[112]; if (!nextClientEventId(technicalEventId, sizeof(technicalEventId))) return false;
   request["client_event_id"] = technicalEventId;
   request["severity"] = severity;
   request["message"] = message;
   request["ui_state"] = stateName(uiState);
   request["state_age_seconds"] = stateAgeMs / 1000UL;
   request["last_user_action_seconds"] = lastUserActionAt ? (millis() - lastUserActionAt) / 1000UL : 0;
-  request["queue_size"] = countPendingOfflineEvents() + actionQueueCount() + (hasPendingTransaction() ? 1 : 0);
+  request["queue_size"] = countPendingOfflineEvents() + (hasPendingTransaction() ? 1 : 0);
+  request["offline_queue_count"] = countPendingOfflineEvents();
+  request["telemetry_queue_count"] = actionQueueCount();
+  request["telemetry_dropped_count"] = actionQueueDropped;
+  request["background_memory_deferred"] = backgroundMemoryGuard.deferred();
+  request["low_memory_deferrals"] = lowMemoryDeferrals;
   request["pending_transaction"] = hasPendingTransaction();
   request["worker_code"] = rt.hasWorker ? rt.workerCode : "";
   request["operation_name"] = rt.hasOperation ? rt.operationName : "";
@@ -5735,7 +6128,7 @@ bool sendHeartbeat() {
   if (!rt.bound || WiFi.status() != WL_CONNECTED) return false;
   if (!canSendHeartbeat()) return false;
 
-  DynamicJsonDocument request(1536);
+  DynamicJsonDocument request(2048);
   DynamicJsonDocument response(1024);
 
   request["station_code"] = STATION_CODE;
@@ -5784,7 +6177,16 @@ bool sendHeartbeat() {
   request["state_age_seconds"] = (millis() - stateEnteredAt) / 1000UL;
   request["last_user_action_seconds"] = lastUserActionAt ? (millis() - lastUserActionAt) / 1000UL : 0;
   request["loop_alive_age_ms"] = millis() - lastLoopAliveAt;
-  request["queue_size"] = countPendingOfflineEvents() + actionQueueCount() + (hasPendingTransaction() ? 1 : 0);
+  request["queue_size"] = countPendingOfflineEvents() + (hasPendingTransaction() ? 1 : 0);
+  request["offline_queue_count"] = countPendingOfflineEvents();
+  request["telemetry_queue_count"] = actionQueueCount();
+  request["telemetry_dropped_count"] = actionQueueDropped;
+  request["background_memory_deferred"] = backgroundMemoryGuard.deferred();
+  request["low_memory_deferrals"] = lowMemoryDeferrals;
+  request["largest_free_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  request["free_psram"] = ESP.getFreePsram();
+  request["littlefs_used_bytes"] = fsReady ? LittleFS.usedBytes() : 0;
+  request["littlefs_free_bytes"] = fsReady && LittleFS.totalBytes() >= LittleFS.usedBytes() ? LittleFS.totalBytes()-LittleFS.usedBytes() : 0;
   request["pending_transaction"] = hasPendingTransaction();
   request["recovery_count"] = stateRecoveryCount;
   request["last_recovery_seconds"] = lastRecoveryAt ? (millis() - lastRecoveryAt) / 1000UL : 0;
@@ -6179,6 +6581,9 @@ static void otaCheckTask(void*) {
 }
 
 static void scheduleOtaCheck() {
+  if(safeDegradedMode)return;
+  if(uiState!=UiState::READY||scannerFrameLength||ScannerSerial.available()>0||
+     (lastUserActionAt&&millis()-lastUserActionAt<3000UL))return;
   // An HTTPS agent without a CA in the build can only fail (fail-closed).
   static bool otaDisabledLogged = false, otaUnconfiguredLogged = false;
   const char* base = otaAgentBase();
@@ -6191,6 +6596,7 @@ static void scheduleOtaCheck() {
     return;
   }
   if (otaCheckTaskRunning || !rt.bound || WiFi.status() != WL_CONNECTED || !rt.online) return;
+  if(!backgroundMemoryAllowed())return;
   const uint32_t interval = otaAvailableWaitingIdle || !otaCheckSucceeded ? otaRetryIntervalMs() : OTA_CHECK_INTERVAL_MS;
   if (lastOtaCheckAt && millis() - lastOtaCheckAt < interval) return;
   portENTER_CRITICAL(&otaSleepMux);
@@ -6591,6 +6997,7 @@ static void consoleClearOffline() {
   }
   LittleFS.remove(SESSION_FILE);
   LittleFS.remove(EVENT_LOG_FILE);
+  pendingOfflineCountCache=0;pendingOfflineCountCacheValid=true;offlineJournalHealthy=true;
   offlineSessionCount = 0;
   clearPendingTransaction();
   Serial.println("[CONSOLE] DA XOA queue va offline sessions. Du lieu chua sync khong the phuc hoi.");
@@ -6824,6 +7231,20 @@ static bool handleConsoleCommand(String line) {
   if (cmd == "retry" || cmd == "dongbo") {
     if (hasPendingTransaction()) syncPendingTransaction(true);
     else Serial.println("[CONSOLE] Khong co pending transaction.");
+    return true;
+  }
+  if(cmd=="safe-mode status"){
+    Serial.printf("[SAFE MODE] %s abnormal_streak=%u boot_count=%lu\n",safeDegradedMode?"ON":"OFF",(unsigned)abnormalBootStreak,(unsigned long)kioskBootCount);
+    return true;
+  }
+  if(cmd=="safe-mode clear confirm"){
+    if(!maintenanceMode){Serial.println("[SAFE MODE] REFUSED: USB maintenance required");return true;}
+    Preferences p;if(!p.begin("mesflow",false)){Serial.println("[SAFE MODE] NVS unavailable; mode retained");return true;}
+    const bool saved=p.putUChar("abn_boots",0)==sizeof(uint8_t);p.end();
+    if(!saved){Serial.println("[SAFE MODE] cannot persist clear; mode retained");return true;}
+    abnormalBootStreak=0;safeDegradedMode=false;safeModeReason[0]='\0';
+    WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);if(WIFI_SSID[0])WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
+    Serial.println("[SAFE MODE] cleared by maintenance; reconnect started; journal retained");
     return true;
   }
   if (cmd == "reset" || cmd == "r") {
@@ -7148,6 +7569,11 @@ void readSerialCommands() {
 
 void dispatchScannerFrame(const char* reason) {
   if (scannerFrameLength == 0) return;
+  if(safeDegradedMode){
+    scannerFrameLength=0;
+    drawSimple("SAFE MODE","Kiem tra he thong","Hang doi duoc giu","USB maintenance de phuc hoi",C_WARN);
+    return;
+  }
 
   scannerFrameCount++;
   char decoded[SCANNER_FRAME_MAX + 1] = {0};
@@ -8316,6 +8742,7 @@ static void serviceSetupPortalInput() {
 }
 
 static void serviceWifiPreferredNetwork() {
+  if(safeDegradedMode)return;
   static bool scanning = false;
   if (wifiSlot == 0 || !wifiExtraNetworks()) { scanning = false; return; }
   if (!scanning) {
@@ -8338,6 +8765,7 @@ static void serviceWifiPreferredNetwork() {
 }
 
 void maintainConnection() {
+  if(safeDegradedMode)return;
   static uint32_t lastWifiAttempt = 0;
   static uint32_t lastSsidSwitchAt = 0;
   static uint32_t disconnectObservedAt = 0;
@@ -8434,6 +8862,9 @@ void maintainConnection() {
     otaAvailableWaitingIdle = false;
     Serial.println("[OTA] LINK_READY immediate check scheduled");
   }
+  // Do not start background network/flash work while scanner input or a
+  // just-completed operator action is being handled by the foreground loop.
+  if(scannerFrameLength>0||(lastUserActionAt&&millis()-lastUserActionAt<1500UL))return;
   if (rt.bound && hasPendingTransaction()) {
     if (millis() - lastPendingRetryAt >= PENDING_RETRY_MS) { lastPendingRetryAt = millis(); syncPendingTransaction(false); }
     return;
@@ -8452,7 +8883,7 @@ void maintainConnection() {
         offlineNextSyncAt=0;
         offlineMode = false;
         Serial.println("[OFFLINE SYNC] Queue da dong bo het; tro lai ONLINE.");
-        compactEventLogIfDrained();
+        compactEventLogIfNeeded();
         if (uiState == UiState::READY) drawReady(0);
       }
     }
@@ -8463,13 +8894,16 @@ void maintainConnection() {
     const uint32_t sinceOk=millis()-lastCatalogAutoRefreshAt;
     const bool empty=workerCacheCount==0||operationCacheCount==0;
     const bool due=!lastCatalogAutoRefreshAt||sinceOk>=6UL*60UL*60UL*1000UL||(empty&&sinceOk>=CATALOG_EMPTY_RETRY_MS);
-    if(due&&(!lastCatalogAutoAttemptAt||millis()-lastCatalogAutoAttemptAt>=CATALOG_FAIL_RETRY_MS)){
+    if(due&&(!lastCatalogAutoAttemptAt||millis()-lastCatalogAutoAttemptAt>=CATALOG_FAIL_RETRY_MS)&&
+       scannerFrameLength==0&&ScannerSerial.available()==0&&(!lastUserActionAt||millis()-lastUserActionAt>=10000UL)){
       lastCatalogAutoAttemptAt=millis();String message;uint16_t workers=0,operations=0;
       if(refreshCatalogFromMes(message,workers,operations)){lastCatalogAutoRefreshAt=millis();Serial.printf("[OFFLINE] snapshot revision=%s workers=%u operations=%u\n",offlineSnapshotRevision,workers,operations);}
       else Serial.printf("[OFFLINE] snapshot refresh failed: %s\n",message.c_str());
     }
   }
-  if (rt.bound && canSendHeartbeat() && millis() - lastHeartbeatAt >= HEARTBEAT_MS) { lastHeartbeatAt = millis(); sendHeartbeat(); }
+  if (rt.bound && uiState==UiState::READY && scannerFrameLength==0 && ScannerSerial.available()==0 &&
+      (!lastUserActionAt||millis()-lastUserActionAt>=1500UL) &&
+      canSendHeartbeat() && millis() - lastHeartbeatAt >= HEARTBEAT_MS) { lastHeartbeatAt = millis(); sendHeartbeat(); }
   scheduleOtaCheck();
   serviceWifiPreferredNetwork();
 }
@@ -8510,6 +8944,7 @@ void setup() {
   bootResetReason = esp_reset_reason();
   bootAtMs = millis();
   otaBootPrepare();
+  Serial.begin(115200);
 
   // SAFETY NET (found 2026-08-22, round 5): DNS resolution inside
   // NetworkClient::connect() -> Network.hostByName() -> lwip_getaddrinfo()
@@ -8530,14 +8965,23 @@ void setup() {
   wdtConfig.timeout_ms = 40000;
   wdtConfig.idle_core_mask = 0;
   wdtConfig.trigger_panic = true;
-  if (esp_task_wdt_init(&wdtConfig) == ESP_ERR_INVALID_STATE) {
+  esp_err_t wdtResult=esp_task_wdt_init(&wdtConfig);
+  if (wdtResult == ESP_ERR_INVALID_STATE) {
     // Already initialized by the framework's own default config; adopt our
     // timeout instead of erroring out.
-    esp_task_wdt_reconfigure(&wdtConfig);
+    wdtResult=esp_task_wdt_reconfigure(&wdtConfig);
   }
-  esp_task_wdt_add(NULL);
+  if(wdtResult==ESP_OK){
+    const esp_err_t addResult=esp_task_wdt_add(NULL);
+    const esp_err_t statusResult=addResult==ESP_OK?ESP_OK:esp_task_wdt_status(NULL);
+    mainTaskWdtReady=addResult==ESP_OK||statusResult==ESP_OK;
+    if(!mainTaskWdtReady)Serial.printf("[WDT] main task subscription failed err=%d\n",(int)addResult);
+  }else Serial.printf("[WDT] init/reconfigure failed err=%d; reset protection unavailable\n",(int)wdtResult);
 
-  Serial.begin(115200);
+  recordBootHealth();
+  Serial.printf("[BOOT] count=%lu abnormal_streak=%u safe_mode=%s task_wdt=%s\n",
+                (unsigned long)kioskBootCount,(unsigned)abnormalBootStreak,
+                safeDegradedMode?"YES":"NO",mainTaskWdtReady?"READY":"UNAVAILABLE");
   loadKioskSleep();
   recordTimerWake();
   Serial.printf("[KIOSK SLEEP] wake_cause=%d schedule=%s\n",int(esp_sleep_get_wakeup_cause()),kioskSleep.enabled ? "ON" : "OFF");
@@ -8658,21 +9102,24 @@ void setup() {
                 static_cast<unsigned>(ESP.getPsramSize()),
                 static_cast<unsigned>(ESP.getFreePsram()));
   allocateOfflineBuffers();
-  fsReady = LittleFS.begin(true);
-  if (fsReady && LittleFS.exists(ACTION_QUEUE_TMP_PATH)) {
-    // A power loss can interrupt the queue's tmp -> replace sequence. If the
-    // old file was already removed, recover the complete tmp queue on boot.
-    if (!LittleFS.exists(ACTION_QUEUE_PATH)) LittleFS.rename(ACTION_QUEUE_TMP_PATH, ACTION_QUEUE_PATH);
-    else LittleFS.remove(ACTION_QUEUE_TMP_PATH);
+  fsReady = LittleFS.begin(false);
+  if (fsReady && !recoverEventLogCompaction()) {
+    fsReady = false;
+    Serial.println("[STORAGE] STORAGE_RECOVERY_FAILED; LittleFS preserved and queue writes disabled");
   }
+  if (fsReady && !recoverActionQueueFiles())
+    Serial.println("[STORAGE] TELEMETRY_QUEUE_RECOVERY_FAILED; files preserved and telemetry writes paused");
   prefs.begin("mesflow", true);
   clientEventCounter = prefs.getULong("evt_counter", 0);
   safeCopy(offlineSnapshotRevision,sizeof(offlineSnapshotRevision),prefs.getString("snap_rev","unknown").c_str());
   prefs.end();
+  clientEventCounterLimit = clientEventCounter;
+  clientEventIdsReady = reserveClientEventIdBlock();
+  if (!clientEventIdsReady) Serial.println("[TELEMETRY] durable device event IDs unavailable; queue-only telemetry disabled");
   emitActionEvent("KIOSK_BOOT", "SYSTEM", "SUCCESS");
   if (!fsReady) Serial.println("[OFFLINE] LittleFS mount FAIL; offline mode disabled.");
   else if (!offlineBuffersReady) Serial.println("[OFFLINE] PSRAM buffers unavailable; online mode only.");
-  else { loadOfflineStorage(); recoverOfflineSessionIntents(); compactEventLogIfDrained(); }
+  else { loadOfflineStorage(); compactEventLogIfNeeded(); recoverOfflineSessionIntents(); }
   loadPendingTransaction();
 
   prefs.begin("mesflow", true);
@@ -8686,6 +9133,13 @@ void setup() {
     Serial.println("Da nap kiosk token tu NVS.");
   } else if (storedToken.length()) {
     Serial.println("[CRED] Token trong NVS thuoc server khac; chua bind voi server hien tai (token van duoc giu).");
+  }
+
+  if(safeDegradedMode){
+    rt.online=false;setUi(UiState::OFFLINE);
+    drawSimple("SAFE MODE","Da tam dung mang nen","Nhat ky va NVS duoc giu","USB maintenance de kiem tra",C_WARN);
+    Serial.println("[SAFE MODE] background network disabled after repeated WDT/panic reset; use maintenance command safe-mode clear confirm after stable diagnosis");
+    return;
   }
 
   if (!WIFI_SSID[0]) {
@@ -8736,8 +9190,11 @@ void setup() {
 void loop() {
   otaLocalSelfCheck();
   otaUiTick();
-  lastLoopAliveAt = millis();
-  esp_task_wdt_reset();
+  const uint32_t loopNow=millis();
+  if(lastLoopAliveAt){const uint32_t gap=loopNow-lastLoopAliveAt;if(gap>maxMainLoopGapMs)maxMainLoopGapMs=gap;}
+  lastLoopAliveAt = loopNow;
+  if(mainTaskWdtReady)esp_task_wdt_reset();
+  clearAbnormalBootStreakAfterStableHealth();
 
   if (keypadTestActive) {
     // Handle physical keys BEFORE any synchronous HTTP operation.
