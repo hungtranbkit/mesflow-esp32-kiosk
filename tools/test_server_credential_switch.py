@@ -79,7 +79,7 @@ def test_bind_shows_enrollment_code_and_still_sends_device_secret():
     assert 'request["device_secret"] = DEVICE_SECRET;' in bind
     assert '"KIOSK_ENROLLMENT_PENDING"' in bind and "computeEnrollmentCode(local)" in bind
     assert "DEVICE_SECRET" not in bind[bind.index("KIOSK_ENROLLMENT_PENDING"):]  # never logged
-    ready = body("void drawReady(uint8_t frame = 0) {")
+    ready = body("void drawReady(uint8_t frame) {")
     assert "enrollmentCode" in ready and "!rt.bound && enrollmentPending" in ready
 
 

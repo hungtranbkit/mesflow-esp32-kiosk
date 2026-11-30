@@ -40,12 +40,14 @@ def test_probe_only_samples_and_drains_without_state_or_config_mutation():
         assert forbidden not in probe, forbidden
 
 
-def test_duplicate_suppression_precedes_payload_logging_and_dispatch():
+def test_duplicate_suppression_uses_bounded_fingerprint_before_dispatch():
     dispatch = body("void dispatchScannerFrame(const char* reason) {")
-    guard = dispatch.index("mfqr::isRecentRepeat")
-    assert guard < dispatch.index('Serial.print("DATA : ")')
+    guard = dispatch.index("lastFingerprint == fingerprint")
     assert guard < dispatch.index("handleSerialLine(scannerText)")
-    assert "duplicate valid QR suppressed; length=" in dispatch
+    assert "static String lastDispatchedScan" not in dispatch
+    assert 'Serial.print("DATA : ")' not in dispatch
+    assert guard < dispatch.index("handleSerialLine(scannerText)")
+    assert "result=DUPLICATE" in dispatch
     reader = body("void readScannerCommands() {")
     assert "ASCII='" not in reader and "HEX=0x%02X" not in reader
 
