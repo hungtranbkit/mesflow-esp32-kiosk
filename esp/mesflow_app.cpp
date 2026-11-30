@@ -49,6 +49,7 @@
 #include "mesflow_link_state_policy.h"
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
+#include "mesflow_usb_console_policy.h"
 #include "mesflow_vietnamese_font.h"
 
 #if defined(MESFLOW_COMPILE_ONLY_UNVERIFIED_PRODUCT)
@@ -7854,6 +7855,43 @@ static void handleUsbConsoleLine(String line) {
       handleUsbProvisionConfig(encoded); lastMaintenanceActivityAt=millis(); return;
     }
     lastMaintenanceActivityAt = millis();
+  }
+  // Never let recognized keypad-test commands fall through into
+  // handleSerialLine(), which is the production scanner/business input path.
+  switch (mfusb::classifyKeypadCommand(cmd.c_str())) {
+    case mfusb::KeypadCommand::TEST_CONFIRM:
+#if MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+      Serial.println(startKeypadTestMode()
+          ? "[KEYPAD TEST] Started; no MES transaction is generated."
+          : "[KEYPAD TEST] Refused: require READY, keypad present and no pending transaction.");
+#else
+      Serial.println("[KEYPAD TEST] Disabled for this unverified product profile.");
+#endif
+      return;
+    case mfusb::KeypadCommand::TEST_STOP:
+#if MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+      stopKeypadTestMode();
+      Serial.println("[KEYPAD TEST] Stopped; returned to READY.");
+#else
+      Serial.println("[KEYPAD TEST] Disabled for this unverified product profile.");
+#endif
+      return;
+    case mfusb::KeypadCommand::TEST_NEXT:
+#if MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+      if (keypadTestActive) {
+        keypadTestPage = (keypadTestPage + 1) % 4;
+        drawKeypadTestMode();
+        Serial.println("[KEYPAD TEST] Page changed.");
+      } else Serial.println("[KEYPAD TEST] Not active.");
+#else
+      Serial.println("[KEYPAD TEST] Disabled for this unverified product profile.");
+#endif
+      return;
+    case mfusb::KeypadCommand::REJECT_DIAGNOSTIC:
+      Serial.println("[USB] Unsupported keypad diagnostic command; input was not sent to scanner/business handling.");
+      return;
+    case mfusb::KeypadCommand::NOT_KEYPAD_COMMAND:
+      break;
   }
   if (handleConsoleCommand(line)) { lastInputAtMs = millis(); return; }
   handleSerialLine(line);
