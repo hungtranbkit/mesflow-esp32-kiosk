@@ -15,12 +15,14 @@ def test_scanner_splits_terminator_delimited_frames_without_losing_utf8_policy()
 
 def test_power_loss_recovers_completed_action_queue_temp_file_on_boot():
     setup = SOURCE.split("void setup() {", 1)[1]
-    assert "fsReady = LittleFS.begin(true);" in setup
-    recovery = setup.split("fsReady = LittleFS.begin(true);", 1)[1].split(
-        "prefs.begin(\"mesflow\", true);", 1
+    assert "fsReady = LittleFS.begin(false);" in setup
+    assert "!recoverActionQueueFiles()" in setup
+    recovery = SOURCE.split("bool recoverActionQueueFiles()", 1)[1].split(
+        "uint32_t maxStateDurationMs", 1
     )[0]
-    assert "LittleFS.exists(ACTION_QUEUE_TMP_PATH)" in recovery
-    assert "LittleFS.rename(ACTION_QUEUE_TMP_PATH, ACTION_QUEUE_PATH)" in recovery
+    assert "validateActionQueueFile(ACTION_QUEUE_TMP_PATH)" in recovery
+    assert "LittleFS.rename(ACTION_QUEUE_TMP_PATH,ACTION_QUEUE_PATH)" in recovery
+    assert "ACTION_QUEUE_BAK_PATH" in recovery
 
 
 def test_offline_opid_finish_and_pending_finish_reconcile_with_server_sessions():
