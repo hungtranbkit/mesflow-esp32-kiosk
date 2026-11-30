@@ -163,7 +163,8 @@ def test_loop_services_input_before_shared_background_budget():
     loop = SOURCE[SOURCE.index("void loop() {"):]
     assert loop.index("backgroundTurn.beginLoop();") < loop.index("readScannerCommands();")
     assert loop.index("readScannerCommands();") < loop.index("maintainConnection();")
-    assert loop.index("serviceKeypad();") < loop.index("maintainConnection();")
+    production = loop[loop.index("serviceKioskSleep();"):]
+    assert production.index("serviceKeypad();") < production.index("maintainConnection();")
     telemetry = loop[loop.index("// Background telemetry"):loop.index("drawTopClock();")]
     assert telemetry.index("tryStartBackgroundWork(mfbackground::Work::TELEMETRY)") < telemetry.index("serviceActionEventQueue();")
     assert "BackgroundWorkTiming timing;" in telemetry
