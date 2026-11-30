@@ -42,6 +42,7 @@
 #include "mesflow_server_credential_policy.h"
 #include "mesflow_device_identity.h"
 #include "mesflow_offline_journal_policy.h"
+#include "mesflow_operation_cache.h"
 #include "mesflow_background_memory_guard.h"
 #include "mesflow_http_buffer.h"
 #include "mesflow_link_state_policy.h"
@@ -1037,16 +1038,7 @@ struct CachedWorker {
   uint32_t cachedEpoch = 0;
   uint32_t checksum = 0;
 };
-struct CachedOperation {
-  uint32_t magic = OFF_MAGIC;
-  char qr[96] = "";
-  char name[72] = "";
-  char po[40] = "";
-  char part[40] = "";
-  char station[32] = "";
-  uint32_t cachedEpoch = 0;
-  uint32_t checksum = 0;
-};
+using CachedOperation = mfoc::Operation;
 struct OfflineSession {
   uint32_t magic = OFF_MAGIC;
   char localSessionId[56] = "";
@@ -1230,6 +1222,18 @@ template<typename T> void sealObject(T& obj) {
   obj.checksum = objectChecksum(&obj, sizeof(T), offsetof(T, checksum));
 }
 
+// The cache format evolves independently of the immutable v1 business journal.
+bool validObject(const CachedOperation& obj) {
+  return obj.magic == mfoc::CACHE_MAGIC &&
+      memchr(obj.qr, 0, sizeof(obj.qr)) && memchr(obj.code, 0, sizeof(obj.code)) &&
+      memchr(obj.station, 0, sizeof(obj.station)) && obj.operationId >= 0 &&
+      obj.checksum == objectChecksum(&obj, sizeof(obj), offsetof(CachedOperation, checksum));
+}
+void sealObject(CachedOperation& obj) {
+  obj.magic = mfoc::CACHE_MAGIC;
+  obj.checksum = objectChecksum(&obj, sizeof(obj), offsetof(CachedOperation, checksum));
+}
+
 uint32_t currentEpoch() {
   time_t now = time(nullptr);
   return now > 1700000000 ? static_cast<uint32_t>(now) : 0;
@@ -1264,10 +1268,39 @@ template<typename T> bool saveArray(const char* path, T* src, uint16_t count) {
   return atomicWrite(path, reinterpret_cast<const uint8_t*>(src), sizeof(T) * count);
 }
 
+uint16_t loadOperationCache() {
+  File f = LittleFS.open(OP_CACHE_FILE, "r");
+  if (!f) return 0;
+  uint16_t count = 0;
+  while (count < operationCacheCapacity) {
+    uint32_t magic = 0;
+    if (f.read(reinterpret_cast<uint8_t*>(&magic), sizeof(magic)) != sizeof(magic)) break;
+    CachedOperation item{};
+    if (magic == mfoc::LEGACY_MAGIC) {
+      mfoc::LegacyOperation old{};
+      old.magic = magic;
+      if (f.read(reinterpret_cast<uint8_t*>(&old) + sizeof(magic), sizeof(old) - sizeof(magic)) != sizeof(old) - sizeof(magic)) break;
+      if (!validObject(old) || !memchr(old.qr, 0, sizeof(old.qr)) ||
+          !memchr(old.station, 0, sizeof(old.station))) continue;
+      item = mfoc::migrate(old);
+      sealObject(item);
+    } else if (magic == mfoc::CACHE_MAGIC) {
+      item.magic = magic;
+      if (f.read(reinterpret_cast<uint8_t*>(&item) + sizeof(magic), sizeof(item) - sizeof(magic)) != sizeof(item) - sizeof(magic)) break;
+      if (!validObject(item)) continue;
+    } else break; // Unknown layout: preserve the file; never reinterpret its bytes.
+    operationCache[count++] = item;
+  }
+  f.close();
+  // Migration is in RAM only. Existing atomic cache saves write v2 later;
+  // boot never rewrites cache files, sessions, or queued event identities.
+  return count;
+}
+
 void loadOfflineStorage() {
   if (!fsReady || !offlineBuffersReady) return;
   workerCacheCount = loadArray(WORKER_CACHE_FILE, workerCache, workerCacheCapacity);
-  operationCacheCount = loadArray(OP_CACHE_FILE, operationCache, operationCacheCapacity);
+  operationCacheCount = loadOperationCache();
   offlineSessionCount = loadArray(SESSION_FILE, offlineSessions, offlineSessionCapacity);
   Serial.printf("[OFFLINE] cache workers=%u ops=%u sessions=%u\n", workerCacheCount, operationCacheCount, offlineSessionCount);
 }
@@ -1280,16 +1313,53 @@ void cacheWorkerNow(const char* qr, const char* code, const char* name) {
   safeCopy(w.qr,sizeof(w.qr),qr); safeCopy(w.code,sizeof(w.code),code); safeCopy(w.name,sizeof(w.name),name);
   w.cachedEpoch=currentEpoch(); if(!w.cachedEpoch) w.cachedEpoch=1; sealObject(w); saveArray(WORKER_CACHE_FILE,workerCache,workerCacheCount);
 }
-void cacheOperationNow(const char* qr, const char* name, const char* po, const char* part) {
+void cacheOperationNow(const char* qr, int operationId, const char* code,
+                       const char* name, const char* po, const char* part) {
   if (!fsReady || !offlineBuffersReady || !qr || !qr[0]) return;
-  int idx=-1; for(uint16_t i=0;i<operationCacheCount;i++) if(!strcmp(operationCache[i].qr,qr)){idx=i;break;}
-  if(idx<0){if(operationCacheCount>=operationCacheCapacity)idx=0;else idx=operationCacheCount++;}
-  CachedOperation &o=operationCache[idx]; memset(&o,0,sizeof(o));
-  safeCopy(o.qr,sizeof(o.qr),qr);safeCopy(o.name,sizeof(o.name),name);safeCopy(o.po,sizeof(o.po),po);safeCopy(o.part,sizeof(o.part),part);safeCopy(o.station,sizeof(o.station),STATION_CODE);
-  o.cachedEpoch=currentEpoch();if(!o.cachedEpoch)o.cachedEpoch=1;sealObject(o);saveArray(OP_CACHE_FILE,operationCache,operationCacheCount);
+  CachedOperation incoming{};
+  mfoc::copyIdentity(incoming.qr, qr);
+  mfoc::copyIdentity(incoming.code, code);
+  if (!mfoc::copyIdentity(incoming.station, STATION_CODE)) return;
+  incoming.operationId = operationId > 0 ? operationId : mfoc::operationId(qr);
+  safeCopy(incoming.name, sizeof(incoming.name), name);
+  safeCopy(incoming.po, sizeof(incoming.po), po);
+  safeCopy(incoming.part, sizeof(incoming.part), part);
+  incoming.cachedEpoch = currentEpoch();
+  if (!incoming.cachedEpoch) incoming.cachedEpoch = 1;
+  int idx = -1;
+  for (uint16_t i = 0; i < operationCacheCount; ++i) {
+    const auto& old = operationCache[i];
+    if (strcmp(old.station, STATION_CODE)) continue;
+    if (mfoc::sameId(old, incoming) ||
+        (!old.operationId && !strcmp(old.qr, qr))) { idx = i; break; }
+  }
+  if (idx < 0) {
+    if (operationCacheCount < operationCacheCapacity) idx = operationCacheCount++;
+    else {
+      idx = 0;
+      // An evicted row remains evidence that this legacy label is ambiguous.
+      mfoc::noteCollisions(incoming, operationCache[idx]);
+    }
+  } else incoming.ambiguousAliases = operationCache[idx].ambiguousAliases;
+  operationCache[idx] = incoming;
+  for (uint16_t i = 0; i < operationCacheCount; ++i) {
+    if (i != idx) {
+      mfoc::noteCollisions(operationCache[i], operationCache[idx]);
+      mfoc::noteCollisions(operationCache[idx], operationCache[i]);
+      sealObject(operationCache[i]);
+    }
+  }
+  sealObject(operationCache[idx]);
+  saveArray(OP_CACHE_FILE, operationCache, operationCacheCount);
 }
 CachedWorker* findCachedWorker(const char* qr){for(uint16_t i=0;i<workerCacheCount;i++)if(!strcmp(workerCache[i].qr,qr))return &workerCache[i];return nullptr;}
-CachedOperation* findCachedOperation(const char* qr){for(uint16_t i=0;i<operationCacheCount;i++)if(!strcmp(operationCache[i].qr,qr)&&!strcmp(operationCache[i].station,STATION_CODE))return &operationCache[i];return nullptr;}
+int resolveCachedOperation(const char* qr) {
+  return mfoc::resolve(operationCache, operationCacheCount, STATION_CODE, qr);
+}
+CachedOperation* findCachedOperation(const char* qr) {
+  const int index = resolveCachedOperation(qr);
+  return index >= 0 ? &operationCache[index] : nullptr;
+}
 int findOfflineSession(const char* workerQr){for(uint16_t i=0;i<offlineSessionCount;i++)if(!strcmp(offlineSessions[i].workerQr,workerQr))return i;return -1;}
 
 bool saveOfflineSessions(){for(uint16_t i=0;i<offlineSessionCount;i++)sealObject(offlineSessions[i]);return saveArray(SESSION_FILE,offlineSessions,offlineSessionCount);}
@@ -1445,13 +1515,20 @@ bool enqueueOfflineEvent(OfflineEventType type,const char* localSessionId,int go
 }
 
 bool isOperationQr(const char* qr){return mfqr::isOperationQr(qr);}
-int operationIdFromQr(const char* qr){return (qr&&strncmp(qr,"WF|OPID|",8)==0)?atoi(qr+8):0;}
+int operationIdFromQr(const char* qr){
+  const int id = mfoc::operationId(qr);
+  if (id > 0) return id;
+  const CachedOperation* cached = findCachedOperation(qr);
+  return cached ? cached->operationId : 0;
+}
 void clearOpenOps(){openOpCount=0;}
 int findOpenOp(const char* qr){
-  const int id=operationIdFromQr(qr);
+  const int cached = resolveCachedOperation(qr);
+  if (cached == mfoc::AMBIGUOUS) return -1;
+  const int id = cached >= 0 ? operationCache[cached].operationId : mfoc::operationId(qr);
   for(uint8_t i=0;i<openOpCount;i++){
     if(openOps[i].opQr[0]&&!strcmp(openOps[i].opQr,qr))return i;
-    if(id>0&&openOps[i].operationId==id)return i;
+    if(id>0&&(openOps[i].operationId==id||operationIdFromQr(openOps[i].opQr)==id))return i;
   }
   return -1;
 }
@@ -1519,7 +1596,12 @@ bool finishPendingFor(const char* workerQr,const char* opQr,int opId){
   while(f.read((uint8_t*)&r,sizeof(r))==sizeof(r)){
     if(!validObject(r)||r.recordType!=(uint8_t)LogRecordType::EVENT||r.eventType!=(uint8_t)OfflineEventType::FINISH)continue;
     if(strcmp(r.workerQr,workerQr))continue;
-    const bool sameOp=(opQr&&opQr[0]&&!strcmp(r.operationQr,opQr))||(opId>0&&operationIdFromQr(r.operationQr)==opId);
+    const int storedId = operationIdFromQr(r.operationQr);
+    // An old FINISH may have lost its legacy alias after refresh/eviction.
+    // Until replay reconciles it, do not offer another FINISH for this worker.
+    // A null QR/zero ID query below asks only for this unresolved case.
+    const bool unresolved = mfoc::legacyQr(r.operationQr) && storedId == 0;
+    const bool sameOp=unresolved||(opQr&&opQr[0]&&!strcmp(r.operationQr,opQr))||(opId>0&&storedId==opId);
     if(!sameOp)continue;
     bool answered=false;
     for(uint16_t i=0;i<ackCount;i++)if(!strcmp(offlineAckScratch[i],r.eventId)){answered=true;break;}
@@ -1543,7 +1625,7 @@ void mergeLocalOpenOps(const char* workerQr,bool serverKnown){
       continue;
     }
     if(findOpenOp(s.operationQr)>=0)continue;
-    OpenOp o;o.sessionId=-1;safeCopy(o.localId,sizeof(o.localId),s.localSessionId);safeCopy(o.opQr,sizeof(o.opQr),s.operationQr);safeCopy(o.opName,sizeof(o.opName),s.operationName);
+    OpenOp o;o.sessionId=-1;o.operationId=operationIdFromQr(s.operationQr);safeCopy(o.localId,sizeof(o.localId),s.localSessionId);safeCopy(o.opQr,sizeof(o.opQr),s.operationQr);safeCopy(o.opName,sizeof(o.opName),s.operationName);
     addOpenOp(o);
   }
   if(changed)saveOfflineSessions();
@@ -1571,8 +1653,36 @@ bool offlineLookupWorker(const char* qr){
   return true;
 }
 bool offlineLookupOperationAndStart(const char* qr){
-  CachedOperation* o=findCachedOperation(qr);if(!o){setError(-44,"MA CHUA CO CACHE");return false;}if(offlineSessionCount>=offlineSessionCapacity){setError(-45,"QUA NHIEU SESSION");return false;}
-  rt.hasOperation=true;safeCopy(rt.operationQr,sizeof(rt.operationQr),qr);safeCopy(rt.operationName,sizeof(rt.operationName),o->name);safeCopy(rt.po,sizeof(rt.po),o->po);safeCopy(rt.part,sizeof(rt.part),o->part);setUi(UiState::OPERATION_OK);delay(OP_REVIEW_HOLD_MS);
+  const int index = resolveCachedOperation(qr);
+  if (index < 0) { setError(-44, index == mfoc::AMBIGUOUS ? "MA MO HO - IN LAI QR" : "MA CHUA CO CACHE"); return false; }
+  CachedOperation* o = &operationCache[index];
+  // Lookup can first teach us the alias/ID (online path). Recheck after that
+  // lookup as well as before it, so another label cannot append a second START.
+  const int open = findOpenOp(qr);
+  if (open >= 0) { selectOpenOp(open); setUi(UiState::INPUT_GOOD); return true; }
+  const int existing = findOfflineSessionForOp(rt.workerQr, qr, o->operationId);
+  if (existing >= 0) {
+    if (offlineSessions[existing].finishPending) { setError(-48, "CHO DONG BO SESSION"); return false; }
+    mergeLocalOpenOps(rt.workerQr, false);
+    const int restored = findOpenOp(qr);
+    if (restored >= 0) { selectOpenOp(restored); setUi(UiState::INPUT_GOOD); return true; }
+    setError(-45, "QUA NHIEU SESSION"); return false;
+  }
+  for (uint16_t i = 0; i < offlineSessionCount; ++i) {
+    const auto& s = offlineSessions[i];
+    if (!strcmp(s.workerQr, rt.workerQr) && !operationIdFromQr(s.operationQr)) {
+      setError(-44, "MA CU CHUA RO - DONG BO"); return false;
+    }
+  }
+  if (finishPendingFor(rt.workerQr, nullptr, 0)) {
+    setError(-44, "MA CU CHUA RO - DONG BO"); return false;
+  }
+  if(offlineSessionCount>=offlineSessionCapacity){setError(-45,"QUA NHIEU SESSION");return false;}
+  rt.hasOperation=true; rt.operationId=o->operationId;
+  // Only NEW journal records use canonical identity; replay remains byte-stable.
+  if (o->operationId > 0) snprintf(rt.operationQr, sizeof(rt.operationQr), "WF|OPID|%ld", static_cast<long>(o->operationId));
+  else safeCopy(rt.operationQr,sizeof(rt.operationQr),qr);
+  safeCopy(rt.operationName,sizeof(rt.operationName),o->name);safeCopy(rt.po,sizeof(rt.po),o->po);safeCopy(rt.part,sizeof(rt.part),o->part);setUi(UiState::OPERATION_OK);delay(OP_REVIEW_HOLD_MS);
   OfflineSession s;memset(&s,0,sizeof(s));uint32_t seq=nextDeviceSequence();snprintf(s.localSessionId,sizeof(s.localSessionId),"LS-%s-%010lu",DEVICE_ID,(unsigned long)seq);snprintf(s.startEventId,sizeof(s.startEventId),"%s-%010lu",DEVICE_ID,(unsigned long)seq);safeCopy(s.workerQr,sizeof(s.workerQr),rt.workerQr);safeCopy(s.workerName,sizeof(s.workerName),rt.workerName);safeCopy(s.operationQr,sizeof(s.operationQr),rt.operationQr);safeCopy(s.operationName,sizeof(s.operationName),rt.operationName);s.startSequence=seq;s.startEpoch=currentEpoch();sealObject(s);
   // Two-phase durability: session intent first, event log second. Boot recovery fills any missing event.
   offlineSessions[offlineSessionCount++]=s;if(!saveOfflineSessions()){offlineSessionCount--;setError(-46,"LOI LUU SESSION");return false;}
@@ -3771,6 +3881,9 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   filter["workers"][0]["employee_no"] = true;
   filter["workers"][0]["name"] = true;
   filter["revision"] = true;
+  filter["operations"][0]["id"] = true;
+  filter["operations"][0]["code"] = true;
+  filter["operations"][0]["station_code"] = true;
   filter["operations"][0]["qr"] = true;
   filter["operations"][0]["name"] = true;
   filter["operations"][0]["po"] = true;
@@ -3848,17 +3961,29 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
 
   for (JsonObject x : operations) {
     const char* qr = x["qr"] | "";
-    if (!qr[0] || operationCacheCount >= operationCacheCapacity) continue;
-    CachedOperation& o = operationCache[operationCacheCount++];
-    memset(&o, 0, sizeof(o));
-    safeCopy(o.qr, sizeof(o.qr), qr);
-    safeCopy(o.name, sizeof(o.name), x["name"] | "");
-    safeCopy(o.po, sizeof(o.po), x["po"] | "");
-    safeCopy(o.part, sizeof(o.part), x["part"] | "");
-    safeCopy(o.station, sizeof(o.station), STATION_CODE);
-    o.cachedEpoch = epoch;
-    sealObject(o);
+    CachedOperation incoming{};
+    const char* station = x["station_code"] | STATION_CODE;
+    if (!station[0]) station = STATION_CODE; // Older unbound snapshot compatibility.
+    if (strcmp(station, STATION_CODE) || !mfoc::copyIdentity(incoming.station, station)) continue;
+    incoming.operationId = x["id"] | 0;
+    if (incoming.operationId < 0) incoming.operationId = 0;
+    if (!incoming.operationId) incoming.operationId = mfoc::operationId(qr);
+    mfoc::copyIdentity(incoming.qr, qr);
+    mfoc::copyIdentity(incoming.code, x["code"] | "");
+    if (!incoming.qr[0] && !incoming.operationId) continue;
+    safeCopy(incoming.name, sizeof(incoming.name), x["name"] | "");
+    safeCopy(incoming.po, sizeof(incoming.po), x["po"] | "");
+    safeCopy(incoming.part, sizeof(incoming.part), x["part"] | "");
+    incoming.cachedEpoch = epoch;
+    // Inspect even overflow rows: dropping a duplicate must not make a legacy
+    // alias appear unique in the bounded cache.
+    for (uint16_t i = 0; i < operationCacheCount; ++i) {
+      mfoc::noteCollisions(operationCache[i], incoming);
+      mfoc::noteCollisions(incoming, operationCache[i]);
+    }
+    if (operationCacheCount < operationCacheCapacity) operationCache[operationCacheCount++] = incoming;
   }
+  for (uint16_t i = 0; i < operationCacheCount; ++i) sealObject(operationCache[i]);
 
   catalogStage("cache-save");
   bool ws = saveArray(WORKER_CACHE_FILE, workerCache, workerCacheCount);
@@ -6002,7 +6127,9 @@ bool lookupQr(const char* qr, bool expectingWorker) {
   safeCopy(rt.operationName, sizeof(rt.operationName), operation["name"] | "Khong ro operation");
   safeCopy(rt.po, sizeof(rt.po), operation["po"] | "");
   safeCopy(rt.part, sizeof(rt.part), operation["part"] | "");
-  cacheOperationNow(qr, rt.operationName, rt.po, rt.part);
+  cacheOperationNow(operation["qr"] | qr, rt.operationId,
+                    operation["code"] | operation["operation_code"] | "",
+                    rt.operationName, rt.po, rt.part);
   setUi(UiState::OPERATION_OK);
   emitActionEvent("OPERATION_ACCEPTED", "API_RESULT", "SUCCESS", 200, millis() - actionStartedAt);
   return true;
