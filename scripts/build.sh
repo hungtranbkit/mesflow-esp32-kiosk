@@ -23,7 +23,6 @@ echo "Sketch: $SKETCH"
 echo
 
 arduino-cli compile \
-  --build-property compiler.cpp.extra_flags=-DARDUINO_LOOP_STACK_SIZE=24576 \
   --export-binaries \
   --fqbn "$FQBN" \
   "$SKETCH"

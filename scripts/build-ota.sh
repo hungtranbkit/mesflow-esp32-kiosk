@@ -57,7 +57,6 @@ echo "Build:    $build"
 echo "Hardware: $hardware"
 echo "CA:       LOADED ($CA_FILE)"
 arduino-cli compile --export-binaries --fqbn "$FQBN" \
-  --build-property compiler.cpp.extra_flags=-DARDUINO_LOOP_STACK_SIZE=24576 \
   "$SKETCH" 2>&1 | tee "$BUILD_LOG"
 
 capacity="$(sed -n 's/.*Maximum is \([0-9][0-9]*\) bytes.*/\1/p' "$BUILD_LOG" | head -1)"
