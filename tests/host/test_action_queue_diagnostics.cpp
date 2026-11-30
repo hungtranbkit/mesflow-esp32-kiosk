@@ -13,6 +13,12 @@ int main() {
   assert(failureForPrimaryPreserve(false) == Failure::PRIMARY_PRESERVE_RENAME_FAILED);
   assert(failureForPrimaryPreserve(true) == Failure::NONE);
 
+  // String::println() appends CRLF; the JSONL append contract is exactly one LF.
+  assert(actionAppendComplete(20, 20, 1));
+  assert(!actionAppendComplete(20, 20, 0));
+  assert(!actionAppendComplete(20, 19, 1));
+  assert(!actionAppendComplete(20, 20, 2));
+
   assert(failureForBlockedPrimaryRecovery(false, FileIssue::NONE, false) == Failure::BACKUP_MISSING);
   assert(failureForBlockedPrimaryRecovery(true, FileIssue::MISSING, false) == Failure::BACKUP_MISSING);
   assert(failureForBlockedPrimaryRecovery(true, FileIssue::JSON_INVALID, false) == Failure::BACKUP_INVALID);

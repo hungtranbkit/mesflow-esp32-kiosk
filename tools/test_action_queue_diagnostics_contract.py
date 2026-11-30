@@ -47,3 +47,11 @@ def test_serial_and_health_diagnostics_expose_only_codes_and_metadata():
         assert marker in health
     assert "payload.c_str()" not in status
     assert "serializeJson(event" not in status
+
+
+def test_action_queue_append_writes_exactly_one_lf_and_checks_both_writes():
+    append = SOURCE.split("bool enqueueActionPayload(", 1)[1].split("bool emitActionEvent(", 1)[0]
+    assert "f.print(payload)" in append
+    assert "f.write('\\n')" in append
+    assert "actionAppendComplete(payload.length(), payloadWritten, newlineWritten)" in append
+    assert "f.println(payload)" not in append

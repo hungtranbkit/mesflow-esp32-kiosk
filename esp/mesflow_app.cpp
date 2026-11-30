@@ -5126,9 +5126,11 @@ bool enqueueActionPayload(const String& payload) {
                              LittleFS.exists(ACTION_QUEUE_PATH) ? actionQueueBytes() : 0);
     return false;
   }
+  const size_t payloadWritten = f.print(payload);
+  const size_t newlineWritten = payloadWritten == payload.length() ? f.write('\n') : 0;
+  const size_t written = payloadWritten + newlineWritten;
   const size_t expected=payload.length()+1;
-  const size_t written = f.println(payload);
-  bool ok = written == expected;
+  const bool ok = mfqueue::actionAppendComplete(payload.length(), payloadWritten, newlineWritten);
   f.close();
   if(!ok){
     setActionQueueDiagnostic(mfqueue::Failure::APPEND_SHORT_WRITE, mfqueue::File::PRIMARY,

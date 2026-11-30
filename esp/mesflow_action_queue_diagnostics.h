@@ -41,6 +41,13 @@ enum class Failure : uint8_t {
 enum class File : uint8_t { NONE, PRIMARY, BACKUP, TEMP, PRESERVED };
 enum class RecoveryStep : uint8_t { BACKUP_RESTORE, TEMP_RESTORE };
 
+// Action queue records are JSONL with exactly one LF terminator. Arduino
+// Print::println() appends CRLF, so callers must account for each write.
+inline bool actionAppendComplete(uint32_t payloadBytes, uint32_t payloadWritten,
+                                 uint32_t newlineWritten) {
+  return payloadWritten == payloadBytes && newlineWritten == 1U;
+}
+
 struct Diagnostic {
   Failure failure = Failure::NONE;
   File file = File::NONE;
