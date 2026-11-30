@@ -65,7 +65,8 @@ inline bool isMaintenanceConfirm(const char* lowerTrimmed) {
 // While in maintenance the USB console accepts only these (no QR/session input).
 inline bool allowedDuringMaintenance(const char* lowerTrimmed) {
   if (!lowerTrimmed) return false;
-  const char* ok[] = {"maintenance exit", "status", "help", "?", "scanner-probe"};
+  const char* ok[] = {"maintenance exit", "status", "help", "?", "scanner-probe",
+                      "safe-mode status", "safe-mode clear confirm"};
   for (const char* w : ok) {
     const char* a = w; const char* b = lowerTrimmed;
     while (*a && *a == *b) { ++a; ++b; }

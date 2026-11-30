@@ -27,6 +27,8 @@ int main() {
   // While in maintenance: no QR/session or admin input, only exit/status/help.
   CHECK(allowedDuringMaintenance("maintenance exit"));
   CHECK(allowedDuringMaintenance("status"));
+  CHECK(allowedDuringMaintenance("safe-mode status"));
+  CHECK(allowedDuringMaintenance("safe-mode clear confirm"));
   CHECK(allowedDuringMaintenance("help"));
   CHECK(allowedDuringMaintenance("scanner-probe"));
   CHECK(allowedDuringMaintenance("usb-provision-proof 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
