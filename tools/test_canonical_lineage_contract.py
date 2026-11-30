@@ -20,7 +20,7 @@ def test_power_loss_recovers_completed_action_queue_temp_file_on_boot():
     recovery = SOURCE.split("bool recoverActionQueueFiles()", 1)[1].split(
         "uint32_t maxStateDurationMs", 1
     )[0]
-    assert "validateActionQueueFile(ACTION_QUEUE_TMP_PATH)" in recovery
+    assert "validateActionQueueFile(ACTION_QUEUE_TMP_PATH," in recovery
     assert "LittleFS.rename(ACTION_QUEUE_TMP_PATH,ACTION_QUEUE_PATH)" in recovery
     assert "ACTION_QUEUE_BAK_PATH" in recovery
 

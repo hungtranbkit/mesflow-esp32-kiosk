@@ -42,6 +42,7 @@
 #include "mesflow_server_credential_policy.h"
 #include "mesflow_device_identity.h"
 #include "mesflow_offline_journal_policy.h"
+#include "mesflow_action_queue_diagnostics.h"
 #include "mesflow_background_memory_guard.h"
 #include "mesflow_http_buffer.h"
 #include "mesflow_link_state_policy.h"
@@ -1104,6 +1105,7 @@ bool offlineJournalHealthy = true;
 bool pendingOfflineCountCacheValid = false;
 uint16_t pendingOfflineCountCache = 0;
 bool actionQueueHealthy = true;
+mfqueue::Diagnostic actionQueueDiagnostic;
 char offlineSnapshotRevision[32] = "unknown";
 
 // FORENSICS (2026-09-09): field report "de lau, quet ma lai la bi reset" --
@@ -3550,6 +3552,13 @@ static void handleDeviceHealthApi() {
   mes["offline_last_ack_epoch"] = lastOfflineAckAtEpoch;
   mes["storage_status"] = !fsReady ? "MOUNT_FAILED" : (offlineJournalHealthy ? "READY" : "JOURNAL_FAULT_PRESERVED");
   mes["telemetry_storage_status"] = actionQueueHealthy ? "READY" : "RECOVERY_FAILED_PRESERVED";
+  mes["telemetry_storage_reason"] = mfqueue::failureName(actionQueueDiagnostic.failure);
+  mes["telemetry_storage_file"] = mfqueue::fileName(actionQueueDiagnostic.file);
+  mes["telemetry_storage_file_issue"] = mfqueue::fileIssueName(actionQueueDiagnostic.fileIssue);
+  mes["telemetry_storage_record_index"] = actionQueueDiagnostic.recordIndex;
+  mes["telemetry_storage_file_size"] = actionQueueDiagnostic.fileSize;
+  mes["telemetry_storage_expected_bytes"] = actionQueueDiagnostic.expectedBytes;
+  mes["telemetry_storage_written_bytes"] = actionQueueDiagnostic.writtenBytes;
   mes["safe_mode"] = safeDegradedMode;
   mes["safe_mode_reason"] = safeModeReason;
   mes["pending_transaction"] = hasPendingTransaction();
@@ -4915,24 +4924,111 @@ uint16_t actionQueueCount() {
   f.close();
   return count;
 }
-bool validateActionQueueFile(const char* path){
-  if(!LittleFS.exists(path))return false;
-  File f=LittleFS.open(path,"r");if(!f)return false;
-  bool valid=true;
-  while(f.available()){
-    String line=f.readStringUntil('\n');if(!line.length())continue;
-    DynamicJsonDocument doc(2048);if(deserializeJson(doc,line)||!doc.is<JsonObject>()){valid=false;break;}
+void setActionQueueDiagnostic(mfqueue::Failure failure, mfqueue::File file,
+                              mfqueue::FileIssue issue = mfqueue::FileIssue::NONE,
+                              uint32_t recordIndex = 0, size_t fileSize = 0,
+                              size_t expectedBytes = 0, size_t writtenBytes = 0) {
+  if (actionQueueDiagnostic.failure != mfqueue::Failure::NONE) return;
+  actionQueueDiagnostic.failure = failure;
+  actionQueueDiagnostic.file = file;
+  actionQueueDiagnostic.fileIssue = issue;
+  actionQueueDiagnostic.recordIndex = recordIndex;
+  actionQueueDiagnostic.fileSize = static_cast<uint32_t>(min<size_t>(fileSize, UINT32_MAX));
+  actionQueueDiagnostic.expectedBytes = static_cast<uint32_t>(min<size_t>(expectedBytes, UINT32_MAX));
+  actionQueueDiagnostic.writtenBytes = static_cast<uint32_t>(min<size_t>(writtenBytes, UINT32_MAX));
+  Serial.printf("[TELEMETRY] storage fault reason=%s file=%s issue=%s record=%lu size=%lu expected=%lu written=%lu\n",
+                mfqueue::failureName(actionQueueDiagnostic.failure), mfqueue::fileName(file),
+                mfqueue::fileIssueName(actionQueueDiagnostic.fileIssue),
+                static_cast<unsigned long>(actionQueueDiagnostic.recordIndex),
+                static_cast<unsigned long>(actionQueueDiagnostic.fileSize),
+                static_cast<unsigned long>(actionQueueDiagnostic.expectedBytes),
+                static_cast<unsigned long>(actionQueueDiagnostic.writtenBytes));
+}
+
+bool validateActionQueueFile(const char* path, mfqueue::FileIssue* issueOut = nullptr,
+                             uint32_t* recordOut = nullptr, size_t* sizeOut = nullptr) {
+  mfqueue::FileIssue issue = mfqueue::FileIssue::NONE;
+  uint32_t failedRecord = 0;
+  size_t observedSize = 0;
+  if (!LittleFS.exists(path)) {
+    issue = mfqueue::FileIssue::MISSING;
+  } else {
+    File f = LittleFS.open(path, "r");
+    if (!f) {
+      issue = mfqueue::FileIssue::OPEN_FAILED;
+    } else {
+      const size_t expectedSize = f.size();
+      observedSize = expectedSize;
+      uint32_t recordIndex = 0;
+      while (f.available()) {
+        String line = f.readStringUntil('\n');
+        if (!line.length()) continue;
+        ++recordIndex;
+        if (line.length() > 2048U) {
+          issue = mfqueue::FileIssue::RECORD_TOO_LARGE;
+          failedRecord = recordIndex;
+          break;
+        }
+        DynamicJsonDocument doc(2048);
+        const DeserializationError parse = deserializeJson(doc, line);
+        if (parse) {
+          issue = parse == DeserializationError::NoMemory
+              ? mfqueue::FileIssue::JSON_NO_MEMORY : mfqueue::FileIssue::JSON_INVALID;
+          failedRecord = recordIndex;
+          break;
+        }
+        if (!doc.is<JsonObject>()) {
+          issue = mfqueue::FileIssue::NON_OBJECT;
+          failedRecord = recordIndex;
+          break;
+        }
+      }
+      if (issue == mfqueue::FileIssue::NONE && f.position() < expectedSize) {
+        issue = mfqueue::FileIssue::READ_FAILED;
+        failedRecord = recordIndex + 1;
+      }
+      f.close();
+    }
   }
-  f.close();return valid;
+  if (issueOut) *issueOut = issue;
+  if (recordOut) *recordOut = failedRecord;
+  if (sizeOut) *sizeOut = observedSize;
+  return issue == mfqueue::FileIssue::NONE;
 }
 
 bool recoverActionQueueFiles(){
+  actionQueueDiagnostic = mfqueue::Diagnostic{};
   if(LittleFS.exists(ACTION_QUEUE_PATH)){
-    if(!validateActionQueueFile(ACTION_QUEUE_PATH)){
-      if(!LittleFS.exists(ACTION_QUEUE_BAK_PATH)||!validateActionQueueFile(ACTION_QUEUE_BAK_PATH)||LittleFS.exists(ACTION_QUEUE_BAD_PATH)){
+    mfqueue::FileIssue primaryIssue = mfqueue::FileIssue::NONE;
+    uint32_t primaryRecord = 0; size_t primarySize = 0;
+    if(!validateActionQueueFile(ACTION_QUEUE_PATH, &primaryIssue, &primaryRecord, &primarySize)){
+      const bool backupExists = LittleFS.exists(ACTION_QUEUE_BAK_PATH);
+      mfqueue::FileIssue backupIssue = mfqueue::FileIssue::NONE;
+      uint32_t backupRecord = 0; size_t backupSize = 0;
+      if(backupExists) validateActionQueueFile(ACTION_QUEUE_BAK_PATH,
+                                               &backupIssue, &backupRecord, &backupSize);
+      const mfqueue::Failure blocked = mfqueue::failureForBlockedPrimaryRecovery(
+          backupExists, backupIssue, LittleFS.exists(ACTION_QUEUE_BAD_PATH));
+      if(blocked != mfqueue::Failure::NONE){
+        const bool backupBlocked = blocked == mfqueue::Failure::BACKUP_INVALID;
+        const bool preserveBlocked = blocked == mfqueue::Failure::BAD_PRESERVE_ALREADY_EXISTS;
+        setActionQueueDiagnostic(blocked,
+                                 backupBlocked ? mfqueue::File::BACKUP :
+                                   (preserveBlocked ? mfqueue::File::PRESERVED : mfqueue::File::PRIMARY),
+                                 backupBlocked ? backupIssue : (preserveBlocked ? mfqueue::FileIssue::NONE : primaryIssue),
+                                 backupBlocked ? backupRecord : (preserveBlocked ? 0 : primaryRecord),
+                                 backupBlocked ? backupSize : (preserveBlocked ? 0 : primarySize));
         actionQueueHealthy=false;return false;
       }
-      if(!LittleFS.rename(ACTION_QUEUE_PATH,ACTION_QUEUE_BAD_PATH)||!LittleFS.rename(ACTION_QUEUE_BAK_PATH,ACTION_QUEUE_PATH)){
+      if(!LittleFS.rename(ACTION_QUEUE_PATH,ACTION_QUEUE_BAD_PATH)){
+        setActionQueueDiagnostic(mfqueue::failureForPrimaryPreserve(false), mfqueue::File::PRIMARY,
+                                 primaryIssue, primaryRecord, primarySize);
+        actionQueueHealthy=false;return false;
+      }
+      if(!LittleFS.rename(ACTION_QUEUE_BAK_PATH,ACTION_QUEUE_PATH)){
+        setActionQueueDiagnostic(mfqueue::failureForRestore(mfqueue::RecoveryStep::BACKUP_RESTORE,
+                                     mfqueue::FileIssue::NONE, false), mfqueue::File::BACKUP,
+                                 backupIssue, backupRecord, backupSize);
         actionQueueHealthy=false;return false;
       }
       if(LittleFS.exists(ACTION_QUEUE_TMP_PATH))LittleFS.remove(ACTION_QUEUE_TMP_PATH);
@@ -4943,14 +5039,36 @@ bool recoverActionQueueFiles(){
     return true;
   }
   if(LittleFS.exists(ACTION_QUEUE_BAK_PATH)){
-    if(!validateActionQueueFile(ACTION_QUEUE_BAK_PATH)||!LittleFS.rename(ACTION_QUEUE_BAK_PATH,ACTION_QUEUE_PATH)){
+    mfqueue::FileIssue backupIssue = mfqueue::FileIssue::NONE;
+    uint32_t backupRecord = 0; size_t backupSize = 0;
+    if(!validateActionQueueFile(ACTION_QUEUE_BAK_PATH, &backupIssue, &backupRecord, &backupSize)){
+      setActionQueueDiagnostic(mfqueue::failureForRestore(mfqueue::RecoveryStep::BACKUP_RESTORE,
+                                   backupIssue, false), mfqueue::File::BACKUP,
+                               backupIssue, backupRecord, backupSize);
+      actionQueueHealthy=false;return false;
+    }
+    if(!LittleFS.rename(ACTION_QUEUE_BAK_PATH,ACTION_QUEUE_PATH)){
+      setActionQueueDiagnostic(mfqueue::failureForRestore(mfqueue::RecoveryStep::BACKUP_RESTORE,
+                                   mfqueue::FileIssue::NONE, false), mfqueue::File::BACKUP,
+                               backupIssue, backupRecord, backupSize);
       actionQueueHealthy=false;return false;
     }
     if(LittleFS.exists(ACTION_QUEUE_TMP_PATH))LittleFS.remove(ACTION_QUEUE_TMP_PATH);
     Serial.println("[TELEMETRY] interrupted replacement; restored verified backup");return true;
   }
   if(LittleFS.exists(ACTION_QUEUE_TMP_PATH)){
-    if(!validateActionQueueFile(ACTION_QUEUE_TMP_PATH)||!LittleFS.rename(ACTION_QUEUE_TMP_PATH,ACTION_QUEUE_PATH)){
+    mfqueue::FileIssue tempIssue = mfqueue::FileIssue::NONE;
+    uint32_t tempRecord = 0; size_t tempSize = 0;
+    if(!validateActionQueueFile(ACTION_QUEUE_TMP_PATH, &tempIssue, &tempRecord, &tempSize)){
+      setActionQueueDiagnostic(mfqueue::failureForRestore(mfqueue::RecoveryStep::TEMP_RESTORE,
+                                   tempIssue, false), mfqueue::File::TEMP,
+                               tempIssue, tempRecord, tempSize);
+      actionQueueHealthy=false;return false;
+    }
+    if(!LittleFS.rename(ACTION_QUEUE_TMP_PATH,ACTION_QUEUE_PATH)){
+      setActionQueueDiagnostic(mfqueue::failureForRestore(mfqueue::RecoveryStep::TEMP_RESTORE,
+                                   mfqueue::FileIssue::NONE, false), mfqueue::File::TEMP,
+                               tempIssue, tempRecord, tempSize);
       actionQueueHealthy=false;return false;
     }
     Serial.println("[TELEMETRY] recovered verified complete temp queue");
@@ -5010,11 +5128,24 @@ bool enqueueActionPayload(const String& payload) {
   }
   if(count>=ACTION_QUEUE_MAX||bytes+payload.length()+1>ACTION_QUEUE_MAX_BYTES)return false;
   File f = LittleFS.open(ACTION_QUEUE_PATH, "a");
-  if (!f) return false;
+  if (!f) {
+    setActionQueueDiagnostic(mfqueue::Failure::PRIMARY_OPEN_FAILED, mfqueue::File::PRIMARY,
+                             mfqueue::FileIssue::OPEN_FAILED, 0,
+                             LittleFS.exists(ACTION_QUEUE_PATH) ? actionQueueBytes() : 0);
+    return false;
+  }
+  const size_t payloadWritten = f.print(payload);
+  const size_t newlineWritten = payloadWritten == payload.length() ? f.write('\n') : 0;
+  const size_t written = payloadWritten + newlineWritten;
   const size_t expected=payload.length()+1;
-  bool ok = f.println(payload) == expected;
+  const bool ok = mfqueue::actionAppendComplete(payload.length(), payloadWritten, newlineWritten);
   f.close();
-  if(!ok){actionQueueHealthy=false;Serial.println("[TELEMETRY] partial queue append; preserved and writes paused");}
+  if(!ok){
+    setActionQueueDiagnostic(mfqueue::Failure::APPEND_SHORT_WRITE, mfqueue::File::PRIMARY,
+                             mfqueue::FileIssue::NONE, 0, actionQueueBytes(), expected, written);
+    actionQueueHealthy=false;
+    Serial.println("[TELEMETRY] partial queue append; preserved and writes paused");
+  }
   return ok;
 }
 
@@ -6939,6 +7070,14 @@ static void consolePrintStatus() {
   Serial.printf("Cache    : workers=%u operations=%u sessions=%u\n",
                 workerCacheCount, operationCacheCount, offlineSessionCount);
   Serial.printf("LittleFS : %s\n", fsReady ? "READY" : "NOT READY");
+  Serial.printf("Telemetry: count=%u state=%s reason=%s file=%s issue=%s record=%lu size=%lu expected=%lu written=%lu\n",
+                actionQueueCount(), actionQueueHealthy ? "READY" : "PRESERVED",
+                mfqueue::failureName(actionQueueDiagnostic.failure), mfqueue::fileName(actionQueueDiagnostic.file),
+                mfqueue::fileIssueName(actionQueueDiagnostic.fileIssue),
+                static_cast<unsigned long>(actionQueueDiagnostic.recordIndex),
+                static_cast<unsigned long>(actionQueueDiagnostic.fileSize),
+                static_cast<unsigned long>(actionQueueDiagnostic.expectedBytes),
+                static_cast<unsigned long>(actionQueueDiagnostic.writtenBytes));
   Serial.printf("Scanner  : UART1 GPIO44 baud=%lu bytes=%lu\n", (unsigned long)scannerBaud, (unsigned long)scannerByteCount);
   Serial.printf("ScanWindow: %s %02u:%02u-%02u:%02u input=%s clock=%s power=UNCHANGED\n", scannerRest.enabled ? "ON" : "OFF", scannerRest.start / 60, scannerRest.start % 60, scannerRest.end / 60, scannerRest.end % 60, scannerSuppressed ? "SUPPRESSED" : "ACTIVE", scannerRestClockValid ? "VALID" : "UNAVAILABLE");
   Serial.printf("Keypad   : %s", !keypadAvailable ? "NOT FOUND" :
