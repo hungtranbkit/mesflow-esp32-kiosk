@@ -24,6 +24,7 @@ def test_due_heartbeat_runs_between_durable_business_retries():
     assert "else serviceHeartbeatIfDue(true)" in pending_tx
     assert "syncOneOfflineEvent()" in offline_queue
     assert "else serviceHeartbeatIfDue(true)" in offline_queue
+    assert "} else rt.online = false;" in offline_queue
 
 
 def test_heartbeat_success_does_not_promote_online_with_pending_work():
@@ -31,6 +32,7 @@ def test_heartbeat_success_does_not_promote_online_with_pending_work():
     assert "mayPromoteOperationalLink(true, businessSyncPending, safeDegradedMode)" in heartbeat
     assert "network[\"heartbeat_transport_reachable\"]" in SOURCE
     assert "mes[\"sync_state\"] = businessSyncPending ? \"SYNC_PENDING\"" in SOURCE
+    assert "mes[\"online\"] = linkHealth.serverOnline" in SOURCE
     assert "network[\"operational_status\"]" in SOURCE
 
 

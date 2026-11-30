@@ -3524,7 +3524,7 @@ static void handleDeviceHealthApi() {
 
   JsonObject mes = doc.createNestedObject("mes");
   mes["bound"] = rt.bound;
-  mes["online"] = rt.online;
+  mes["online"] = linkHealth.serverOnline;
   mes["operational_status"] = mflink::operationalStatusName(linkHealth.operational);
   mes["transport_reachable"] = linkHealth.transportReachable;
   mes["sync_state"] = businessSyncPending ? "SYNC_PENDING" : "SYNC_IDLE";
@@ -8965,7 +8965,7 @@ void maintainConnection() {
         compactEventLogIfNeeded();
         rt.online = serverLinkState == ServerLinkState::AVAILABLE && !safeDegradedMode;
         if (uiState == UiState::READY) drawReady(0);
-      }
+      } else rt.online = false;
     } else serviceHeartbeatIfDue(true);
     return;
   }
