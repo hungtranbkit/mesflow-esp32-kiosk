@@ -78,13 +78,10 @@ for pf in "${profiles[@]}"; do
   bdir="$ROOT/dist/build/$pid"; rm -rf "$bdir"; mkdir -p "$bdir"
   log="$OUT/logs/$pid.build.log"
   echo "===== build $pid ($fqbn) ====="
-  # The Arduino core otherwise creates loopTask with an 8 KiB stack. Offline
-  # sync performs a TLS certificate/ECDSA handshake on that task; M910 serial
-  # captures showed a loopTask stack-canary panic in mbedTLS verification.
-  # Keep the HTTPS path on the existing serialized loop, but give it the same
-  # 24 KiB stack budget used by the OTA worker. This avoids concurrent access
-  # to HTTP/session state while preventing the observed boot loop.
-  arduino-cli compile --fqbn "$fqbn" --build-property compiler.cpp.extra_flags=-DARDUINO_LOOP_STACK_SIZE=24576 --build-path "$bdir/work" --output-dir "$bdir" "$SKETCH" 2>&1 | tee "$log"
+  # Keep the core's normal loopTask stack size. Large JSON URL/body scratch is
+  # bounded internal-heap storage in the HTTP transport, not a larger task
+  # stack that could hide call-chain overflow.
+  arduino-cli compile --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" "$SKETCH" 2>&1 | tee "$log"
   python3 - "$pf" "$bdir" "$log" "$OUT/stage/$pid" "$version" "$build_id" "$commit" "$MODE" <<'PY'
 import hashlib, json, re, struct, sys
 from pathlib import Path

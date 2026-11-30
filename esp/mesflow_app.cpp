@@ -43,6 +43,7 @@
 #include "mesflow_device_identity.h"
 #include "mesflow_offline_journal_policy.h"
 #include "mesflow_background_memory_guard.h"
+#include "mesflow_http_buffer.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_vietnamese_font.h"
 
@@ -1728,7 +1729,12 @@ bool syncOneOfflineEvent(){
   DynamicJsonDocument req(2304),resp(2048);req["device_id"]=DEVICE_ID;req["kiosk_id"]=DEVICE_ID;req["station_code"]=STATION_CODE;req["app_version"]=APP_VERSION;
   JsonArray events=req.createNestedArray("events");JsonObject x=events.createNestedObject();x["client_event_id"]=e.eventId;x["event_id"]=e.eventId;x["event_type"]=e.eventType==(uint8_t)OfflineEventType::START?"START":"FINISH";x["local_session_id"]=e.localSessionId;x["session_trace_id"]=e.localSessionId;x["worker_qr"]=e.workerQr;x["operation_qr"]=e.operationQr;x["good_qty"]=e.goodQty;x["defect_qty"]=e.defectQty;x["repairable_qty"]=(e.eventType==(uint8_t)OfflineEventType::FINISH&&strncmp(e.workerName,"RW:",3)==0)?atoi(e.workerName+3):0;x["scrap_qty"]=e.defectQty-(int)x["repairable_qty"];x["local_sequence"]=e.sequence;x["device_sequence"]=e.sequence;x["boot_id"]=String(e.bootId,HEX);x["device_uptime_ms"]=0;x["event_time_epoch"]=e.eventEpoch;x["time_quality"]=e.eventEpoch?"synced":"unknown";x["offline_snapshot_revision"]=offlineSnapshotRevision;x["offline"]=true;x["sync_status"]="pending";
   suppressNetworkUiErrors=true;
+  const UBaseType_t stackWaterBeforeBytes = uxTaskGetStackHighWaterMark(nullptr);
   const bool posted=httpPostJson(OFFLINE_SYNC_PATH,req,resp,true,true);
+  const UBaseType_t stackWaterAfterBytes = uxTaskGetStackHighWaterMark(nullptr);
+  Serial.printf("[STACK] offline_sync min_free_before=%u min_free_after=%u bytes\n",
+                static_cast<unsigned>(stackWaterBeforeBytes),
+                static_cast<unsigned>(stackWaterAfterBytes));
   suppressNetworkUiErrors=false;
   lastOfflineSyncHttpStatus=rt.lastHttpStatus;
   if(!posted){safeCopy(lastOfflineSyncResult,sizeof(lastOfflineSyncResult),"HTTP_OR_TRANSPORT_FAIL");return false;}
@@ -5566,12 +5572,22 @@ bool httpPostJson(const char* path,
     return false;
   }
 
-  char url[384];
-  snprintf(url, sizeof(url), "%s%s", (baseOverride && baseOverride[0]) ? baseOverride : SERVER_BASE, path);
+  mfhttp::InternalBuffer requestBuffer(mfhttp::kPostUrlCapacity + mfhttp::kPostBodyCapacity);
+  if (!requestBuffer) {
+    setError(-4, "Bo nho POST khong du");
+    return false;
+  }
+  char* url = requestBuffer.data();
+  char* body = url + mfhttp::kPostUrlCapacity;
+  const int urlLength = snprintf(url, mfhttp::kPostUrlCapacity, "%s%s",
+                                 (baseOverride && baseOverride[0]) ? baseOverride : SERVER_BASE, path);
+  if (urlLength < 0 || static_cast<size_t>(urlLength) >= mfhttp::kPostUrlCapacity) {
+    setError(-4, "URL POST qua lon");
+    return false;
+  }
 
-  char body[2048];
-  size_t bodyLen = serializeJson(request, body, sizeof(body));
-  if (bodyLen == 0 || bodyLen >= sizeof(body)) {
+  size_t bodyLen = serializeJson(request, body, mfhttp::kPostBodyCapacity);
+  if (bodyLen == 0 || bodyLen >= mfhttp::kPostBodyCapacity) {
     setError(-3, "JSON request qua lon");
     return false;
   }
@@ -5599,8 +5615,7 @@ bool httpPostJson(const char* path,
       addJsonHeaders(http);
       if (auth) addAuthHeaders(http);
 
-      String payload(body);
-      int status = http.POST(payload);
+      int status = http.POST(reinterpret_cast<uint8_t*>(body), bodyLen);
       lastStatus = status;
       rt.lastHttpStatus = status;
 
@@ -6192,10 +6207,25 @@ bool sendHeartbeat() {
   request["last_recovery_seconds"] = lastRecoveryAt ? (millis() - lastRecoveryAt) / 1000UL : 0;
   request["last_recovery_reason"] = lastRecoveryReason;
 
-  MesHttpSession net;
-  char url[256];
-  snprintf(url, sizeof(url), "%s/api/station/heartbeat", SERVER_BASE);
+  mfhttp::InternalBuffer requestBuffer(mfhttp::kHeartbeatUrlCapacity + mfhttp::kHeartbeatBodyCapacity);
+  if (!requestBuffer) {
+    if (heartbeatFailCount < 255) heartbeatFailCount++;
+    recordServerResult(false, false, -4, "HB-buffer");
+    Serial.println("[heartbeat] internal request buffer unavailable; no request sent");
+    return false;
+  }
+  char* url = requestBuffer.data();
+  char* body = url + mfhttp::kHeartbeatUrlCapacity;
+  const int urlLength = snprintf(url, mfhttp::kHeartbeatUrlCapacity,
+                                 "%s/api/station/heartbeat", SERVER_BASE);
+  if (urlLength < 0 || static_cast<size_t>(urlLength) >= mfhttp::kHeartbeatUrlCapacity) {
+    if (heartbeatFailCount < 255) heartbeatFailCount++;
+    recordServerResult(false, false, -4, "HB-URL");
+    Serial.println("[heartbeat] URL exceeds bounded request buffer; no request sent");
+    return false;
+  }
 
+  MesHttpSession net;
   if (!net.begin(url, 1500, 2500, 3)) {
     heartbeatFailCount++;
     // BUG (found 2026-08-22): heartbeat used to write rt.online directly with
@@ -6218,16 +6248,14 @@ bool sendHeartbeat() {
   addJsonHeaders(http);
   addAuthHeaders(http);
 
-  char body[1536];
-  size_t len = serializeJson(request, body, sizeof(body));
-  if (len == 0 || len >= sizeof(body)) {
+  size_t len = serializeJson(request, body, mfhttp::kHeartbeatBodyCapacity);
+  if (len == 0 || len >= mfhttp::kHeartbeatBodyCapacity) {
     net.end();
     Serial.println("[heartbeat] JSON qua lon");
     return false;
   }
 
-  String payload(body);
-  int status = http.POST(payload);
+  int status = http.POST(reinterpret_cast<uint8_t*>(body), len);
   String responseBody;
   bool responseJsonValid = false;
   if (status > 0) {
