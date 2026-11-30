@@ -45,7 +45,9 @@ arduino-cli board list || true
 
 echo
 echo "===== Compile trước khi flash ====="
-arduino-cli compile --fqbn "$FQBN" "$SKETCH"
+arduino-cli compile --fqbn "$FQBN" \
+  --build-property compiler.cpp.extra_flags=-DARDUINO_LOOP_STACK_SIZE=24576 \
+  "$SKETCH"
 
 echo
 echo "===== Xác nhận flash ====="

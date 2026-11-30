@@ -62,6 +62,7 @@ echo
 echo "===== BUILD ====="
 
 arduino-cli compile \
+  --build-property compiler.cpp.extra_flags=-DARDUINO_LOOP_STACK_SIZE=24576 \
   --fqbn "$FQBN" \
   "$SKETCH"
 
