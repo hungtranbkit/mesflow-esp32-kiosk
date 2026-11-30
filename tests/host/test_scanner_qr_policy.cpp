@@ -12,6 +12,17 @@ static std::string decode(const std::string& frame) {
 }
 
 int main() {
+  // Production receipt 2026-11-30 11:21:38 ICT: the ASCII-only decoder sent
+  // "( GH C TAY )" and /api/lookup returned 404. Existing printed labels
+  // must reach the API byte-for-byte, including both multi-byte characters.
+  for (const char* operation : {"OP01", "OP02"}) {
+    const std::string printed = std::string("WF|OP|6391 - NEWARK ARM CHAIR ( GHẾ CÓ TAY )-KM-967-232006L-01-") + operation;
+    const std::string damaged = std::string("WF|OP|6391 - NEWARK ARM CHAIR ( GH C TAY )-KM-967-232006L-01-") + operation;
+    assert(printed.size() == 70);
+    assert(decode(printed + "\r\n") == printed);
+    assert(decode(printed + "\r\n") != damaged);
+    assert(mfqr::isOperationQr(decode(printed).c_str()));
+  }
   const std::string qr = "WF|OP|6391 - GHẾ KHÔNG TAY";
   assert(decode(qr + "\r\n") == qr);
   assert(decode("WF|OPID|83001\r") == "WF|OPID|83001");
