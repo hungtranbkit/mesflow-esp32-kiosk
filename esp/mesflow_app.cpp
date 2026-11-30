@@ -31,6 +31,7 @@
 #include <mbedtls/base64.h>
 #include <esp_task_wdt.h>
 #include "mesflow_ota_policy.h"
+#include "mesflow_operation_cache.h"
 #include "mesflow_keypad_policy.h"
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_qr_policy.h"
@@ -42,7 +43,6 @@
 #include "mesflow_server_credential_policy.h"
 #include "mesflow_device_identity.h"
 #include "mesflow_offline_journal_policy.h"
-#include "mesflow_operation_cache.h"
 #include "mesflow_background_memory_guard.h"
 #include "mesflow_http_buffer.h"
 #include "mesflow_link_state_policy.h"
