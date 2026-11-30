@@ -62,7 +62,8 @@ inline bool isMaintenanceConfirm(const char* lowerTrimmed) {
   return *lowerTrimmed == '\0';
 }
 
-// While in maintenance the USB console accepts only these (no QR/session input).
+// While in maintenance the USB console accepts only exit/status/help, safe-mode
+// recovery status/clear, and the separately validated scanner/provision commands.
 inline bool allowedDuringMaintenance(const char* lowerTrimmed) {
   if (!lowerTrimmed) return false;
   const char* ok[] = {"maintenance exit", "status", "help", "?", "scanner-probe",
