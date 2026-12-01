@@ -34,6 +34,7 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <strings.h>
 #include "mesflow_ota_policy.h"
 #include "mesflow_operation_cache.h"
 #include "mesflow_keypad_policy.h"
@@ -651,14 +652,11 @@ static void handleDebugShowScreen();
 // -------------------- UNIFIED HTTP/HTTPS TRANSPORT ----------
 // One transport wrapper for LAN HTTP and Internet HTTPS.
 // HTTPClient creates Host, Content-Length/Transfer-Encoding and Connection.
-// HTTPClient's connect/read timeouts do not include DNS: Arduino-ESP32 3.3.11
-// NetworkClient::connect(host, ...) calls Network.hostByName(), which blocks
-// in getaddrinfo(). Resolve on one low-priority worker and allow a request only
-// after a fresh successful resolution has populated lwIP's DNS cache. If DNS
-// is slow/stuck, the foreground call returns after a fixed deadline instead
-// of entering HTTPClient's hostname lookup on a cold cache. The pinned core
-// still performs a cache lookup in HTTPClient, so phase/latency telemetry is
-// retained to validate the pilot.
+// HTTPClient's connect/read timeouts do not include DNS in Arduino-ESP32 3.3.11.
+// Resolve on a low-priority worker, then connect to that resolved IP directly
+// while preserving the original hostname for HTTP Host and TLS verification.
+// Redirect hosts use the same worker/deadline path; HTTPClient never performs
+// a synchronous hostname lookup on the foreground loop.
 static constexpr uint32_t DNS_RESOLVE_TIMEOUT_MS = 1200;
 static constexpr uint32_t NETWORK_PHASE_MAGIC = 0x4D46504EU; // "MFPN"
 enum class NetworkRequestKind : uint8_t { UNKNOWN=0, CATALOG=1, TELEMETRY=2, JSON_GET=3, JSON_POST=4, HEARTBEAT=5, OTA_DOWNLOAD=6 };
@@ -732,7 +730,7 @@ static bool readNetworkPhase(NetworkPhaseRecord& record) {
 }
 
 struct DnsResolveRequest { uint32_t sequence; char host[128]; };
-struct DnsResolveResult { uint32_t sequence; bool ok; };
+struct DnsResolveResult { uint32_t sequence; bool ok; uint8_t ipType; uint8_t address[16]; };
 static QueueHandle_t dnsRequestQueue = nullptr;
 static QueueHandle_t dnsResultQueue = nullptr;
 static SemaphoreHandle_t dnsRequestMutex = nullptr;
@@ -772,6 +770,11 @@ static void dnsResolverWorker(void*) {
     result.sequence = request.sequence;
     IPAddress resolvedAddress;
     result.ok = WiFi.hostByName(request.host, resolvedAddress) == 1;
+    if (result.ok) {
+      result.ipType = static_cast<uint8_t>(resolvedAddress.type());
+      const size_t addressBytes = resolvedAddress.type() == IPv4 ? 4 : 16;
+      for (size_t i = 0; i < addressBytes; ++i) result.address[i] = resolvedAddress[i];
+    }
     xQueueOverwrite(dnsResultQueue, &result);
     portENTER_CRITICAL(&dnsWorkerMux); dnsWorkerBusy = false; portEXIT_CRITICAL(&dnsWorkerMux);
   }
@@ -790,22 +793,12 @@ static bool ensureDnsResolver() {
   return true;
 }
 
-static bool resolveHostWithDeadline(const String& url, NetworkRequestKind requestKind) {
-  const char* scheme = strstr(url.c_str(), "://");
-  if (!scheme) return false;
-  const char* hostStart = scheme + 3;
-  const char* hostEnd = hostStart;
-  if (*hostStart == '[') {
-    // Literal IPv6 addresses are parsed by the core and do not require DNS.
-    return true;
-  }
-  while (*hostEnd && *hostEnd != '/' && *hostEnd != '?' && *hostEnd != '#' && *hostEnd != ':') ++hostEnd;
-  const size_t hostLength = static_cast<size_t>(hostEnd - hostStart);
-  if (hostLength == 0 || hostLength >= 128) return false;
-  char host[128];
-  memcpy(host, hostStart, hostLength); host[hostLength] = '\0';
+static bool resolveHostAddressWithDeadline(const char* host, NetworkRequestKind requestKind, IPAddress& address) {
+  if (!host || !*host) return false;
+  const size_t hostLength = strlen(host);
+  if (hostLength >= 128) return false;
   IPAddress literal;
-  if (literal.fromString(host)) return true;
+  if (literal.fromString(host)) { address = literal; return true; }
   if (!dnsWorkerTask || !dnsRequestQueue || !dnsResultQueue || !dnsRequestMutex) {
     setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind);
     return false;
@@ -848,9 +841,76 @@ static bool resolveHostWithDeadline(const String& url, NetworkRequestKind reques
     setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind);
     return false;
   }
+  address = IPAddress(static_cast<IPType>(result.ipType), result.address);
   setNetworkPhase(NetworkPhase::DNS_READY, requestKind);
   return true;
 }
+
+static bool resolveHostWithDeadline(const String& url, NetworkRequestKind requestKind,
+                                    char* hostOut, size_t hostOutSize, IPAddress& address) {
+  const char* scheme = strstr(url.c_str(), "://");
+  if (!scheme || !hostOut || hostOutSize == 0) return false;
+  const char* hostStart = scheme + 3;
+  const char* hostEnd = hostStart;
+  if (*hostStart == '[') {
+    ++hostStart;
+    hostEnd = strchr(hostStart, ']');
+    if (!hostEnd) return false;
+  } else {
+    while (*hostEnd && *hostEnd != '/' && *hostEnd != '?' && *hostEnd != '#' && *hostEnd != ':') ++hostEnd;
+  }
+  const size_t hostLength = static_cast<size_t>(hostEnd - hostStart);
+  if (hostLength == 0 || hostLength >= hostOutSize) return false;
+  memcpy(hostOut, hostStart, hostLength); hostOut[hostLength] = '\0';
+  return resolveHostAddressWithDeadline(hostOut, requestKind, address);
+}
+
+class MesResolvedPlainClient : public NetworkClient {
+public:
+  void setResolvedEndpoint(const char* host, const IPAddress& address, NetworkRequestKind kind) {
+    const size_t length = host ? strlen(host) : 0;
+    if (length >= sizeof(_resolvedHost)) { _resolvedHost[0] = '\0'; return; }
+    if (length) memcpy(_resolvedHost, host, length + 1); else _resolvedHost[0] = '\0';
+    _resolvedAddress = address;
+    requestKind_ = kind;
+  }
+  int connect(const char* host, uint16_t port, int32_t timeout) override {
+    IPAddress address;
+    if (!host || !*host) return 0;
+    if (strcasecmp(host, _resolvedHost) == 0) address = _resolvedAddress;
+    else if (!resolveHostAddressWithDeadline(host, requestKind_, address)) return 0;
+    return NetworkClient::connect(address, port, timeout);
+  }
+private:
+  char _resolvedHost[128] = {};
+  IPAddress _resolvedAddress;
+  NetworkRequestKind requestKind_ = NetworkRequestKind::UNKNOWN;
+};
+
+class MesResolvedSecureClient : public NetworkClientSecure {
+public:
+  void setResolvedEndpoint(const char* host, const IPAddress& address, NetworkRequestKind kind) {
+    const size_t length = host ? strlen(host) : 0;
+    if (length >= sizeof(_resolvedHost)) { _resolvedHost[0] = '\0'; return; }
+    if (length) memcpy(_resolvedHost, host, length + 1); else _resolvedHost[0] = '\0';
+    _resolvedAddress = address;
+    requestKind_ = kind;
+  }
+  int connect(const char* host, uint16_t port, int32_t timeout) override {
+    IPAddress address;
+    if (!host || !*host) return 0;
+    if (strcasecmp(host, _resolvedHost) == 0) address = _resolvedAddress;
+    else if (!resolveHostAddressWithDeadline(host, requestKind_, address)) return 0;
+    _timeout = timeout;
+    // Keep the URL hostname for SNI/CA verification while bypassing the
+    // core's synchronous hostByName(host) overload.
+    return NetworkClientSecure::connect(address, port, host, _CA_cert, _cert, _private_key);
+  }
+private:
+  char _resolvedHost[128] = {};
+  IPAddress _resolvedAddress;
+  NetworkRequestKind requestKind_ = NetworkRequestKind::UNKNOWN;
+};
 
 class MesHttpSession {
 public:
@@ -865,10 +925,14 @@ public:
     secure_ = url.startsWith("https://");
     requestKind_ = requestKind;
 
-    if (!resolveHostWithDeadline(url, requestKind_)) {
+    char resolvedHost[128] = {};
+    IPAddress resolvedAddress;
+    if (!resolveHostWithDeadline(url, requestKind_, resolvedHost, sizeof(resolvedHost), resolvedAddress)) {
       Serial.println("[NETWORK] DNS timeout or resolver busy; request skipped before HTTP");
       return false;
     }
+    plainClient_.setResolvedEndpoint(resolvedHost, resolvedAddress, requestKind_);
+    secureClient_.setResolvedEndpoint(resolvedHost, resolvedAddress, requestKind_);
 
     plainClient_.setTimeout(clientTimeoutSeconds);
     // Public Internet HTTPS uses the ESP-IDF certificate bundle. Never fall
@@ -909,8 +973,8 @@ public:
   ~MesHttpSession() { end(); }
 
 private:
-  WiFiClient plainClient_;
-  WiFiClientSecure secureClient_;
+  MesResolvedPlainClient plainClient_;
+  MesResolvedSecureClient secureClient_;
   HTTPClient http_;
   bool secure_ = false;
   bool begun_ = false;

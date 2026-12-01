@@ -14,11 +14,30 @@ def test_http_session_gates_host_resolution_before_http_request():
     assert "DNS_RESOLVE_TIMEOUT" in APP
 
 
+def test_http_clients_connect_to_resolved_address_without_a_second_dns_lookup():
+    clients = APP[APP.index("class MesResolvedPlainClient") : APP.index("class MesHttpSession")]
+    plain = clients[clients.index("class MesResolvedPlainClient") : clients.index("class MesResolvedSecureClient")]
+    secure = clients[clients.index("class MesResolvedSecureClient") :]
+    assert "NetworkClient::connect(address, port, timeout)" in plain
+    assert "NetworkClient::connect(host, port, timeout)" not in plain
+    assert "NetworkClientSecure::connect(address, port, host, _CA_cert, _cert, _private_key)" in secure
+    assert "NetworkClientSecure::connect(host, port, timeout)" not in secure
+    assert "resolveHostAddressWithDeadline(host, requestKind_, address)" in clients
+    assert "_resolvedAddress" in clients and "_resolvedHost" in clients
+
+
+def test_redirect_host_is_resolved_through_bounded_worker_and_tls_name_is_kept():
+    clients = APP[APP.index("class MesResolvedPlainClient") : APP.index("class MesHttpSession")]
+    assert "resolveHostAddressWithDeadline(host, requestKind_, address)" in clients
+    assert "NetworkClientSecure::connect(address, port, host, _CA_cert, _cert, _private_key)" in clients
+    assert "DNS_RESOLVE_TIMEOUT_MS = 1200" in APP
+
+
 def test_unresolved_host_fails_closed_before_http_get_or_post():
     begin = APP[APP.index("class MesHttpSession") : APP.index("static void addJsonHeaders")]
     assert "if (!resolveHostWithDeadline" in begin
     assert "return false;" in begin[begin.index("if (!resolveHostWithDeadline") :]
-    assert "Network.hostByName" in APP
+    assert "WiFi.hostByName(request.host" in APP
     assert "DNS worker busy" in APP or "DNS timeout" in APP
 
 
