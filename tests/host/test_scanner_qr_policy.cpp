@@ -23,6 +23,20 @@ int main() {
   assert(mfqr::isAsciiPrintable(0x7e));
   assert(!mfqr::isAsciiPrintable(0x7f));
   assert(mfqr::isOperationQr("WF|OP|6391 - GHẾ KHÔNG TAY"));
+  const std::string legacyOp01 =
+      "WF|OP|6391 - NEWARK ARM CHAIR ( GHẾ CÓ TAY )-KM-967-232006L-01-OP01";
+  const std::string legacyOp02 =
+      "WF|OP|6391 - NEWARK ARM CHAIR ( GHẾ CÓ TAY )-KM-967-232006L-01-OP02";
+  const std::string damagedOp01 =
+      "WF|OP|6391 - NEWARK ARM CHAIR ( GH C TAY )-KM-967-232006L-01-OP01";
+  const std::string damagedOp02 =
+      "WF|OP|6391 - NEWARK ARM CHAIR ( GH C TAY )-KM-967-232006L-01-OP02";
+  assert(legacyOp01.size() == 70 && legacyOp02.size() == 70);
+  assert(damagedOp01.size() == 65 && damagedOp02.size() == 65);
+  assert(mfqr::isOperationQr(legacyOp01.c_str()));
+  assert(mfqr::isOperationQr(legacyOp02.c_str()));
+  assert(mfqr::isOperationQr(damagedOp01.c_str()));
+  assert(mfqr::isOperationQr(damagedOp02.c_str()));
   assert(mfqr::isOperationQr("WF|OPID|83001"));
   assert(!mfqr::isOperationQr("WF|EMP|NV001"));
   assert(!mfqr::isOperationQr("not-a-MESFlow-QR"));
