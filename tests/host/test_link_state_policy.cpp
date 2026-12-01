@@ -19,6 +19,29 @@ int main() {
   assert(mayPromoteOperationalLink(true, false, false));
   assert(!mayPromoteOperationalLink(true, false, true));
 
+  // A fresh authenticated heartbeat may be newer than a stale offline/link
+  // latch. Let an operation scan attempt the normal authenticated lookup when
+  // no durable business work is pending; the lookup itself remains authoritative.
+  OperationLookupInputs freshHeartbeat{};
+  freshHeartbeat.wifiConnected = true;
+  freshHeartbeat.bound = true;
+  freshHeartbeat.recentAuthenticatedHeartbeat = true;
+  freshHeartbeat.offlineMode = true;
+  freshHeartbeat.linkUnreachable = true;
+  assert(!shouldUseOfflineOperationLookup(freshHeartbeat));
+
+  auto blockedOperation = freshHeartbeat;
+  blockedOperation.recentAuthenticatedHeartbeat = false;
+  assert(shouldUseOfflineOperationLookup(blockedOperation));
+  blockedOperation = freshHeartbeat; blockedOperation.safeMode = true;
+  assert(shouldUseOfflineOperationLookup(blockedOperation));
+  blockedOperation = freshHeartbeat; blockedOperation.businessSyncPending = true;
+  assert(shouldUseOfflineOperationLookup(blockedOperation));
+  blockedOperation = freshHeartbeat; blockedOperation.wifiConnected = false;
+  assert(shouldUseOfflineOperationLookup(blockedOperation));
+  blockedOperation = freshHeartbeat; blockedOperation.bound = false;
+  assert(shouldUseOfflineOperationLookup(blockedOperation));
+
   const auto pending = classifyHealth(true, false, true, true, false);
   assert(pending.transportReachable);
   assert(!pending.serverOnline);

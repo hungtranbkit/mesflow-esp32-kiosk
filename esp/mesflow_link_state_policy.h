@@ -24,6 +24,32 @@ inline bool mayPromoteOperationalLink(bool heartbeatSucceeded, bool businessSync
   return heartbeatSucceeded && !businessSyncPending && !safeMode;
 }
 
+struct OperationLookupInputs {
+  bool wifiConnected;
+  bool bound;
+  bool safeMode;
+  bool recentAuthenticatedHeartbeat;
+  bool businessSyncPending;
+  bool offlineMode;
+  bool linkUnreachable;
+  bool wifiDown;
+};
+
+// A recent authenticated heartbeat is stronger evidence than a stale local
+// offline/link latch for deciding whether a read-only operation lookup can be
+// attempted. The lookup response remains authoritative; durable work, safe
+// mode, an unbound kiosk, or loss of Wi-Fi always prevents this override.
+inline bool shouldAttemptOnlineOperationLookup(const OperationLookupInputs& in) {
+  return in.wifiConnected && in.bound && !in.safeMode &&
+         in.recentAuthenticatedHeartbeat && !in.businessSyncPending;
+}
+
+inline bool shouldUseOfflineOperationLookup(const OperationLookupInputs& in) {
+  if (shouldAttemptOnlineOperationLookup(in)) return false;
+  return in.safeMode || in.offlineMode || !in.wifiConnected ||
+         in.linkUnreachable || in.wifiDown;
+}
+
 enum class OperationalStatus {
   SAFE_MODE,
   WIFI_DOWN,

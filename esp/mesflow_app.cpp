@@ -7946,7 +7946,20 @@ void handleSerialLine(String line) {
       rt.activeGroupId[0] = '\0';
     }
 
-    if (offlineMode || WiFi.status() != WL_CONNECTED || serverLinkState==ServerLinkState::UNREACHABLE || serverLinkState==ServerLinkState::WIFI_DOWN) {
+    const uint32_t now = millis();
+    const bool recentAuthenticatedHeartbeat = lastHeartbeatTransportOk && lastHeartbeatSuccessAt &&
+        now - lastHeartbeatSuccessAt <= 2UL * HEARTBEAT_MS;
+    const bool businessSyncPending = hasPendingTransaction() || countPendingOfflineEvents() > 0;
+    const mflink::OperationLookupInputs lookupInputs{
+        WiFi.status() == WL_CONNECTED,
+        rt.bound,
+        safeDegradedMode,
+        recentAuthenticatedHeartbeat,
+        businessSyncPending,
+        offlineMode,
+        serverLinkState == ServerLinkState::UNREACHABLE,
+        serverLinkState == ServerLinkState::WIFI_DOWN};
+    if (mflink::shouldUseOfflineOperationLookup(lookupInputs)) {
       offlineMode = true;
       offlineLookupOperationAndStart(line.c_str());
       return;
