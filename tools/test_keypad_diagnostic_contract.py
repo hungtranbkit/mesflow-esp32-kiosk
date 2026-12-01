@@ -32,6 +32,18 @@ def test_maintenance_and_lan_controls():
     assert "Test kết nối &amp; nhập số" in SOURCE
     assert "keypad_test_digits" in SOURCE
 
+def test_usb_keypad_diagnostics_never_fall_through_to_business_scanner():
+    usb = section("static void handleUsbConsoleLine(String line) {", "void readSerialCommands() {")
+    classify = usb.index("mfusb::classifyKeypadCommand(cmd.c_str())")
+    fallback = usb.index("handleSerialLine(line)")
+    assert classify < fallback
+    route = usb[classify:fallback]
+    for command in ("TEST_CONFIRM", "TEST_STOP", "TEST_NEXT", "REJECT_DIAGNOSTIC"):
+        assert f"KeypadCommand::{command}" in route
+        assert "return;" in route
+    assert "startKeypadTestMode()" in route
+    assert "emitActionEvent(" not in route and "handleSerialLine(" not in route
+
 def test_test_state_no_mesflow_event_calls():
     body = section("static void handleKeypadTestKey(char key) {",
                    "static bool detectBootWifiSetupShortcut() {")

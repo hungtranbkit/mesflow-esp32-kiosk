@@ -33,6 +33,13 @@ int main() {
       "WF|OP|6391 - NEWARK ARM CHAIR ( GH C TAY )-KM-967-232006L-01-OP02";
   assert(legacyOp01.size() == 70 && legacyOp02.size() == 70);
   assert(damagedOp01.size() == 65 && damagedOp02.size() == 65);
+  // PR16: preserve both complete printed UTF-8 payloads through framing.
+  for (const std::string* printed : {&legacyOp01, &legacyOp02}) {
+    assert(decode(*printed + "\r\n") == *printed);
+    assert(mfqr::isOperationQr(decode(*printed).c_str()));
+  }
+  assert(decode(legacyOp01 + "\r\n") != damagedOp01);
+  assert(decode(legacyOp02 + "\r\n") != damagedOp02);
   assert(mfqr::isOperationQr(legacyOp01.c_str()));
   assert(mfqr::isOperationQr(legacyOp02.c_str()));
   assert(mfqr::isOperationQr(damagedOp01.c_str()));
