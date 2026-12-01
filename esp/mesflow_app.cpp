@@ -52,6 +52,7 @@
 #include "mesflow_background_memory_guard.h"
 #include "mesflow_http_buffer.h"
 #include "mesflow_link_state_policy.h"
+#include "mesflow_bounded_dns_policy.h"
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_last_scan_policy.h"
@@ -729,7 +730,8 @@ static bool readNetworkPhase(NetworkPhaseRecord& record) {
   return valid;
 }
 
-struct DnsResolveRequest { uint32_t sequence; char host[128]; };
+static constexpr size_t DNS_HOST_CAPACITY = 128;
+struct DnsResolveRequest { uint32_t sequence; char host[DNS_HOST_CAPACITY]; };
 struct DnsResolveResult { uint32_t sequence; bool ok; uint8_t ipType; uint8_t address[16]; };
 static QueueHandle_t dnsRequestQueue = nullptr;
 static QueueHandle_t dnsResultQueue = nullptr;
@@ -793,57 +795,57 @@ static bool ensureDnsResolver() {
   return true;
 }
 
+struct FreeRtosDnsDriver {
+  using Result = DnsResolveResult;
+  static constexpr size_t kHostCapacity = DNS_HOST_CAPACITY;
+  NetworkRequestKind requestKind;
+
+  size_t hostCapacity() const { return kHostCapacity; }
+  bool parseLiteral(const char* host, IPAddress& address) const { return address.fromString(host); }
+  bool workerReady() const {
+    return dnsWorkerTask && dnsRequestQueue && dnsResultQueue && dnsRequestMutex;
+  }
+  bool tryAcquire() const { return xSemaphoreTake(dnsRequestMutex, 0) == pdTRUE; }
+  void release() const { xSemaphoreGive(dnsRequestMutex); }
+  bool workerBusy() const { return dnsWorkerIsBusy(); }
+  void drainResults() const {
+    DnsResolveResult stale{};
+    while (xQueueReceive(dnsResultQueue, &stale, 0) == pdTRUE) {}
+  }
+  uint32_t nextSequence() const {
+    ++dnsRequestSequence;
+    if (!dnsRequestSequence) ++dnsRequestSequence;
+    return dnsRequestSequence;
+  }
+  bool sendRequest(uint32_t sequence, const char* host) const {
+    DnsResolveRequest request{};
+    request.sequence = sequence;
+    const size_t hostLength = strlen(host);
+    memcpy(request.host, host, hostLength + 1);
+    return xQueueSend(dnsRequestQueue, &request, 0) == pdTRUE;
+  }
+  uint32_t nowMs() const { return millis(); }
+  bool receiveResult(Result& result, uint32_t waitMs) const {
+    return xQueueReceive(dnsResultQueue, &result, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+  }
+  uint32_t resultSequence(const Result& result) const { return result.sequence; }
+  bool resultSucceeded(const Result& result) const { return result.ok; }
+  IPAddress resultAddress(const Result& result) const {
+    return IPAddress(static_cast<IPType>(result.ipType), result.address);
+  }
+  void markWait() const { setNetworkPhase(NetworkPhase::DNS_WAIT, requestKind); }
+  void markFailure() const { setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind); }
+  void markReady() const { setNetworkPhase(NetworkPhase::DNS_READY, requestKind); }
+  void recordDuration(uint32_t elapsed) const {
+    portENTER_CRITICAL(&httpMetricsMux);
+    dnsLastResolveDurationMs = elapsed;
+    portEXIT_CRITICAL(&httpMetricsMux);
+  }
+};
+
 static bool resolveHostAddressWithDeadline(const char* host, NetworkRequestKind requestKind, IPAddress& address) {
-  if (!host || !*host) return false;
-  const size_t hostLength = strlen(host);
-  if (hostLength >= 128) return false;
-  IPAddress literal;
-  if (literal.fromString(host)) { address = literal; return true; }
-  if (!dnsWorkerTask || !dnsRequestQueue || !dnsResultQueue || !dnsRequestMutex) {
-    setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind);
-    return false;
-  }
-  if (xSemaphoreTake(dnsRequestMutex, 0) != pdTRUE) { setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind); return false; }
-
-  if (dnsWorkerIsBusy()) {
-    setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind);
-    xSemaphoreGive(dnsRequestMutex);
-    return false;
-  }
-  DnsResolveResult stale{};
-  while (xQueueReceive(dnsResultQueue, &stale, 0) == pdTRUE) {}
-  DnsResolveRequest request{};
-  request.sequence = ++dnsRequestSequence;
-  if (!request.sequence) request.sequence = ++dnsRequestSequence;
-  memcpy(request.host, host, hostLength + 1);
-  setNetworkPhase(NetworkPhase::DNS_WAIT, requestKind);
-  if (xQueueSend(dnsRequestQueue, &request, 0) != pdTRUE) {
-    setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind);
-    xSemaphoreGive(dnsRequestMutex);
-    return false;
-  }
-
-  DnsResolveResult result{};
-  const uint32_t startedAt = millis();
-  bool completed = false;
-  for (;;) {
-    const uint32_t elapsed = millis() - startedAt;
-    if (elapsed >= DNS_RESOLVE_TIMEOUT_MS) break;
-    const uint32_t remaining = DNS_RESOLVE_TIMEOUT_MS - elapsed;
-    if (xQueueReceive(dnsResultQueue, &result, pdMS_TO_TICKS(remaining)) != pdTRUE) break;
-    if (result.sequence == request.sequence) { completed = true; break; }
-  }
-  xSemaphoreGive(dnsRequestMutex);
-  portENTER_CRITICAL(&httpMetricsMux);
-  dnsLastResolveDurationMs = millis() - startedAt;
-  portEXIT_CRITICAL(&httpMetricsMux);
-  if (!completed || !result.ok) {
-    setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind);
-    return false;
-  }
-  address = IPAddress(static_cast<IPType>(result.ipType), result.address);
-  setNetworkPhase(NetworkPhase::DNS_READY, requestKind);
-  return true;
+  FreeRtosDnsDriver driver{requestKind};
+  return mfdns::resolveHostWithDeadline(host, DNS_RESOLVE_TIMEOUT_MS, driver, address);
 }
 
 static bool resolveHostWithDeadline(const String& url, NetworkRequestKind requestKind,
@@ -875,11 +877,14 @@ public:
     requestKind_ = kind;
   }
   int connect(const char* host, uint16_t port, int32_t timeout) override {
-    IPAddress address;
-    if (!host || !*host) return 0;
-    if (strcasecmp(host, _resolvedHost) == 0) address = _resolvedAddress;
-    else if (!resolveHostAddressWithDeadline(host, requestKind_, address)) return 0;
-    return NetworkClient::connect(address, port, timeout);
+    return mfdns::connectResolvedEndpoint(
+        host, port, timeout, _resolvedHost, _resolvedAddress,
+        [this](const char* redirectHost, IPAddress& address) {
+          return resolveHostAddressWithDeadline(redirectHost, requestKind_, address);
+        },
+        [this](const IPAddress& address, uint16_t targetPort, int32_t targetTimeout, const char*) {
+          return NetworkClient::connect(address, targetPort, targetTimeout);
+        });
   }
 private:
   char _resolvedHost[128] = {};
@@ -897,14 +902,16 @@ public:
     requestKind_ = kind;
   }
   int connect(const char* host, uint16_t port, int32_t timeout) override {
-    IPAddress address;
-    if (!host || !*host) return 0;
-    if (strcasecmp(host, _resolvedHost) == 0) address = _resolvedAddress;
-    else if (!resolveHostAddressWithDeadline(host, requestKind_, address)) return 0;
-    _timeout = timeout;
-    // Keep the URL hostname for SNI/CA verification while bypassing the
-    // core's synchronous hostByName(host) overload.
-    return NetworkClientSecure::connect(address, port, host, _CA_cert, _cert, _private_key);
+    return mfdns::connectResolvedEndpoint(
+        host, port, timeout, _resolvedHost, _resolvedAddress,
+        [this](const char* redirectHost, IPAddress& address) {
+          return resolveHostAddressWithDeadline(redirectHost, requestKind_, address);
+        },
+        [this](const IPAddress& address, uint16_t targetPort, int32_t targetTimeout, const char* hostname) {
+          _timeout = targetTimeout;
+          // The resolved IP selects the socket destination; URL hostname remains TLS SNI/CA identity.
+          return NetworkClientSecure::connect(address, targetPort, hostname, _CA_cert, _cert, _private_key);
+        });
   }
 private:
   char _resolvedHost[128] = {};
@@ -937,12 +944,8 @@ public:
     plainClient_.setTimeout(clientTimeoutSeconds);
     // Public Internet HTTPS uses the ESP-IDF certificate bundle. Never fall
     // back to setInsecure(): an untrusted OTA endpoint must fail closed.
-    if (secure_ && strlen(MESFLOW_ROOT_CA_PEM) == 0) return false;
     if (secure_) {
-      secureClient_.setCACert(MESFLOW_ROOT_CA_PEM);
-      const unsigned long configuredSeconds = static_cast<unsigned long>(requestTimeoutMs / 1000);
-      const unsigned long handshakeSeconds = configuredSeconds < 3UL ? 3UL : (configuredSeconds > 10UL ? 10UL : configuredSeconds);
-      secureClient_.setHandshakeTimeout(handshakeSeconds);
+      if (!mfdns::configureVerifiedTls(secureClient_, MESFLOW_ROOT_CA_PEM, requestTimeoutMs)) return false;
     }
     secureClient_.setTimeout(clientTimeoutSeconds);
 
@@ -950,13 +953,11 @@ public:
     http_.setTimeout(requestTimeoutMs);
     http_.setReuse(false);
     http_.useHTTP10(useHttp10);
-    if (followRedirects) {
-      http_.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    }
+    mfdns::configureRedirects(http_, followRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS);
 
     begun_ = secure_
-        ? http_.begin(secureClient_, url)
-        : http_.begin(plainClient_, url);
+        ? mfdns::beginAtOriginalUrl(http_, secureClient_, url)
+        : mfdns::beginAtOriginalUrl(http_, plainClient_, url);
     return begun_;
   }
 
@@ -1429,7 +1430,7 @@ uint16_t wifiDropCount = 0;          // confirmed outages since boot (post grace
 uint32_t lastWifiDropAt = 0;         // millis() of the most recent confirmed outage
 uint32_t lastWifiRecoveredAt = 0;    // millis() when it came back
 uint32_t longestWifiOutageMs = 0;    // worst confirmed outage this boot
-enum class ServerLinkState : uint8_t { UNKNOWN, WIFI_DOWN, UNREACHABLE, AVAILABLE };
+using ServerLinkState = mflink::ServerLinkState;
 ServerLinkState serverLinkState = ServerLinkState::UNKNOWN;
 uint8_t serverSuccessStreak = 0, serverFailureStreak = 0;
 bool suppressNetworkUiErrors = false;
@@ -1454,8 +1455,11 @@ static bool readyNetworkRedrawNeeded = false;
 void recordServerResult(bool success,bool wifiDown=false,int status=0,const char* source=nullptr){
   const bool wasOnline = rt.online;
   if(success){serverFailureStreak=0;if(serverSuccessStreak<2)serverSuccessStreak++;if(serverSuccessStreak>=2)serverLinkState=ServerLinkState::AVAILABLE;}
-  else{serverSuccessStreak=0;if(wifiDown){serverFailureStreak=2;serverLinkState=ServerLinkState::WIFI_DOWN;}
-    else{if(serverFailureStreak<2)serverFailureStreak++;if(serverFailureStreak>=2)serverLinkState=ServerLinkState::UNREACHABLE;}
+  else{serverSuccessStreak=0;
+    const mflink::LinkFailureState failure = mflink::applyServerFailure(
+        {serverLinkState, serverFailureStreak}, !wifiDown);
+    serverFailureStreak = failure.failureStreak;
+    serverLinkState = failure.state;
     lastLinkFailureStatus=status;
     if(source) safeCopy(lastLinkFailureSource,sizeof(lastLinkFailureSource),source);
   }
@@ -7038,7 +7042,7 @@ bool sendHeartbeat() {
     // false) and the scan gate could disagree with reality even with an
     // empty sync queue and a perfectly good connection. Route heartbeat
     // through the same single source of truth as every other call.
-    recordServerResult(false, true, -2, "HB-begin");
+    recordServerResult(false, WiFi.status() != WL_CONNECTED, -2, "HB-begin");
     Serial.println("[heartbeat] http.begin that bai");
     return false;
   }

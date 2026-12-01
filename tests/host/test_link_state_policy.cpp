@@ -4,6 +4,20 @@
 int main() {
   using namespace mflink;
 
+  // A resolver/HTTP begin failure while Wi-Fi is still associated is an API
+  // failure and must use the normal two-failure debounce. A confirmed Wi-Fi
+  // disconnect is still classified immediately.
+  auto link = LinkFailureState{ServerLinkState::AVAILABLE, 0};
+  link = applyServerFailure(link, true);
+  assert(link.failureStreak == 1);
+  assert(link.state == ServerLinkState::AVAILABLE);
+  link = applyServerFailure(link, true);
+  assert(link.failureStreak == 2);
+  assert(link.state == ServerLinkState::UNREACHABLE);
+  link = applyServerFailure({ServerLinkState::AVAILABLE, 0}, false);
+  assert(link.failureStreak == 2);
+  assert(link.state == ServerLinkState::WIFI_DOWN);
+
   // A connected kiosk with one durable business event should still schedule
   // its due authenticated heartbeat while the same main loop owns networking.
   HeartbeatScheduleInputs queued{};

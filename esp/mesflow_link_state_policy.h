@@ -1,6 +1,26 @@
 #pragma once
 
+#include <cstdint>
+
 namespace mflink {
+
+enum class ServerLinkState : uint8_t { UNKNOWN, WIFI_DOWN, UNREACHABLE, AVAILABLE };
+
+struct LinkFailureState {
+  ServerLinkState state;
+  uint8_t failureStreak;
+};
+
+inline LinkFailureState applyServerFailure(LinkFailureState current, bool wifiConnected) {
+  if (!wifiConnected) {
+    current.failureStreak = 2;
+    current.state = ServerLinkState::WIFI_DOWN;
+  } else {
+    if (current.failureStreak < 2) ++current.failureStreak;
+    if (current.failureStreak >= 2) current.state = ServerLinkState::UNREACHABLE;
+  }
+  return current;
+}
 
 struct HeartbeatScheduleInputs {
   bool wifiConnected;

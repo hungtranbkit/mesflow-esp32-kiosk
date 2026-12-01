@@ -4,12 +4,13 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = (ROOT / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+POLICY = (ROOT / "esp/mesflow_bounded_dns_policy.h").read_text(encoding="utf-8")
 
 
 def test_http_session_gates_host_resolution_before_http_request():
     begin = APP[APP.index("class MesHttpSession") : APP.index("static void addJsonHeaders")]
     assert "resolveHostWithDeadline(" in begin
-    assert begin.index("resolveHostWithDeadline(") < begin.index("http_.begin(")
+    assert begin.index("resolveHostWithDeadline(") < begin.index("beginAtOriginalUrl(")
     assert "DNS_RESOLVE_TIMEOUT_MS" in APP
     assert "DNS_RESOLVE_TIMEOUT" in APP
 
@@ -18,18 +19,19 @@ def test_http_clients_connect_to_resolved_address_without_a_second_dns_lookup():
     clients = APP[APP.index("class MesResolvedPlainClient") : APP.index("class MesHttpSession")]
     plain = clients[clients.index("class MesResolvedPlainClient") : clients.index("class MesResolvedSecureClient")]
     secure = clients[clients.index("class MesResolvedSecureClient") :]
-    assert "NetworkClient::connect(address, port, timeout)" in plain
+    assert "NetworkClient::connect(address, targetPort, targetTimeout)" in plain
     assert "NetworkClient::connect(host, port, timeout)" not in plain
-    assert "NetworkClientSecure::connect(address, port, host, _CA_cert, _cert, _private_key)" in secure
+    assert "NetworkClientSecure::connect(address, targetPort, hostname, _CA_cert, _cert, _private_key)" in secure
     assert "NetworkClientSecure::connect(host, port, timeout)" not in secure
-    assert "resolveHostAddressWithDeadline(host, requestKind_, address)" in clients
+    assert "resolveHostAddressWithDeadline(redirectHost, requestKind_, address)" in clients
     assert "_resolvedAddress" in clients and "_resolvedHost" in clients
 
 
 def test_redirect_host_is_resolved_through_bounded_worker_and_tls_name_is_kept():
     clients = APP[APP.index("class MesResolvedPlainClient") : APP.index("class MesHttpSession")]
-    assert "resolveHostAddressWithDeadline(host, requestKind_, address)" in clients
-    assert "NetworkClientSecure::connect(address, port, host, _CA_cert, _cert, _private_key)" in clients
+    assert "connectResolvedEndpoint(" in clients
+    assert "resolveHostAddressWithDeadline(redirectHost, requestKind_, address)" in clients
+    assert "NetworkClientSecure::connect(address, targetPort, hostname, _CA_cert, _cert, _private_key)" in clients
     assert "DNS_RESOLVE_TIMEOUT_MS = 1200" in APP
 
 
@@ -62,16 +64,33 @@ def test_every_direct_http_transaction_records_its_phase_and_duration():
 
 
 def test_dns_wait_is_bounded_and_does_not_feed_the_main_task_watchdog():
-    resolver = APP[APP.index("static void dnsResolverWorker") : APP.index("class MesHttpSession")]
+    resolver = APP[APP.index("static void dnsResolverWorker") : APP.index("class MesResolvedPlainClient")]
     assert "DNS_RESOLVE_TIMEOUT_MS = 1200" in APP
-    assert "pdMS_TO_TICKS(remaining)" in resolver
+    assert "pdMS_TO_TICKS(waitMs)" in resolver
+    assert "const uint32_t remaining = timeoutMs - elapsed;" in POLICY
     assert "esp_task_wdt_reset" not in resolver
     assert "dnsResolverWorker" in resolver
     assert "WiFi.hostByName(request.host" in resolver
-    assert "if (!dnsWorkerTask || !dnsRequestQueue || !dnsResultQueue || !dnsRequestMutex)" in resolver
+    assert "return dnsWorkerTask && dnsRequestQueue && dnsResultQueue && dnsRequestMutex;" in resolver
     assert '"dns_worker_stack_high_water_bytes"' in APP
     assert '"main_task_stack_high_water_bytes"' in APP
     assert '"http_max_request_ms"' in APP
+
+
+def test_shared_resolver_policy_is_the_firmware_implementation_and_tls_stays_verified():
+    assert '#include "mesflow_bounded_dns_policy.h"' in APP
+    assert "mfdns::resolveHostWithDeadline(host, DNS_RESOLVE_TIMEOUT_MS, driver, address)" in APP
+    assert "if (!completed || !driver.resultSucceeded(result))" in POLICY
+    assert "if (hostEqualsIgnoreCase(host, resolvedHost))" in POLICY
+    assert "client.setCACert(rootCaPem);" in POLICY
+    assert "NetworkClientSecure::connect(address, targetPort, hostname, _CA_cert, _cert, _private_key)" in APP
+    assert "configureRedirects(http_, followRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS)" in APP
+    assert "beginAtOriginalUrl(http_," in APP
+
+
+def test_heartbeat_dns_begin_failure_uses_real_wifi_association_state():
+    heartbeat = APP[APP.index("bool sendHeartbeat() {") : APP.index("static bool otaEvent(")]
+    assert 'recordServerResult(false, WiFi.status() != WL_CONNECTED, -2, "HB-begin")' in heartbeat
 
 
 def test_wdt_breadcrumb_names_request_class_without_persisting_url_or_payload():
