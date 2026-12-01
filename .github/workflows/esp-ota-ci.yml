@@ -41,6 +41,9 @@ jobs:
           /tmp/test_wifi_failover_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_usb_provision_policy.cpp -o /tmp/test_usb_provision_policy
           /tmp/test_usb_provision_policy
+          g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_usb_console_policy.cpp -o /tmp/test_usb_console_policy
+          /tmp/test_usb_console_policy
+          python3 -m unittest tools.test_usb_console_firmware -v
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_offline_journal_policy.cpp -o /tmp/test_offline_journal_policy
           /tmp/test_offline_journal_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_link_state_policy.cpp -o /tmp/test_link_state_policy
