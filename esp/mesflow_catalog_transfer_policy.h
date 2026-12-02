@@ -32,7 +32,7 @@ static_assert(kIdleStallMs < kWatchdogTimeoutMs, "a stalled body must abort befo
 static_assert(uint32_t(kConnectTimeoutMs) + kTlsHandshakeMaxMs + kHeaderTimeoutMs < kWatchdogTimeoutMs,
               "GET() is unfeedable: connect + TLS handshake + header wait must fit inside one WDT period");
 
-enum class CopyResult : uint8_t { OK, STALLED, DEADLINE, OVERSIZE, SHORT, READ_FAIL, WRITE_FAIL };
+enum class CopyResult : uint8_t { OK, STALLED, DEADLINE, OVERSIZE, SHORT, READ_FAIL, WRITE_FAIL, CANCELLED };
 
 inline const char* copyResultName(CopyResult r) {
   switch (r) {
@@ -43,6 +43,7 @@ inline const char* copyResultName(CopyResult r) {
     case CopyResult::SHORT: return "SHORT";
     case CopyResult::READ_FAIL: return "READ_FAIL";
     case CopyResult::WRITE_FAIL: return "WRITE_FAIL";
+    case CopyResult::CANCELLED: return "CANCELLED";
   }
   return "UNKNOWN";
 }
@@ -57,10 +58,12 @@ struct CopyLimits {
 // Dst:  size_t write(const uint8_t*, size_t);
 // now:  uint32_t();  kick: void() after progress;  idle: void() when no data.
 // declared < 0 means close-delimited (HTTP/1.0 without Content-Length).
-template <class Src, class Dst, class Now, class Kick, class Idle>
+// `cancelled` is polled once per iteration (cooperative cancellation for the
+// background refresh); the overload below keeps the original signature.
+template <class Src, class Dst, class Now, class Kick, class Idle, class Cancelled>
 CopyResult copyBody(Src& src, Dst& dst, long declared, const CopyLimits& limits,
-                    Now now, Kick kick, Idle idle, uint8_t* buffer, size_t bufferSize,
-                    size_t& written) {
+                    Now now, Kick kick, Idle idle, Cancelled cancelled, uint8_t* buffer,
+                    size_t bufferSize, size_t& written) {
   written = 0;
   if (!buffer || !bufferSize) return CopyResult::WRITE_FAIL;
   if (declared > 0 && static_cast<unsigned long>(declared) > limits.maxBytes) return CopyResult::OVERSIZE;
@@ -68,6 +71,7 @@ CopyResult copyBody(Src& src, Dst& dst, long declared, const CopyLimits& limits,
   uint32_t lastData = started;
   for (;;) {
     if (declared >= 0 && written == static_cast<size_t>(declared)) return CopyResult::OK;
+    if (cancelled()) return CopyResult::CANCELLED;
     const uint32_t t = now();
     if (uint32_t(t - started) >= limits.totalMs) return CopyResult::DEADLINE;
     const size_t avail = src.available();
@@ -94,6 +98,14 @@ CopyResult copyBody(Src& src, Dst& dst, long declared, const CopyLimits& limits,
     if (uint32_t(t - lastData) >= limits.idleMs) return CopyResult::STALLED;
     idle();
   }
+}
+
+template <class Src, class Dst, class Now, class Kick, class Idle>
+CopyResult copyBody(Src& src, Dst& dst, long declared, const CopyLimits& limits,
+                    Now now, Kick kick, Idle idle, uint8_t* buffer, size_t bufferSize,
+                    size_t& written) {
+  return copyBody(src, dst, declared, limits, now, kick, idle, []() { return false; },
+                  buffer, bufferSize, written);
 }
 
 }  // namespace mfcatalog

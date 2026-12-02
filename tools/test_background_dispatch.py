@@ -86,6 +86,11 @@ bool syncOneOfflineEvent() { ++offlineSyncs; now += 40; return false; }
 uint32_t esp_random() { return 0; }
 void compactEventLogIfNeeded() { assert(false); }
 bool refreshCatalogFromMes(String&, uint16_t&, uint16_t&) { ++catalogs; now += 15000; return true; }
+// #50: PSRAM boards only START the background catalog job inside the turn.
+bool catalogBusy = false;
+bool catalogJobBusy() { return catalogBusy; }
+bool psramFound() { return true; }
+bool startCatalogRefreshAsync(String& message) { ++catalogs; catalogBusy = true; now += 3; message = "queued"; return true; }
 bool canSendHeartbeat() { return true; }
 void sendHeartbeat() { ++heartbeats; lastHeartbeatAt = now; now += 25; }
 void scheduleOtaCheck() { ++otaSchedules; }
@@ -101,12 +106,16 @@ int main(int argc, char** argv) {
   lastCatalogAutoRefreshAt = 0;
   backgroundTurn.beginLoop(); maintainConnection();
   assert(catalogs == 1 && heartbeats == 0 && otaSchedules == 0);
-  assert(backgroundTurn.maxMs() == 15000);
+  // Starting the background job costs milliseconds, not the 15 s refresh.
+  assert(backgroundTurn.maxMs() == 3);
   assert(!tryStartBackgroundWork(mfbackground::Work::TELEMETRY));
   // The next input-service turn can run the previously due heartbeat.
   backgroundTurn.beginLoop(); maintainConnection();
   assert(catalogs == 1 && heartbeats == 1);
-  assert(backgroundTurn.lastMs() == 25 && backgroundTurn.maxMs() == 15000);
+  assert(backgroundTurn.lastMs() == 25 && backgroundTurn.maxMs() == 25);
+  // While the job is busy no second catalog start is attempted.
+  lastCatalogAutoRefreshAt = 0; lastCatalogAutoAttemptAt = 0;
+  backgroundTurn.beginLoop(); maintainConnection(); assert(catalogs == 1);
  } else if (scenario == "bind") {
   rt.bound = false; ScannerSerial.bytes = 1;
   backgroundTurn.beginLoop(); maintainConnection();

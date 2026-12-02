@@ -13,8 +13,9 @@ POLICY = (ROOT / "esp/mesflow_catalog_transfer_policy.h").read_text()
 
 
 def _refresh_body() -> str:
-    start = SOURCE.index("static bool refreshCatalogFromMes(String& message")
-    end = SOURCE.index('catalogStage("success");', start)
+    # #50: the single job body; runs on the background task or (sync fallback) loopTask.
+    start = SOURCE.index("static void runCatalogJob(")
+    end = SOURCE.index("static mfcatjob::Owner catalogJobOwner;", start)
     return SOURCE[start:end]
 
 
@@ -22,7 +23,9 @@ def test_catalog_body_no_longer_uses_blocking_write_to_stream():
     body = _refresh_body()
     assert "http.writeToStream(" not in body
     assert "mfcatalog::copyBody(" in body
-    assert "feedCatalogProgressWatchdog" in body
+    assert "catalogKick(in);" in body
+    sync = SOURCE[SOURCE.index("static bool refreshCatalogFromMes(String& message"):SOURCE.index("static void catalogJobTask(")]
+    assert "feedCatalogProgressWatchdog" in sync
 
 
 def test_catalog_request_bounds_fit_one_watchdog_period():
