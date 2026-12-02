@@ -751,6 +751,9 @@ static void handleDebugShowScreen();
 // Redirect hosts use the same worker/deadline path; HTTPClient never performs
 // a synchronous hostname lookup on the foreground loop.
 static constexpr uint32_t DNS_RESOLVE_TIMEOUT_MS = 1200;
+static constexpr uint32_t DNS_BACKGROUND_ADMISSION_WAIT_MS = 2500;
+extern TaskHandle_t loopTaskHandle;  // Arduino-ESP32 core main.cpp
+static_assert(DNS_BACKGROUND_ADMISSION_WAIT_MS <= mfdns::kMaxAdmissionWaitMs, "background DNS wait must stay bounded");
 static constexpr uint32_t NETWORK_PHASE_MAGIC = 0x4D46504EU; // "MFPN"
 enum class NetworkRequestKind : uint8_t { UNKNOWN=0, CATALOG=1, TELEMETRY=2, JSON_GET=3, JSON_POST=4, HEARTBEAT=5, OTA_DOWNLOAD=6 };
 enum class NetworkPhase : uint8_t {
@@ -897,7 +900,15 @@ struct FreeRtosDnsDriver {
   bool workerReady() const {
     return dnsWorkerTask && dnsRequestQueue && dnsResultQueue && dnsRequestMutex;
   }
-  bool tryAcquire() const { return xSemaphoreTake(dnsRequestMutex, 0) == pdTRUE; }
+  // Only off-loop tasks may wait for the resolver slot; loopTask stays
+  // fail-fast (mfdns::kMaxAdmissionWaitMs caps the background wait).
+  uint32_t admissionWaitMs() const {
+    return (loopTaskHandle && xTaskGetCurrentTaskHandle() != loopTaskHandle) ? DNS_BACKGROUND_ADMISSION_WAIT_MS : 0;
+  }
+  bool tryAcquire(uint32_t waitMs) const {
+    return xSemaphoreTake(dnsRequestMutex, waitMs ? pdMS_TO_TICKS(waitMs) : 0) == pdTRUE;
+  }
+  void pauseMs(uint32_t ms) const { vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1); }
   void release() const { xSemaphoreGive(dnsRequestMutex); }
   bool workerBusy() const { return dnsWorkerIsBusy(); }
   void drainResults() const {
@@ -4238,6 +4249,9 @@ struct CatalogDebugState {
   uint32_t freeHeapAfter = 0;
   uint32_t freePsramBefore = 0;
   uint32_t freePsramAfter = 0;
+  uint32_t jobHeapMin = 0;          // min internal free heap at job checkpoints (0 = not reached)
+  uint32_t jobLargestBlockMin = 0;
+  bool bodyInPsram = false;
 };
 static CatalogDebugState catalogDebug;  // loopTask only
 static const char* CATALOG_TEMP_PATH = "/catalog_debug.tmp";
@@ -4278,6 +4292,8 @@ struct CatalogJobOutput {
   char parseError[40] = "";
   uint16_t workersJson = 0, operationsJson = 0;
   uint32_t elapsedMs = 0, freeHeapBefore = 0, freeHeapAfter = 0, freePsramBefore = 0, freePsramAfter = 0;
+  uint32_t freeHeapMin = UINT32_MAX, largestBlockMin = UINT32_MAX;  // min seen at job heap checkpoints
+  bool bodyInPsram = false;                                         // downloaded without a flash temp file
   char revision[sizeof(offlineSnapshotRevision)] = "unknown";
   CachedWorker* workers = nullptr;
   CachedOperation* operations = nullptr;
@@ -4324,6 +4340,16 @@ struct CatalogHttpSource {
   bool connected() { return http && http->connected(); }
 };
 
+struct CatalogPsramSink {
+  mfcatalog::MemorySink mem;
+  mfcatjob::Owner* owner;
+  size_t write(const uint8_t* buffer, size_t length) {
+    const size_t n = mem.write(buffer, length);
+    if (owner) owner->noteBytes(static_cast<uint32_t>(mem.total));
+    return n;
+  }
+};
+
 struct CatalogFileSink {
   File* file;
   mfcatjob::Owner* owner;
@@ -4335,6 +4361,19 @@ struct CatalogFileSink {
     return n;
   }
 };
+
+// Running internal-heap checkpoint (mfcatjob::runningHeapOk). Records the
+// minimum for catalog-debug so hardware runs can report heap during the job.
+static bool catalogHeapCheck(CatalogJobOutput& out) {
+  const uint32_t freeHeap = ESP.getFreeHeap();
+  const uint32_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (freeHeap < out.freeHeapMin) out.freeHeapMin = freeHeap;
+  if (largest < out.largestBlockMin) out.largestBlockMin = largest;
+  return mfcatjob::runningHeapOk(freeHeap, largest);
+}
+// PSRAM kept free for the 384 KB JSON document plus margin when the body is
+// downloaded straight into PSRAM (mfcatalog::memoryBodyCapacity).
+static constexpr uint32_t kCatalogPsramReserveBytes = 640UL * 1024UL;
 
 static void freeCatalogJobArrays(CatalogJobOutput& out) {
   if (out.workers) heap_caps_free(out.workers);
@@ -4393,56 +4432,89 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
     return;
   }
   if (catalogCancelled(in)) { net.end(); catalogJobFail(out, "cancelled", "Huy cap nhat catalog"); return; }
+  // TLS session is up now (~40 KB internal heap): re-check before going on.
+  if (!catalogHeapCheck(out)) { net.end(); catalogJobFail(out, "fail-low-memory", "Thieu bo nho trong khi tai catalog"); return; }
 
   const char* tempPath = CATALOG_TEMP_PATH;
-  LittleFS.remove(tempPath);
-  File temp = LittleFS.open(tempPath, "w");
-  if (!temp) { net.end(); catalogJobFail(out, "fail-temp-open", "Khong tao duoc /catalog.tmp"); return; }
+  LittleFS.remove(tempPath);  // never leave a previous body behind for catalog-raw
+  // Body destination: PSRAM when Content-Length is known (no flash writes
+  // while downloading), else the LittleFS temp file as before.
+  const size_t memoryCapacity = psramFound()
+      ? mfcatalog::memoryBodyCapacity(declaredLength, ESP.getFreePsram(), kCatalogPsramReserveBytes) : 0;
+  char* body = memoryCapacity
+      ? static_cast<char*>(heap_caps_malloc(memoryCapacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) : nullptr;
+  out.bodyInPsram = body != nullptr;
+  File temp;
+  if (!body) {
+    temp = LittleFS.open(tempPath, "w");
+    if (!temp) { net.end(); catalogJobFail(out, "fail-temp-open", "Khong tao duoc /catalog.tmp"); return; }
+  }
 
   // Download first, parse second. Bounded, non-blocking copy (mfcatalog).
   catalogJobStage(out, "body-download");
   CatalogHttpSource source{http.getStreamPtr(), &http};
-  CatalogFileSink sink{&temp, in.owner};
+  CatalogFileSink fileSink{&temp, in.owner};
+  CatalogPsramSink psramSink{mfcatalog::MemorySink{reinterpret_cast<uint8_t*>(body), memoryCapacity}, in.owner};
   // Checked internal-heap scratch, allocated after GET/TLS.
   uint8_t* copyBuffer = static_cast<uint8_t*>(
       heap_caps_malloc(mfcatalog::kCopyBufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   if (!copyBuffer) {
-    temp.close(); net.end(); LittleFS.remove(tempPath);
+    if (body) heap_caps_free(body);
+    if (temp) temp.close();
+    net.end(); LittleFS.remove(tempPath);
     catalogJobFail(out, "fail-copy-buffer", "Khong cap phat duoc bo dem tai catalog");
     return;
   }
   size_t copied = 0;
   void (*kick)() = in.kick;
   mfcatjob::Owner* owner = in.owner;
-  const mfcatalog::CopyResult copyResult = mfcatalog::copyBody(
-      source, sink, static_cast<long>(declaredLength), mfcatalog::CopyLimits{},
-      []() { return static_cast<uint32_t>(millis()); },
-      [kick]() { if (kick) kick(); },
-      []() { delay(1); },
-      [owner]() { return owner && owner->cancelRequested(); },
-      copyBuffer, mfcatalog::kCopyBufferBytes, copied);
+  bool lowMemory = false;
+  auto runCopy = [&](auto& sink) {
+    return mfcatalog::copyBody(
+        source, sink, static_cast<long>(declaredLength), mfcatalog::CopyLimits{},
+        []() { return static_cast<uint32_t>(millis()); },
+        [kick]() { if (kick) kick(); },
+        []() { delay(1); },
+        [owner, &out, &lowMemory]() {
+          if (owner && owner->cancelRequested()) return true;
+          if (!catalogHeapCheck(out)) { lowMemory = true; return true; }
+          return false;
+        },
+        copyBuffer, mfcatalog::kCopyBufferBytes, copied);
+  };
+  const mfcatalog::CopyResult copyResult = body ? runCopy(psramSink) : runCopy(fileSink);
   heap_caps_free(copyBuffer);
   const int written = copyResult == mfcatalog::CopyResult::OK ? static_cast<int>(copied) : -1;
-  catalogJobLog(out, "CATDBG copy result=%s bytes=%u t=%lu", mfcatalog::copyResultName(copyResult),
-                static_cast<unsigned>(copied), static_cast<unsigned long>(millis()));
-  temp.flush();
-  const size_t actualLength = temp.size();
+  catalogJobLog(out, "CATDBG copy result=%s bytes=%u dest=%s t=%lu", mfcatalog::copyResultName(copyResult),
+                static_cast<unsigned>(copied), body ? "PSRAM" : "FILE", static_cast<unsigned long>(millis()));
+  size_t actualLength = 0;
+  if (body) {
+    actualLength = psramSink.mem.total;
+  } else {
+    temp.flush();
+    actualLength = temp.size();
+    temp.close();
+  }
   out.written = written;
   out.actualLength = actualLength;
-  temp.close();
   net.end();
 
   if (written < 0 || actualLength == 0) {
     snprintf(out.message, sizeof(out.message), "Tai body that bai: %s, bytes=%u",
-             mfcatalog::copyResultName(copyResult), static_cast<unsigned>(actualLength));
-    out.stage = copyResult == mfcatalog::CopyResult::CANCELLED ? "cancelled" : "fail-body";
+             lowMemory ? "LOW_MEMORY" : mfcatalog::copyResultName(copyResult), static_cast<unsigned>(actualLength));
+    out.stage = lowMemory ? "fail-low-memory"
+              : copyResult == mfcatalog::CopyResult::CANCELLED ? "cancelled" : "fail-body";
+    if (body) heap_caps_free(body);
     LittleFS.remove(tempPath);
     return;
   }
 
   catalogJobStage(out, "body-saved");
-  File input = LittleFS.open(tempPath, "r");
-  if (!input) { LittleFS.remove(tempPath); catalogJobFail(out, "fail-temp-reopen", "Khong mo lai duoc catalog.tmp"); return; }
+  File input;
+  if (!body) {
+    input = LittleFS.open(tempPath, "r");
+    if (!input) { LittleFS.remove(tempPath); catalogJobFail(out, "fail-temp-reopen", "Khong mo lai duoc catalog.tmp"); return; }
+  }
 
   DynamicJsonDocument filter(1024);
   filter["workers"][0]["qr"] = true;
@@ -4461,7 +4533,8 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
                                 ? 384U * 1024U : 96U * 1024U;
   PsramJsonDocument doc(jsonCapacity);
   if (doc.capacity() == 0) {
-    input.close();
+    if (body) heap_caps_free(body);
+    if (input) input.close();
     catalogJobFail(out, "fail-json-alloc", "Khong cap phat JSON doc");
     return;
   }
@@ -4470,11 +4543,13 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   // LittleFS File reads byte-by-byte (10.4 s measured for 324,771 bytes).
   // Strings are copied into `doc` (const input), so the buffer is freed here.
   DeserializationError err;
-  char* body = psramFound()
-      ? static_cast<char*>(heap_caps_malloc(actualLength + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
-      : nullptr;
   size_t bodyRead = 0;
   if (body) {
+    bodyRead = actualLength;  // already in PSRAM (downloaded there)
+  } else if (psramFound()) {
+    body = static_cast<char*>(heap_caps_malloc(actualLength + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  if (body && !out.bodyInPsram) {
     while (bodyRead < actualLength) {
       const size_t chunk = actualLength - bodyRead < 8192U ? actualLength - bodyRead : 8192U;
       const size_t got = input.read(reinterpret_cast<uint8_t*>(body) + bodyRead, chunk);
@@ -4485,9 +4560,13 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   }
   if (body && bodyRead == actualLength) {
     body[bodyRead] = '\0';
-    catalogJobLog(out, "CATDBG parse source=PSRAM bytes=%u", static_cast<unsigned>(bodyRead));
+    catalogJobLog(out, "CATDBG parse source=%s bytes=%u", out.bodyInPsram ? "PSRAM-DL" : "PSRAM",
+                  static_cast<unsigned>(bodyRead));
     err = deserializeJson(doc, static_cast<const char*>(body), bodyRead,
                           DeserializationOption::Filter(filter));
+    const size_t n = bodyRead < sizeof(out.preview) - 1 ? bodyRead : sizeof(out.preview) - 1;
+    memcpy(out.preview, body, n);
+    out.preview[n] = 0;
   } else {
     catalogJobLog(out, "CATDBG parse source=FILE psram_copy=%u/%u", static_cast<unsigned>(bodyRead),
                   static_cast<unsigned>(actualLength));
@@ -4495,13 +4574,12 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
     err = deserializeJson(doc, input, DeserializationOption::Filter(filter));
   }
   if (body) heap_caps_free(body);
-  input.close();
   catalogKick(in);
-  File previewFile = LittleFS.open(tempPath, "r");
-  if (previewFile) {
-    const size_t n = previewFile.readBytes(out.preview, sizeof(out.preview) - 1);
+  if (input) {
+    input.seek(0);
+    const size_t n = input.readBytes(out.preview, sizeof(out.preview) - 1);
     out.preview[n] = 0;
-    previewFile.close();
+    input.close();
   }
   if (err) {
     safeCopy(out.parseError, sizeof(out.parseError), err.c_str());
@@ -4511,6 +4589,7 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   }
   catalogJobStage(out, "json-parsed");
   if (catalogCancelled(in)) { catalogJobFail(out, "cancelled", "Huy cap nhat catalog"); return; }
+  if (!catalogHeapCheck(out)) { catalogJobFail(out, "fail-low-memory", "Thieu bo nho sau khi doc catalog"); return; }
 
   JsonArray workers = doc["workers"].as<JsonArray>();
   JsonArray operations = doc["operations"].as<JsonArray>();
@@ -4655,6 +4734,9 @@ static bool applyCatalogJob(CatalogJobOutput& out, String& message, uint16_t& wo
   catalogDebug.freeHeapBefore = out.freeHeapBefore;
   catalogDebug.freeHeapAfter = out.freeHeapAfter;
   catalogDebug.freePsramBefore = out.freePsramBefore;
+  catalogDebug.jobHeapMin = out.freeHeapMin == UINT32_MAX ? 0 : out.freeHeapMin;
+  catalogDebug.jobLargestBlockMin = out.largestBlockMin == UINT32_MAX ? 0 : out.largestBlockMin;
+  catalogDebug.bodyInPsram = out.bodyInPsram;
   catalogDebug.freePsramAfter = out.freePsramAfter;
   for (uint8_t i = 0; i < out.logCount; ++i) remoteLogf("%s", out.logs[i]);
   workersLoaded = 0; operationsLoaded = 0;
@@ -4798,6 +4880,9 @@ static void handleCatalogDebugApi() {
   doc["job_starts"] = catalogJobOwner.starts();
   doc["job_applied"] = catalogJobAppliedCount;
   doc["job_discarded"] = catalogJobDiscardedCount;
+  doc["job_heap_min"] = catalogDebug.jobHeapMin;
+  doc["job_largest_block_min"] = catalogDebug.jobLargestBlockMin;
+  doc["body_in_psram"] = catalogDebug.bodyInPsram;
   doc["temp_exists"] = !catalogJobOwner.running() && LittleFS.exists(CATALOG_TEMP_PATH);
   doc["temp_size"] = !catalogJobOwner.running() && LittleFS.exists(CATALOG_TEMP_PATH) ? LittleFS.open(CATALOG_TEMP_PATH, "r").size() : 0;
   doc["logs"] = remoteLogsText();
@@ -4807,7 +4892,7 @@ static void handleCatalogDebugApi() {
 
 static void handleCatalogRawApi() {
   if (catalogJobOwner.running()) { provisionWeb.send(409, "text/plain", "Catalog refresh in progress"); return; }
-  if (!LittleFS.exists(CATALOG_TEMP_PATH)) { provisionWeb.send(404, "text/plain", "No catalog raw file. Run catalog refresh first."); return; }
+  if (!LittleFS.exists(CATALOG_TEMP_PATH)) { provisionWeb.send(404, "text/plain", "No catalog raw file: bodies with Content-Length are parsed from PSRAM and never written to flash (see preview in /api/device/catalog-debug)."); return; }
   File f = LittleFS.open(CATALOG_TEMP_PATH, "r");
   if (!f) { provisionWeb.send(500, "text/plain", "Cannot open catalog raw file"); return; }
   provisionWeb.streamFile(f, "application/json");

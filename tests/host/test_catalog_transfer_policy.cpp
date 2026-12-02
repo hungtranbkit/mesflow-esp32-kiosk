@@ -130,6 +130,37 @@ int main() {
   static_assert(kConnectTimeoutMs + kTlsHandshakeMaxMs + kHeaderTimeoutMs < kWatchdogTimeoutMs, "bounds");
   assert(std::strcmp(copyResultName(CopyResult::STALLED), "STALLED") == 0);
 
+  // 11. PSRAM download plan: only with a known, bounded length and enough
+  //     PSRAM left for the JSON document; otherwise fall back to the file.
+  { const uint32_t reserve = 640U * 1024U;
+    assert(memoryBodyCapacity(324945, 7000000, reserve) == 324946);
+    assert(memoryBodyCapacity(-1, 7000000, reserve) == 0);           // chunked/close-delimited
+    assert(memoryBodyCapacity(0, 7000000, reserve) == 0);
+    assert(memoryBodyCapacity(long(kMaxBodyBytes) + 1, 7000000, reserve) == 0);
+    assert(memoryBodyCapacity(long(kMaxBodyBytes), 7000000, reserve) == kMaxBodyBytes + 1);
+    assert(memoryBodyCapacity(324945, 324946 + reserve - 1, reserve) == 0);
+    assert(memoryBodyCapacity(324945, 324946 + reserve, reserve) == 324946);
+    assert(memoryBodyCapacity(324945, 0, 0) == 0); }
+
+  // 12. MemorySink is bounded (keeps one byte for the NUL); the real copy loop
+  //     fills it to exactly Content-Length and reports WRITE_FAIL on overflow.
+  { std::vector<uint8_t> mem(325000 + 1, 0xEE);
+    MemorySink sink{mem.data(), mem.size()};
+    FakeClock clock; FakeSource src = body(325000, 1460, 58); src.clock = &clock;
+    uint8_t buf[2048]; size_t written = 0;
+    const CopyResult r = copyBody(src, sink, 325000L, CopyLimits{}, [&]() { return clock.ms; }, [] {},
+                                  [&]() { clock.ms += 1; }, [] { return false; }, buf, sizeof buf, written);
+    assert(r == CopyResult::OK && written == 325000 && sink.total == 325000);
+    for (size_t i = 0; i < 325000; i += 997) assert(mem[i] == uint8_t('a' + i % 26));
+    assert(mem[325000] == 0xEE);                                     // NUL slot untouched
+    MemorySink small{mem.data(), 101};
+    FakeClock c2; FakeSource s2 = body(1000, 64, 1); s2.clock = &c2; size_t w2 = 0;
+    const CopyResult r2 = copyBody(s2, small, -1L, CopyLimits{}, [&]() { return c2.ms; }, [] {},
+                                   [&]() { c2.ms += 1; }, [] { return false; }, buf, sizeof buf, w2);
+    assert(r2 == CopyResult::WRITE_FAIL && small.total <= 100);
+    MemorySink none{};
+    const uint8_t one = 1; assert(none.write(&one, 1) == 0); }
+
   std::puts("catalog transfer policy: all tests passed");
   return 0;
 }

@@ -35,6 +35,20 @@ constexpr uint32_t kReadyApplyWindowMs = 15UL * 60UL * 1000UL;
 // Every network/parse step is individually bounded (mfcatalog limits).
 constexpr uint32_t kOverdueMs = 4UL * 60UL * 1000UL;
 
+// Internal-heap floor re-checked WHILE the job runs (#50 follow-up).
+// backgroundMemoryAllowed() gates only the start (56 KB / 32 KB block). The
+// worker's TLS session then takes ~40 KB of internal heap, and loopTask may
+// open its own heartbeat/telemetry TLS session concurrently. If free heap or
+// the largest block falls below this floor after TLS is up, during the body
+// copy, or around the parse, the job aborts ("fail-low-memory") and the stale
+// cache stays live, so the loop keeps the headroom it needs for its own TLS
+// record buffers (~16 KB contiguous).
+constexpr uint32_t kRunningHeapFloorBytes = 32UL * 1024UL;
+constexpr uint32_t kRunningBlockFloorBytes = 16UL * 1024UL;
+inline bool runningHeapOk(uint32_t freeHeapBytes, uint32_t largestBlockBytes) {
+  return freeHeapBytes >= kRunningHeapFloorBytes && largestBlockBytes >= kRunningBlockFloorBytes;
+}
+
 class Owner {
  public:
   // loopTask: claim the single refresh slot. False if any job is active or a

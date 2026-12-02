@@ -32,6 +32,17 @@ class RequestAdmission {
 
 // The same foreground resolver policy is used by firmware and the deterministic
 // host harness. Driver supplies the FreeRTOS queue/semaphore/clock/DNS boundary.
+// Resolver admission (#50 follow-up). One lookup runs at a time on the
+// mesflow-dns worker. loopTask callers get driver.admissionWaitMs() == 0 and
+// fail fast exactly as before (loop() never blocks on another caller). The
+// background tasks (catalog job, OTA check) run 20-30 s jobs; a lost race
+// against a ~50 ms heartbeat lookup used to fail the whole job, so they may
+// wait for the slot and for an in-flight (possibly timed-out) lookup to
+// finish. The wait is bounded and separate from the resolve deadline: worst
+// case for a background caller is kMaxAdmissionWaitMs + timeoutMs.
+constexpr uint32_t kMaxAdmissionWaitMs = 2500;
+constexpr uint32_t kAdmissionPollMs = 10;
+
 template <typename Driver, typename Address>
 bool resolveHostWithDeadline(const char* host, uint32_t timeoutMs, Driver& driver,
                              Address& address) {
@@ -45,14 +56,20 @@ bool resolveHostWithDeadline(const char* host, uint32_t timeoutMs, Driver& drive
     driver.markFailure();
     return false;
   }
-  if (!driver.tryAcquire()) {
+  uint32_t admissionWaitMs = driver.admissionWaitMs();
+  if (admissionWaitMs > kMaxAdmissionWaitMs) admissionWaitMs = kMaxAdmissionWaitMs;
+  const uint32_t admissionStartedAt = driver.nowMs();
+  if (!driver.tryAcquire(admissionWaitMs)) {
     driver.markFailure();
     return false;
   }
   RequestAdmission<Driver> admission(driver);
-  if (driver.workerBusy()) {
-    driver.markFailure();
-    return false;
+  while (driver.workerBusy()) {
+    if (static_cast<uint32_t>(driver.nowMs() - admissionStartedAt) >= admissionWaitMs) {
+      driver.markFailure();
+      return false;
+    }
+    driver.pauseMs(kAdmissionPollMs);
   }
   driver.drainResults();
   uint32_t requestSequence = driver.nextSequence();

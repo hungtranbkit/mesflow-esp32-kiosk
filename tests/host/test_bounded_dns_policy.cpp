@@ -55,9 +55,26 @@ struct FakeDnsDriver {
     return true;
   }
   bool workerReady() const { return ready; }
-  bool tryAcquire() { if (!lockAvailable) return false; ++lockCount; return true; }
+  // Admission model: the slot frees at lockFreeAt (0 = never), an in-flight
+  // lookup clears at busyUntil (0 = never). Time advances only by waiting.
+  uint32_t admissionWait = 0;
+  uint32_t lockFreeAt = 0;
+  uint32_t busyUntil = 0;
+  std::vector<uint32_t> acquireWaits;
+  unsigned pauseCount = 0;
+  uint32_t admissionWaitMs() const { return admissionWait; }
+  bool tryAcquire(uint32_t waitMs) {
+    acquireWaits.push_back(waitMs);
+    if (!lockAvailable) {
+      if (!lockFreeAt || lockFreeAt - now > waitMs) { now += waitMs; return false; }
+      now = lockFreeAt;
+    }
+    ++lockCount;
+    return true;
+  }
   void release() { ++unlockCount; }
-  bool workerBusy() const { return workerBusyFlag; }
+  bool workerBusy() const { return workerBusyFlag && (!busyUntil || int32_t(now - busyUntil) < 0); }
+  void pauseMs(uint32_t ms) { ++pauseCount; now += ms; }
   void drainResults() { ++drainCount; staleResults.clear(); }
   uint32_t nextSequence() { ++sequence; if (!sequence) ++sequence; return sequence; }
   bool sendRequest(uint32_t requestSequence, const char* host) {
@@ -212,10 +229,64 @@ void testFailureAndBusyAdmissionFailClosed() {
   assert(workerBusy.sendCount == 0);
   assert(workerBusy.unlockCount == 1);
 
+  // loopTask (admission wait 0) never waits, never pauses.
+  assert(concurrent.acquireWaits.size() == 1 && concurrent.acquireWaits[0] == 0);
+  assert(workerBusy.pauseCount == 0);
+
   FakeDnsDriver queueFailure;
   queueFailure.sendAllowed = false;
   assert(!mfdns::resolveHostWithDeadline("queue.dev.example", 1200, queueFailure, address));
   assert(queueFailure.unlockCount == 1);
+}
+
+void testBackgroundAdmissionWaitIsBounded() {
+  std::string address;
+  // Background caller: slot held by the heartbeat lookup for 60 ms -> waits, then resolves.
+  FakeDnsDriver slotFrees;
+  slotFrees.admissionWait = 2500;
+  slotFrees.lockAvailable = false;
+  slotFrees.lockFreeAt = slotFrees.now + 60;
+  slotFrees.resultsOnSend.push_back({40, 0, true, true, "203.0.113.20"});
+  assert(mfdns::resolveHostWithDeadline("api.dev.example", 1200, slotFrees, address));
+  assert(address == "203.0.113.20" && slotFrees.sendCount == 1 && slotFrees.unlockCount == 1);
+  assert(slotFrees.acquireWaits[0] == 2500);
+
+  // An earlier timed-out lookup is still in flight: wait for it, then drain and send.
+  FakeDnsDriver busyClears;
+  busyClears.admissionWait = 2500;
+  busyClears.workerBusyFlag = true;
+  busyClears.busyUntil = busyClears.now + 300;
+  busyClears.staleResults.push_back({7, true, "198.51.100.66"});
+  busyClears.resultsOnSend.push_back({10, 0, true, true, "203.0.113.21"});
+  const uint32_t t0 = busyClears.now;
+  assert(mfdns::resolveHostWithDeadline("api.dev.example", 1200, busyClears, address));
+  assert(address == "203.0.113.21");
+  assert(busyClears.pauseCount >= 30 && busyClears.drainCount == 1);
+  assert(busyClears.now - t0 < 300 + mfdns::kAdmissionPollMs + 10 + 1);
+
+  // Slot never frees: fail after exactly the admission budget, nothing sent.
+  FakeDnsDriver stuck;
+  stuck.admissionWait = 2500;
+  stuck.lockAvailable = false;
+  const uint32_t s0 = stuck.now;
+  assert(!mfdns::resolveHostWithDeadline("api.dev.example", 1200, stuck, address));
+  assert(stuck.now - s0 == 2500 && stuck.sendCount == 0 && stuck.unlockCount == 0 && stuck.failureCount == 1);
+
+  // Worker wedged busy: bounded by the admission budget, slot released.
+  FakeDnsDriver wedged;
+  wedged.admissionWait = 2500;
+  wedged.workerBusyFlag = true;
+  const uint32_t w0 = wedged.now;
+  assert(!mfdns::resolveHostWithDeadline("api.dev.example", 1200, wedged, address));
+  assert(wedged.now - w0 >= 2500 && wedged.now - w0 < 2500 + mfdns::kAdmissionPollMs);
+  assert(wedged.sendCount == 0 && wedged.unlockCount == 1);
+
+  // A driver asking for more than the cap is clamped.
+  FakeDnsDriver greedy;
+  greedy.admissionWait = 60000;
+  greedy.lockAvailable = false;
+  assert(!mfdns::resolveHostWithDeadline("api.dev.example", 1200, greedy, address));
+  assert(greedy.acquireWaits[0] == mfdns::kMaxAdmissionWaitMs);
 }
 
 void testLiteralAndUnavailableWorker() {
@@ -294,6 +365,7 @@ int main() {
   testResolveBeforeDeadlineIgnoresWrongSequence();
   testDeadlineAndLateResultAreBoundedAndDrained();
   testFailureAndBusyAdmissionFailClosed();
+  testBackgroundAdmissionWaitIsBounded();
   testLiteralAndUnavailableWorker();
   testResolvedIpTlsIdentityCaHostAndRedirects();
 }
