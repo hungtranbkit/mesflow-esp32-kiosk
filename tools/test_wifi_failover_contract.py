@@ -42,7 +42,11 @@ def test_operation_worker_guard_and_utf8_scanner_policy_remain_in_source():
     assert '"WORKER_REQUIRED"' in operation[:lookup]
     assert '"mesflow_scanner_qr_policy.h"' in source
     assert "mfqr::isDataByte" in source
-    assert "mfqr::isAsciiPrintable" in source
+    # UTF-8 data bytes remain intact. Garbage-only ASCII ratios must no longer
+    # rotate baud; UART recovery requires corroborated receive-error evidence.
+    dispatch = source.split("void dispatchScannerFrame(const char* reason) {", 1)[1].split("void readScannerCommands()", 1)[0]
+    assert "reattachScanner(" not in dispatch
+    assert "noteScannerFrameGarbage" not in dispatch
 
 
 def test_ready_network_indicator_repaints_only_on_idle_link_transition():

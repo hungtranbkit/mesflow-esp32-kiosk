@@ -29,6 +29,9 @@ jobs:
           /tmp/test_server_credential_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_rest_policy.cpp -o /tmp/test_scanner_rest_policy
           /tmp/test_scanner_rest_policy
+          g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_uart_policy.cpp -o /tmp/test_scanner_uart_policy
+          /tmp/test_scanner_uart_policy
+          python3 -m unittest tools.test_scanner_uart_firmware -v
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_kiosk_sleep_policy.cpp -o /tmp/test_kiosk_sleep_policy
           /tmp/test_kiosk_sleep_policy
           g++ -std=c++17 -pthread -Wall -Wextra -Werror -I esp tests/host/test_sleep_ota_gate.cpp -o /tmp/test_sleep_ota_gate
