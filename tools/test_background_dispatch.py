@@ -6,6 +6,7 @@ Each scenario runs in a fresh process so firmware static retry timers start clea
 from pathlib import Path
 import subprocess
 import pytest
+from tools.test_scanner_uart_firmware import function
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "esp/mesflow_app.cpp").read_text()
@@ -17,6 +18,11 @@ STUBS = r"""
 #include <string>
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_link_state_policy.h"
+#include "mesflow_sleep_ota_gate.h"
+int otaSleepMux=0;
+void portENTER_CRITICAL(int*) {}
+void portEXIT_CRITICAL(int*) {}
+mfks::OtaSleepGate otaSleepGate;
 using std::min;
 using String = std::string;
 uint32_t now = 100000;
@@ -148,7 +154,7 @@ def scheduler_binary(tmp_path_factory):
     harness = directory / "scheduler.cpp"
     start = SOURCE.index("static bool tryStartBackgroundWork(")
     end = SOURCE.index("// Arduino setup/loop", start)
-    harness.write_text(STUBS + SOURCE[start:end] + SCENARIOS)
+    harness.write_text(STUBS + function(SOURCE, "static void noteOtaLinkReady()") + SOURCE[start:end] + SCENARIOS)
     binary = directory / "scheduler"
     subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                     "-I", str(ROOT / "esp"), str(harness), "-o", str(binary)], check=True)

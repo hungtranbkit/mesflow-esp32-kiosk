@@ -21,6 +21,7 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_ota_policy.cpp -o /tmp/test_ota_policy
           /tmp/test_ota_policy
+          python3 -m unittest tools.test_ota_isolation_firmware -v
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_keypad_policy.cpp -o /tmp/test_keypad_policy
           /tmp/test_keypad_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_maintenance_policy.cpp -o /tmp/test_maintenance_policy
