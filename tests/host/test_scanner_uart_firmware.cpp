@@ -10,6 +10,33 @@
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_last_scan_policy.h"
 #include "mesflow_scanner_rest_policy.h"
+#include "mesflow_scanner_ab.h"
+mfscanab::Capture scannerAbCapture;
+bool scannerAbDraining=false;
+uint32_t scannerAbDrainAt=0;
+bool pendingWebCommandReady=false, deferredFinishReset=false;
+unsigned telemetryCount=0;
+uint32_t otaAvailableSince=0;
+bool fsReady=true, actionQueueHealthy=true, telemetryOpen=true;
+bool telemetryBackup=false, telemetryTemp=false;
+constexpr const char* ACTION_QUEUE_PATH="queue";
+constexpr const char* ACTION_QUEUE_BAK_PATH="backup";
+constexpr const char* ACTION_QUEUE_TMP_PATH="temp";
+struct File {
+  explicit operator bool() const {return telemetryOpen;}
+  size_t size() const {return telemetryCount;}
+  void close() {}
+};
+struct TestFilesystem {
+  bool exists(const char* path) const {
+    if(path==ACTION_QUEUE_BAK_PATH)return telemetryBackup;
+    if(path==ACTION_QUEUE_TMP_PATH)return telemetryTemp;
+    return true;
+  }
+  File open(const char*,const char*) {return {};}
+} LittleFS;
+char SERVER_BASE[96]="https://dev.mesflow.net";
+bool enrollmentPending=false;
 
 // Deterministic failure avoids libc abort/core-dump behavior under a restricted
 // runner, and lets mutation checks distinguish regressions from runner failures.
@@ -150,6 +177,12 @@ static void clearScannerFrame();
 #include "scanner_uart_functions.h"
 
 void reset() {
+  scannerAbCapture.clear(); enrollmentPending=false;
+  scannerAbDraining=false;scannerAbDrainAt=0;
+  pendingWebCommandReady=deferredFinishReset=false;telemetryCount=otaAvailableSince=0;
+  fsReady=actionQueueHealthy=telemetryOpen=true;telemetryBackup=telemetryTemp=false;
+  lastScan={};
+  std::strcpy(SERVER_BASE,"https://dev.mesflow.net");
   scannerUartPolicy = {}; scannerUartMailbox = {}; ScannerSerial = {};
   scannerBaud = 115200; clearScannerFrame(); scannerLastByteAt = 0;
   scannerByteCount = scannerFrameCount = scannerSuppressedByteCount = 0;
@@ -330,4 +363,5 @@ int main() {
   clockMs += 1; readScannerCommands(); assert(businessCalls == 1);
 #endif
   std::puts("Actual UART callback, recovery, gates, rest-boundary discard, saved/manual mode and UTF8 dispatch: PASS");
+  return 0;
 }

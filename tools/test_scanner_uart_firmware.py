@@ -36,6 +36,11 @@ def extracted(source):
         "static void recoverScannerUartIfNeeded()",
         "static void clearScannerFrame() {",
         "static void finishSuppressedScannerFrame(const char* reason)",
+        "static inline bool scannerAbTelemetryIdle()",
+        "static bool scannerAbEligible(bool requireEmpty)",
+        "static void printScannerAbReport()",
+        "static void quarantineScannerAbTail()",
+        "static bool serviceScannerAbCapture() {",
         "void dispatchScannerFrame(const char* reason)",
         "void readScannerCommands() {",
     ]

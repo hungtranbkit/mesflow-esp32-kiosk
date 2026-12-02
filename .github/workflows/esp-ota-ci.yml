@@ -31,7 +31,9 @@ jobs:
           /tmp/test_scanner_rest_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_uart_policy.cpp -o /tmp/test_scanner_uart_policy
           /tmp/test_scanner_uart_policy
-          python3 -m unittest tools.test_scanner_uart_firmware -v
+          python3 -m unittest tools.test_scanner_uart_firmware tools.test_scanner_ab_firmware -v
+          g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_ab.cpp -o /tmp/test_scanner_ab
+          /tmp/test_scanner_ab
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_kiosk_sleep_policy.cpp -o /tmp/test_kiosk_sleep_policy
           /tmp/test_kiosk_sleep_policy
           g++ -std=c++17 -pthread -Wall -Wextra -Werror -I esp tests/host/test_sleep_ota_gate.cpp -o /tmp/test_sleep_ota_gate
@@ -107,6 +109,8 @@ jobs:
         run: |
           ./scripts/build-serial-release.sh es3c28p-n16r8-m910-hugeapp-serial
           sha256sum dist/serial-release/stage/*/app.bin
+      - name: Compile DEV scanner A/B opt-in (temporary binary, not packaged)
+        run: ./scripts/compile-scanner-ab-test.sh
       - uses: actions/upload-artifact@v4
         with:
           name: esp-serial-app

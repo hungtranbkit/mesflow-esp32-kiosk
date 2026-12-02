@@ -25,7 +25,8 @@ int main() {
   CHECK(c.arm(300,true));feed(c,"WF|\rEMP|Z000",300);finish(c,350);
   CHECK(c.report().quiet.frames==1 && c.report().quiet.recognized==1);
   CHECK(c.report().current.frames==2 && c.report().current.recognized==0);
-  CHECK(c.arm(400,true));feed(c,"WF|\nEMP|Z000",400);finish(c,450);
+  CHECK(c.arm(400,true));feed(c,"WF|\r\nEMP|Z000\r",400);finish(c,450);
+  CHECK(c.report().bytes==14);
   CHECK(c.report().quiet.recognized==1 && c.report().current.recognized==0);
   CHECK(c.arm(500,true));feed(c,"WF|EMP|Z000\rWF|EMP|Z001\r",500);finish(c,550);
   CHECK(c.report().quiet.frames==1 && c.report().quiet.normalizedBytes==22);
@@ -37,6 +38,10 @@ int main() {
   CHECK(c.report().quiet.kinds==4 && c.report().current.kinds==4);
   CHECK(c.arm(800,true));feed(c,"]Q3WF|EMP|Z000",800);finish(c,850);
   CHECK(c.report().quiet.recognized==0 && c.report().current.recognized==0);
+  for(const char* input : {"wf|EMP|Z000", "XWF|EMP|Z000", "WF:EMP|Z000"}) {
+    CHECK(c.arm(860,true));feed(c,input,860);finish(c,910);
+    CHECK(c.report().quiet.recognized==0 && c.report().current.recognized==0);
+  }
   // Overflow never yields a positive/truncated prefix classification.
   CHECK(c.arm(900,true));feed(c,"WF|EMP|"+std::string(249,'X')+"\r",900);finish(c,950);
   CHECK(c.report().quiet.overflows==1 && c.report().current.overflows==1);
