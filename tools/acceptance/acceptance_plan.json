@@ -1,0 +1,197 @@
+{
+ "schema": "mesflow-esp-acceptance-plan/1",
+ "target": "M910 DEV :39:6C (84:C7:BB:79:39:6C), build 20261128.0007.g6724e1e357, dev.mesflow.net",
+ "criteria": {
+  "max_miss": 0,
+  "max_mismatch": 0,
+  "max_double_dispatch": 0,
+  "max_blocked_ui": 0,
+  "max_simulated": 0,
+  "max_double_read_suppressed": 2,
+  "p95_lookup_ms": 2000,
+  "p95_elapsed_ms": 3000
+ },
+ "steps": [
+  {
+   "phase": "A",
+   "id": "A1-op-framing-L1",
+   "label": "L1",
+   "repeat": 5,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_result": "REJECTED",
+   "instruction": "From the READY screen (no badge), scan PO6391 OP01 (L1). Expect 'QUET THE TRUOC'. Proves UART + UTF-8 framing: 70 bytes, LEGACY_OP."
+  },
+  {
+   "phase": "A",
+   "id": "A2-op-framing-L2",
+   "label": "L2",
+   "repeat": 5,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_result": "REJECTED",
+   "instruction": "From READY, scan PO6391 OP02 (L2). Expect 'QUET THE TRUOC'."
+  },
+  {
+   "phase": "A",
+   "id": "A3-op-framing-O1",
+   "label": "O1",
+   "repeat": 3,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_result": "REJECTED",
+   "instruction": "From READY, scan OPID 3730 (O1). Expect 'QUET THE TRUOC'."
+  },
+  {
+   "phase": "A",
+   "id": "A4-op-framing-O2",
+   "label": "O2",
+   "repeat": 3,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_result": "REJECTED",
+   "instruction": "From READY, scan OPID 3732 (O2). Expect 'QUET THE TRUOC'."
+  },
+  {
+   "phase": "A",
+   "id": "A5-damaged-framing-N3",
+   "label": "N3",
+   "repeat": 2,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_result": "REJECTED",
+   "instruction": "From READY, scan the DAMAGED label N3 (red dashed). Expect 'QUET THE TRUOC' and 65 bytes, never 70."
+  },
+  {
+   "phase": "A",
+   "id": "A6-unknown-N4",
+   "label": "N4",
+   "repeat": 2,
+   "require_ui": [
+    "READY"
+   ],
+   "instruction": "From READY, scan N4 (non-MESFlow). Expect 'QR KHONG NHAN', with no lookup."
+  },
+  {
+   "phase": "A",
+   "id": "A7-bare-badge-N5",
+   "label": "N5",
+   "repeat": 2,
+   "require_ui": [
+    "READY"
+   ],
+   "instruction": "From READY, scan N5 (bare DEV-WORKER-1, the #64 shape). Expect 'QR KHONG NHAN'."
+  },
+  {
+   "phase": "A",
+   "id": "A8-emp-not-found-N1",
+   "label": "N1",
+   "repeat": 3,
+   "require_ui": [
+    "READY"
+   ],
+   "instruction": "From READY, scan N1 (absent employee). Expect '404 KHONG TIM'."
+  },
+  {
+   "phase": "A",
+   "id": "A9-emp-E1",
+   "label": "E1",
+   "repeat": 10,
+   "require_ui": [
+    "READY"
+   ],
+   "min_spacing_s": 4,
+   "instruction": "From READY, scan badge E1 (DEV-00001) ONCE. Do NOT scan any operation. Then press * on the keypad to cancel the selection (WORKER_OK never times out on its own)."
+  },
+  {
+   "phase": "A",
+   "id": "A10-emp-E3",
+   "label": "E3",
+   "repeat": 5,
+   "require_ui": [
+    "READY"
+   ],
+   "min_spacing_s": 4,
+   "instruction": "From READY, scan badge E3 (DEV-00003) ONCE. Do not scan an operation. Then press * to cancel."
+  },
+  {
+   "phase": "A",
+   "id": "A11-duplicate-E1",
+   "label": "E1",
+   "repeat": 3,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_delta": 2,
+   "expect_result": "DUPLICATE",
+   "instruction": "Scan badge E1 TWICE within 2 seconds. Expect the second read to show 'QUET LAP' (suppressed). Then press * to cancel."
+  },
+  {
+   "phase": "A2",
+   "id": "A12-neg-op-lookup-N3",
+   "label": "N3",
+   "repeat": 2,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_result": "NOT_FOUND",
+   "instruction": "Scan badge E1, then within 10 s scan the DAMAGED label N3. Expect '404 KHONG TIM'. Then press * to cancel. (If it ever succeeds, the PO6391 regression is back AND a DEV session was started on op 3730: stop and report.)",
+   "expect_delta": 2
+  },
+  {
+   "phase": "A2",
+   "id": "A13-neg-op-lookup-N2",
+   "label": "N2",
+   "repeat": 2,
+   "require_ui": [
+    "READY"
+   ],
+   "expect_result": "NOT_FOUND",
+   "instruction": "Scan badge E1, then within 10 s scan N2 (absent OPID). Expect '404 KHONG TIM'. Then press * to cancel.",
+   "expect_delta": 2
+  },
+  {
+   "phase": "B",
+   "id": "B1-start-L1",
+   "label": "L1",
+   "repeat": 1,
+   "expect_result": "SUCCESS",
+   "instruction": "OWNER-APPROVED DEV TRANSACTION. Scan badge E1, then PO6391 OP01 (L1). Expect immediate START on op 3730.",
+   "expect_delta": 2
+  },
+  {
+   "phase": "B",
+   "id": "B2-finish-L1",
+   "label": "L1",
+   "repeat": 1,
+   "expect_result": "SUCCESS",
+   "timeout_s": 90,
+   "instruction": "Scan badge E1, then L1 again (the open op), enter good qty 1 and defect 0 on the keypad, and confirm FINISH.",
+   "expect_delta": 2
+  },
+  {
+   "phase": "B",
+   "id": "B3-start-O2",
+   "label": "O2",
+   "repeat": 1,
+   "expect_result": "SUCCESS",
+   "instruction": "Scan badge E3, then OPID 3732 (O2). Expect START on op 3732.",
+   "expect_delta": 2
+  },
+  {
+   "phase": "B",
+   "id": "B4-finish-L2",
+   "label": "L2",
+   "repeat": 1,
+   "expect_result": "SUCCESS",
+   "timeout_s": 90,
+   "instruction": "Scan badge E3, then the LEGACY OP02 label L2 (same op 3732 as O2). Expect it to select the open op, then FINISH qty 1/0. This proves legacy and OPID labels map to one operation.",
+   "expect_delta": 2
+  }
+ ]
+}

@@ -1,5 +1,38 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-02 20:30 ICT, catalog TASK-WDT fix, release owner workspace-5d)
+_Text supplied by the hardware/device-release lane (workspace-5d) and added here by the Release & QA lane to avoid a conflicting edit._
+
+- **Cause (#46/#30):** `refreshCatalogFromMes()` ran as one unfed loop block. `http.writeToStream()` took 13.2 s and `deserializeJson()` over the LittleFS File took 10.4 s, 29.5 s total against the 40 s task WDT, leading to TASK-WDT resets (boot 56→58).
+- **Fix:** PR #47, merged as `eaa9041` (heads 589ebdb + 8b03b67).
+  - `esp/mesflow_catalog_transfer_policy.h` adds `mfcatalog::copyBody()`: non-blocking, feeds the WDT only after bytes are written, aborts on a 15 s idle stall or a 120 s deadline, never reads past Content-Length, 1.5 MB cap.
+  - Parse from a PSRAM copy of the body, with a File fallback.
+  - Catalog GET budget is connect 10 s + TLS 10 s + headers 15 s = 35 s, `static_assert`ed below 40 s.
+  - The 2 KiB copy scratch is a checked heap allocation made after GET.
+  - WDT config is unchanged.
+- **Tests:** `tests/host/test_catalog_transfer_policy.cpp` (simulated clock and WDT model at the real 324,771 B size) and `tools/test_catalog_wdt_contract.py`, both in CI. 10/10 exact-head checks passed.
+- **Deployed DEV-only to :39:6C:** batch `a7af4294-4503-4ca9-b409-284499ac61b9`, build `20261128.0007.geaa90418e2`, diagnostic off. Rollback is `…g34f9931da3.dev-scanner-ab`.
+  - After the OTA: boot 59 (SW), READY, HB 200, streak 0.
+  - Catalog refreshes 3/3 OK at about 20 s; the longest unfed window is about 7.8 s (the parse).
+  - `main_loop_gap` is still about 20 s during a refresh. That's not a WDT risk; scans are buffered in the RX queue.
+- **Pending:** reboot series, 24 h soak, and the physical #31/#33/#34/#35 acceptance (owner present). DEV has 1 pre-existing open work session that must be accounted for before #35.
+- **Tools:** `task-artifacts/esp-catalog-wdt-20261202/{dev_ota.py,scan_recorder.sh}`.
+
+## Latest handoff (2026-12-02 22:10 ICT, physical acceptance kit — Release & QA lane)
+
+- `docs/PHYSICAL_ACCEPTANCE_M910_DEV.md` and `tools/acceptance/` (labels spec, renderer, plan, read-only harness) plus `docs/acceptance/DEV_TEST_LABELS.html`. 11 synthetic labels, decoded byte-exact. Harness is read-only (1 Hz health via M910) and only UART frames count as physical. Unit tests: `tools/test_acceptance_harness.py` (16, in CI).
+- Nothing has been executed physically. Run 06:00–22:00 ICT: the scanner rest window 22:00–06:00 gives `REST_SUPPRESSED`. After every badge in phase A, press `*` (WORKER_OK never times out).
+- Firmware facts relied on: badge → operation STARTs immediately; an operation scan from READY gives `REJECTED` with no request; every frame increments `last_scan_count`; a repeat within 3 s gives `DUPLICATE`; error screens clear the selection via the state watchdog (and emit a CRITICAL `STUCK_STATE` event).
+- The candidate `g6724e1e357` is NOT accepted: it needs the 24 h soak (from 21:27:40 ICT) plus this checklist. DEV-00002 has a pre-existing OPEN session (op 3950) to account for before #35.
+
+## Latest handoff (2026-12-02, Release & QA baseline — branch qa/release-baseline-20261202)
+
+- Dell Release & QA lane (took over the expired MacBook release-baseline lane) recorded the canonical baseline, rollback chain and PR reconciliation in `docs/RELEASE_BASELINE_20261202.md`. Code/docs only; no flash/OTA/serial/production change.
+- Canonical main `34f9931`; M910 `:39:6C` runs the **diagnostic** build `20261128.0007.g34f9931da3.dev-scanner-ab` (app `64111616…b012`), reset_reason TASK-WDT during CATALOG (#46 / PR #47). Release baseline is fixed only after #47 lands and a non-diagnostic build is deployed and soaked.
+- PR #16 and #25 are fully superseded by #38 (line-level check). PR #41 merges cleanly onto main and with #47; its tests pass on the local merge. Recommended order #47 then #41.
+- New `tools/test_qr_lookup_url_encoding.py` (in CI) runs the real `urlEncode()` for PO6391 UTF-8 / OPID / EMP lookups; a strict expectedFailure records the latent `encoded[256]` vs `qr[96]` limit (DEV max QR 74 B / 110 encoded, not live).
+- MacBook commits `d0d16b87…` and `232c7159…` are unpublished and inaccessible from Dell; do not reconstruct them.
+
 ## Latest handoff (2026-12-02, post-PR42 scan-display flicker fix)
 
 - Current task branch `agent/codex/last-scan-flicker-20261202` is based on canonical main `279c3a37e4af62cf855c5c9d2516dbb38d4ee3cc`. No QR parser, UART/baud, backend, workflow, queue, or device configuration changes are in scope.
