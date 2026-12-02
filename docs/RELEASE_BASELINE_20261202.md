@@ -26,9 +26,9 @@ This is a diagnostic image, **not a release baseline**. The release baseline
 can only be fixed after #46 (PR #47, now merged as `eaa9041`) is built with the
 diagnostic flag off, deployed by the hardware owner and soaked (candidate in 2a).
 
-### 2a. Release candidate after #46 (reported by hardware owner, NOT yet verified installed)
+### 2a. Installed release candidate after #46 (verified installed, soak pending)
 
-Reported by the Dell hardware/device-release lane before the force step. This lane did not run the OTA.
+The Dell hardware/device-release lane deployed it. This lane did not run the OTA; it independently read the live health afterwards.
 
 | Item | Value |
 | --- | --- |
@@ -39,9 +39,13 @@ Reported by the Dell hardware/device-release lane before the force step. This la
 | OTA ZIP SHA256 | `c6fd50912e0ebf98b2b07618f985e43fc059e9240178054fa3181957e96287d3` |
 | Flags / scope | diagnostic flag **off**; PR #41 **not** included; single DEV target `fc0c33a9…` (`:39:6C`), DEV agent only |
 | Immediate rollback | `esp-kiosk-5.6.17+20261128.0007.g34f9931da3.dev-scanner-ab` (ZIP `bf8f83545525ea304dab21e08654632054553a4d40ee3efeef91c95b06323476`) |
-| OTA batch | _pending, to be added when the owner reports it_ |
+| OTA batch | `a7af4294-4503-4ca9-b409-284499ac61b9` (receipt: #46 comment 2026-12-02T13:18Z) |
+| Independent post-OTA health (read-only, ~13:20Z) | build `20261128.0007.geaa90418e2`, boot 59, uptime 136 s, reset_reason `SW` (OTA reboot), abnormal streak 0, safe mode off, READY, HB 200, `dev.mesflow.net`, RSSI -49, offline/telemetry queues 0/0, no pending transaction |
+| Catalog refresh (owner receipt) | 3/3 OK at 20.2 / 20.9 / 20.1 s, copy `OK`, parse from PSRAM, no reset |
 
-This becomes the release baseline only after the batch is SUCCESS, live health reports this exact build, and the soak and #46 non-recurrence (no TASK-WDT on catalog refresh) are shown.
+Installed and healthy, but **not yet the accepted baseline**: the reboot series and the 24 h soak (no TASK-WDT recurrence) are still open.
+
+Risk to watch: `main_loop_gap_max_ms` was already **24,362 ms** at 136 s uptime. That is under the 40 s WDT, but `loop()` still blocks about 20 s per catalog refresh, so scans, UI and heartbeat wait during it. Track the gap in the soak; moving the catalog off the loop task is a follow-up, not a blocker.
 
 ## 3. Rollback chain (all preserved, none used by this lane)
 
