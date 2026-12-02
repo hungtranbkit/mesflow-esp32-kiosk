@@ -18,6 +18,13 @@ _Text supplied by the hardware/device-release lane (workspace-5d) and added here
 - **Pending:** reboot series, 24 h soak, and the physical #31/#33/#34/#35 acceptance (owner present). DEV has 1 pre-existing open work session that must be accounted for before #35.
 - **Tools:** `task-artifacts/esp-catalog-wdt-20261202/{dev_ota.py,scan_recorder.sh}`.
 
+## Latest handoff (2026-12-02 22:10 ICT, physical acceptance kit — Release & QA lane)
+
+- `docs/PHYSICAL_ACCEPTANCE_M910_DEV.md` and `tools/acceptance/` (labels spec, renderer, plan, read-only harness) plus `docs/acceptance/DEV_TEST_LABELS.html`. 11 synthetic labels, decoded byte-exact. Harness is read-only (1 Hz health via M910) and only UART frames count as physical. Unit tests: `tools/test_acceptance_harness.py` (16, in CI).
+- Nothing has been executed physically. Run 06:00–22:00 ICT: the scanner rest window 22:00–06:00 gives `REST_SUPPRESSED`. After every badge in phase A, press `*` (WORKER_OK never times out).
+- Firmware facts relied on: badge → operation STARTs immediately; an operation scan from READY gives `REJECTED` with no request; every frame increments `last_scan_count`; a repeat within 3 s gives `DUPLICATE`; error screens clear the selection via the state watchdog (and emit a CRITICAL `STUCK_STATE` event).
+- The candidate `g6724e1e357` is NOT accepted: it needs the 24 h soak (from 21:27:40 ICT) plus this checklist. DEV-00002 has a pre-existing OPEN session (op 3950) to account for before #35.
+
 ## Latest handoff (2026-12-02, Release & QA baseline — branch qa/release-baseline-20261202)
 
 - Dell Release & QA lane (took over the expired MacBook release-baseline lane) recorded the canonical baseline, rollback chain and PR reconciliation in `docs/RELEASE_BASELINE_20261202.md`. Code/docs only; no flash/OTA/serial/production change.

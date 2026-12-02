@@ -6,6 +6,37 @@ expired). Code/docs only: this lane made no flash, OTA, serial, config, queue
 or production change. The Dell `mesflow-claude-scanner-audit-p0-20261202` lane
 is still the only hardware/device-release owner for `:39:6C`.
 
+## 0. Status (updated 2026-12-02 22:10 ICT)
+
+**Release candidate (not accepted):** `20261128.0007.g6724e1e357` from main `6724e1e` (§2b), installed on M910 DEV `:39:6C`.
+**Accepted baseline:** none yet. The candidate becomes the baseline only after both of these pass:
+1. the 24 h soak (started 2026-12-02 21:27:40 ICT) completes with no non-SW reset;
+2. the physical acceptance checklist (`docs/PHYSICAL_ACCEPTANCE_M910_DEV.md`, #31/#33/#34/#35/#36) passes with the owner at the kiosk.
+
+The tables below §2 are a point-in-time history; §2b is the current candidate.
+
+Rollback artifacts were re-hashed 2026-12-02 21:5x ICT and all match this manifest:
+- ZIP + embedded app for `g6724e1e357` (`b2192880…09ec` / `549fe1fd…3760`);
+- ZIP + embedded app for `geaa90418e2` (`c6fd5091…87d3` / `7d9ae5e7…202d`);
+- diagnostic `g34f9931da3` (ZIP `bf8f8354…3476`, app `64111616…b012`);
+- `g1eefbb222d` ZIP (`e9d0d4c9…19bf6`);
+- M910 full flash `pr27-predelete-20261201T0111Z` (16,777,216 B, mode 0600, `f3a9f504…fc01`).
+
+Soak snapshot (read-only, from the owner's per-minute logger `task-artifacts/esp-catalog-wdt-20261202/soak-20261202-212740.tsv`):
+
+| Field | Value |
+| --- | --- |
+| Elapsed | 23.5 min, 24 samples, 0 unreachable |
+| Build / boot | one build `g6724e1e357`, boot 68 only |
+| Resets | reset `SW` (the forward OTA), streak 0, safe mode false |
+| Uptime | monotonic 8 → 1416 s |
+| UI / queues | READY throughout; offline queue 0, pending false; telemetry queue 1 only in the first sample, then 0 |
+| Heartbeat | 200 except two single-sample transients (−1 at 21:34:48, −11 at 21:37:58), each recovered by the next minute |
+| Loop gap | `main_loop_gap_max_ms` 24,943 (set at boot, flat after) |
+| Catalog | refresh 21:43 `success` in 24.9 s, copy OK 324,945 B, worst unfed stage gap 10,480 ms (< 40 s WDT) |
+| Heap | `heap_min_free` 133,788 → 83,448 B, flat since 21:38 |
+| Scanner | `scan_frames` 0, UART errors 0 (no scans yet) |
+
 ## 1. Canonical source
 
 | Item | Value |
