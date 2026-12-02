@@ -1,5 +1,23 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-02 20:30 ICT, catalog TASK-WDT fix, release owner workspace-5d)
+_Text supplied by the hardware/device-release lane (workspace-5d) and added here by the Release & QA lane to avoid a conflicting edit._
+
+- **Cause (#46/#30):** `refreshCatalogFromMes()` ran as one unfed loop block. `http.writeToStream()` took 13.2 s and `deserializeJson()` over the LittleFS File took 10.4 s, 29.5 s total against the 40 s task WDT, leading to TASK-WDT resets (boot 56→58).
+- **Fix:** PR #47, merged as `eaa9041` (heads 589ebdb + 8b03b67).
+  - `esp/mesflow_catalog_transfer_policy.h` adds `mfcatalog::copyBody()`: non-blocking, feeds the WDT only after bytes are written, aborts on a 15 s idle stall or a 120 s deadline, never reads past Content-Length, 1.5 MB cap.
+  - Parse from a PSRAM copy of the body, with a File fallback.
+  - Catalog GET budget is connect 10 s + TLS 10 s + headers 15 s = 35 s, `static_assert`ed below 40 s.
+  - The 2 KiB copy scratch is a checked heap allocation made after GET.
+  - WDT config is unchanged.
+- **Tests:** `tests/host/test_catalog_transfer_policy.cpp` (simulated clock and WDT model at the real 324,771 B size) and `tools/test_catalog_wdt_contract.py`, both in CI. 10/10 exact-head checks passed.
+- **Deployed DEV-only to :39:6C:** batch `a7af4294-4503-4ca9-b409-284499ac61b9`, build `20261128.0007.geaa90418e2`, diagnostic off. Rollback is `…g34f9931da3.dev-scanner-ab`.
+  - After the OTA: boot 59 (SW), READY, HB 200, streak 0.
+  - Catalog refreshes 3/3 OK at about 20 s; the longest unfed window is about 7.8 s (the parse).
+  - `main_loop_gap` is still about 20 s during a refresh. That's not a WDT risk; scans are buffered in the RX queue.
+- **Pending:** reboot series, 24 h soak, and the physical #31/#33/#34/#35 acceptance (owner present). DEV has 1 pre-existing open work session that must be accounted for before #35.
+- **Tools:** `task-artifacts/esp-catalog-wdt-20261202/{dev_ota.py,scan_recorder.sh}`.
+
 ## Latest handoff (2026-12-02, Release & QA baseline — branch qa/release-baseline-20261202)
 
 - Dell Release & QA lane (took over the expired MacBook release-baseline lane) recorded the canonical baseline, rollback chain and PR reconciliation in `docs/RELEASE_BASELINE_20261202.md`. Code/docs only; no flash/OTA/serial/production change.
