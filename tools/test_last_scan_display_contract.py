@@ -162,6 +162,7 @@ def test_three_review_fixes_are_wired_to_the_production_call_paths():
     assert "offlineLookupOperationAndStart(line.c_str())" in handler
     assert "workflowOutcome.accepted" in function_body("~LastScanCompletion()")
     assert "stateBeforeScan" not in function_body("~LastScanCompletion()")
+    assert "stateBeforeScan" not in SOURCE
     assert "mfrecovery::cancelWifiSetupHold(" in keypad
     assert "redrawProductionUi();" in keypad
     assert "recoveryCountdownShown, anotherOverlayOwnsScreen" in SOURCE

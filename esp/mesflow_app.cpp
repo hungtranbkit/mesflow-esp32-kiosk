@@ -8782,7 +8782,6 @@ void dispatchScannerFrame(const char* reason) {
     completion.active = true;
     completion.startedAt = millis();
     completion.previousHttpGeneration = scannerHttpGeneration;
-    completion.stateBeforeScan = uiState;
     handleSerialLine(scannerText);
     scannerDispatchInProgress = false;
   } else {
