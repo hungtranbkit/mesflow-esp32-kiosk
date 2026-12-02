@@ -59,6 +59,25 @@ class LastScanRenderCache {
     return ownsScreen() && rest_.shouldPaint(text, color);
   }
 
+  template <typename Painter>
+  bool paintHeader(const char* text, uint16_t color, Painter painter) {
+    if (!shouldPaintHeader(text, color)) return false;
+    painter();
+    return true;
+  }
+  template <typename Painter>
+  bool paintReadyDetail(const char* text, uint16_t color, Painter painter) {
+    if (!shouldPaintReadyDetail(text, color)) return false;
+    painter();
+    return true;
+  }
+  template <typename Painter>
+  bool paintRestNotice(const char* text, uint16_t color, Painter painter) {
+    if (!shouldPaintRestNotice(text, color)) return false;
+    painter();
+    return true;
+  }
+
   void invalidateHeader() { header_.invalidate(); }
   void invalidate() {
     header_.invalidate();

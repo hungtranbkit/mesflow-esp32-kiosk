@@ -10,13 +10,13 @@ struct CountingRenderer {
   unsigned restPaints = 0;
 
   void header(const char* text, uint16_t color) {
-    if (cache.shouldPaintHeader(text, color)) ++headerPaints;
+    cache.paintHeader(text, color, [&]() { ++headerPaints; });
   }
   void detail(const char* text, uint16_t color) {
-    if (cache.shouldPaintReadyDetail(text, color)) ++detailPaints;
+    cache.paintReadyDetail(text, color, [&]() { ++detailPaints; });
   }
   void rest(const char* text, uint16_t color) {
-    if (cache.shouldPaintRestNotice(text, color)) ++restPaints;
+    cache.paintRestNotice(text, color, [&]() { ++restPaints; });
   }
 };
 

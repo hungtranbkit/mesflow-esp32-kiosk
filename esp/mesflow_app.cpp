@@ -4891,12 +4891,13 @@ static void drawLastScanHeaderRow() {
              static_cast<unsigned>(lastScan.frameBytes), result);
   }
   const uint16_t color = lastScanResultColor(scannerSuppressed ? mfls::Result::REST : lastScan.result);
-  if (!lastScanRenderCache.shouldPaintHeader(row, color)) return;
   const mflcd::Rect& box = HEADER_LAYOUT.lastScan.bounds;
-  tft.fillRect(0, box.y, SW, box.height, C_BG);
-  drawTextBox(row, box.x, box.y, box.width, box.height,
-              HEADER_LAYOUT.lastScan.maxScale, HEADER_LAYOUT.lastScan.minScale, 1,
-              TextAlign::LEFT, color, true);
+  lastScanRenderCache.paintHeader(row, color, [&]() {
+    tft.fillRect(0, box.y, SW, box.height, C_BG);
+    drawTextBox(row, box.x, box.y, box.width, box.height,
+                HEADER_LAYOUT.lastScan.maxScale, HEADER_LAYOUT.lastScan.minScale, 1,
+                TextAlign::LEFT, color, true);
+  });
 }
 
 static bool lastScanDisplayOwnsScreen() {
@@ -4957,19 +4958,20 @@ static void drawLastScanReadyDetail() {
                              lastScan.frameBytes, frameAgeSeconds);
   const char* restNotice = scannerSuppressed ? "TẠM NGHỈ QUÉT" : "";
   const uint16_t restColor = scannerSuppressed ? C_WARN : C_BG;
-  if (lastScanRenderCache.shouldPaintRestNotice(restNotice, restColor)) {
+  lastScanRenderCache.paintRestNotice(restNotice, restColor, [&]() {
     tft.fillRect(SCREEN_LEFT_MARGIN, 204, 216, 24, C_BG);
     if (scannerSuppressed) {
       drawCenteredTextFit("TẠM NGHỈ QUÉT", SCREEN_LEFT_MARGIN, 204, 216, 24,
                           FONT_HEADER, FONT_HEADER, 1, C_WARN, true);
     }
-  }
+  });
   const uint16_t color = lastScan.result == mfls::Result::UNKNOWN ? C_WARN : C_MUTED;
-  if (!lastScanRenderCache.shouldPaintReadyDetail(line, color)) return;
-  tft.fillRect(SCREEN_LEFT_MARGIN, 230, 216, 24, C_BG);
-  drawCenteredTextFit(line, SCREEN_LEFT_MARGIN, 230, 216, 24,
-                      FONT_HEADER, FONT_HEADER, 1,
-                      color, false);
+  lastScanRenderCache.paintReadyDetail(line, color, [&]() {
+    tft.fillRect(SCREEN_LEFT_MARGIN, 230, 216, 24, C_BG);
+    drawCenteredTextFit(line, SCREEN_LEFT_MARGIN, 230, 216, 24,
+                        FONT_HEADER, FONT_HEADER, 1,
+                        color, false);
+  });
 }
 
 void drawIndustrialHeader(uint16_t statusColor = C_OK) {

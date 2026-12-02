@@ -116,9 +116,11 @@ def test_ready_scan_detail_refreshes_on_frame_result_and_privacy_age():
     assert "lastScan.result = mfls::Result::UNKNOWN;\n    refreshLastScanDisplay();" in dispatch
     assert "const bool acceptedFormat = employee || operation;" in dispatch
     assert "summary.preview" in function_body("static void drawLastScanReadyDetail()")
-    assert "shouldPaintHeader(row, color)" in function_body("static void drawLastScanHeaderRow()")
-    assert "shouldPaintReadyDetail(line, color)" in function_body("static void drawLastScanReadyDetail()")
-    assert "shouldPaintRestNotice(restNotice, restColor)" in function_body("static void drawLastScanReadyDetail()")
+    header_paint = function_body("static void drawLastScanHeaderRow()")
+    ready_paint = function_body("static void drawLastScanReadyDetail()")
+    assert header_paint.index("paintHeader(row, color") < header_paint.index("tft.fillRect")
+    assert ready_paint.index("paintRestNotice(restNotice, restColor") < ready_paint.index("tft.fillRect")
+    assert ready_paint.index("paintReadyDetail(line, color") < ready_paint.rindex("tft.fillRect")
     assert "privacyJustExpired" in service
     assert "lastScanHeaderSecond" not in SOURCE
 
