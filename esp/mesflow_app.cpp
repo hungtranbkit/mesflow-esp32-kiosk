@@ -42,6 +42,7 @@
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_scanner_uart_policy.h"
 #include "mesflow_scanner_ab.h"
+#include "mesflow_catalog_transfer_policy.h"
 #ifndef MESFLOW_SCANNER_AB_DIAGNOSTIC
 #define MESFLOW_SCANNER_AB_DIAGNOSTIC 0
 #endif
@@ -4239,6 +4240,26 @@ static void catalogStage(const char* stage) {
                 static_cast<unsigned>(ESP.getFreePsram()));
 }
 
+// Catalog work runs synchronously in loop(). Feed the task watchdog only after
+// observed progress (bytes copied/parsed); a stalled peer still trips the
+// bounded idle/deadline checks in mfcatalog::copyBody() long before 40 s.
+static inline void feedCatalogProgressWatchdog() {
+  if (mainTaskWdtReady) esp_task_wdt_reset();
+}
+
+struct CatalogHttpSource {
+  WiFiClient* stream;
+  HTTPClient* http;
+  size_t available() { return stream ? static_cast<size_t>(stream->available()) : 0; }
+  int read(uint8_t* buffer, size_t length) { return stream ? stream->read(buffer, length) : -1; }
+  bool connected() { return http && http->connected(); }
+};
+
+struct CatalogFileSink {
+  File* file;
+  size_t write(const uint8_t* buffer, size_t length) { return file ? file->write(buffer, length) : 0; }
+};
+
 static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint16_t& operationsLoaded) {
   workersLoaded = 0;
   operationsLoaded = 0;
@@ -4266,7 +4287,10 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   MesHttpSession net;
   // Flask/nginx may return a chunked HTTP/1.1 body. HTTP/1.0 makes the
   // response easier and more reliable to persist before JSON parsing.
-  if (!net.begin(url, 15000, 35000, 35, true, true, NetworkRequestKind::CATALOG)) {
+  // GET() itself cannot feed the watchdog: connect + header wait are bounded
+  // to fit inside one WDT period (static_assert in the policy header).
+  if (!net.begin(url, mfcatalog::kConnectTimeoutMs, mfcatalog::kHeaderTimeoutMs, 35, true, true,
+                 NetworkRequestKind::CATALOG)) {
     message = "http.begin that bai: " + url;
     remoteLogf("CATALOG BEGIN FAIL url=%s", url.c_str());
     return false;
@@ -4280,8 +4304,10 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
 
   const uint32_t started = millis();
   const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::CATALOG);
+  feedCatalogProgressWatchdog();
   int status = http.GET();
   finishHttpPhase(httpStartedAt, NetworkRequestKind::CATALOG);
+  feedCatalogProgressWatchdog();
   const int declaredLength = http.getSize();
   const String contentType = http.header("Content-Type");
   catalogDebug.httpStatus = status;
@@ -4309,7 +4335,31 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   // Download first, parse second. This avoids deserializeJson() reading a
   // temporarily empty/chunked WiFi stream and also leaves exact byte diagnostics.
   catalogStage("body-download");
-  int written = http.writeToStream(&temp);
+  // Bounded, non-blocking copy that feeds the WDT only on progress. Replaces
+  // HTTPClient::writeToStream(), which blocked the loop for the whole body.
+  CatalogHttpSource source{http.getStreamPtr(), &http};
+  CatalogFileSink sink{&temp};
+  // Checked internal-heap scratch, allocated after GET/TLS so it never adds to
+  // the loopTask stack during certificate verification.
+  uint8_t* copyBuffer = static_cast<uint8_t*>(
+      heap_caps_malloc(mfcatalog::kCopyBufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (!copyBuffer) {
+    temp.close();
+    net.end();
+    LittleFS.remove(tempPath);
+    message = "Khong cap phat duoc bo dem tai catalog";
+    catalogStage("fail-copy-buffer");
+    return false;
+  }
+  size_t copied = 0;
+  const mfcatalog::CopyResult copyResult = mfcatalog::copyBody(
+      source, sink, static_cast<long>(declaredLength), mfcatalog::CopyLimits{},
+      []() { return static_cast<uint32_t>(millis()); }, feedCatalogProgressWatchdog,
+      []() { delay(1); }, copyBuffer, mfcatalog::kCopyBufferBytes, copied);
+  heap_caps_free(copyBuffer);
+  int written = copyResult == mfcatalog::CopyResult::OK ? static_cast<int>(copied) : -1;
+  remoteLogf("CATDBG copy result=%s bytes=%u", mfcatalog::copyResultName(copyResult),
+             static_cast<unsigned>(copied));
   temp.flush();
   size_t actualLength = temp.size();
   catalogDebug.written = written;
@@ -4365,9 +4415,37 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
              static_cast<unsigned>(ESP.getFreeHeap()),
              static_cast<unsigned>(ESP.getFreePsram()));
 
-  DeserializationError err = deserializeJson(
-      doc, input, DeserializationOption::Filter(filter));
+  // Parse from one PSRAM copy of the saved body: deserializeJson() over a
+  // LittleFS File reads byte-by-byte (10.4 s measured for 324,771 bytes).
+  // Strings are copied into `doc` (const input), so the buffer is freed here.
+  DeserializationError err;
+  char* body = psramFound()
+      ? static_cast<char*>(heap_caps_malloc(actualLength + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
+      : nullptr;
+  size_t bodyRead = 0;
+  if (body) {
+    while (bodyRead < actualLength) {
+      const size_t chunk = actualLength - bodyRead < 8192U ? actualLength - bodyRead : 8192U;
+      const size_t got = input.read(reinterpret_cast<uint8_t*>(body) + bodyRead, chunk);
+      if (!got) break;
+      bodyRead += got;
+      feedCatalogProgressWatchdog();
+    }
+  }
+  if (body && bodyRead == actualLength) {
+    body[bodyRead] = '\0';
+    remoteLogf("CATDBG parse source=PSRAM bytes=%u", static_cast<unsigned>(bodyRead));
+    err = deserializeJson(doc, static_cast<const char*>(body), bodyRead,
+                          DeserializationOption::Filter(filter));
+  } else {
+    remoteLogf("CATDBG parse source=FILE psram_copy=%u/%u", static_cast<unsigned>(bodyRead),
+               static_cast<unsigned>(actualLength));
+    input.seek(0);
+    err = deserializeJson(doc, input, DeserializationOption::Filter(filter));
+  }
+  if (body) heap_caps_free(body);
   input.close();
+  feedCatalogProgressWatchdog();
   File previewFile = LittleFS.open(tempPath, "r");
   char preview[161] = {0};
     if (previewFile) {
@@ -4443,9 +4521,12 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   }
   for (uint16_t i = 0; i < operationCacheCount; ++i) sealObject(operationCache[i]);
 
+  feedCatalogProgressWatchdog();
   catalogStage("cache-save");
   bool ws = saveArray(WORKER_CACHE_FILE, workerCache, workerCacheCount);
+  feedCatalogProgressWatchdog();
   bool os = saveArray(OP_CACHE_FILE, operationCache, operationCacheCount);
+  feedCatalogProgressWatchdog();
   workersLoaded = workerCacheCount;
   operationsLoaded = operationCacheCount;
   catalogDebug.workersLoaded = workersLoaded;
