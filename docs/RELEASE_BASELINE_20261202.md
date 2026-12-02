@@ -23,8 +23,25 @@ is still the only hardware/device-release owner for `:39:6C`.
 | M910 DEV-1, MAC `84:C7:BB:79:39:6C` | `20261128.0007.g34f9931da3.dev-scanner-ab` | `641116161743f248c8af90582c38169860bf8600bc90c2ac2c204eec8159b012` (ELF `4167926c…0197`) | Diagnostic build (scanner A/B compile flag on) from main `34f9931`. OTA batch `2ae50244-02b9-4dd6-827e-f8074a29f9f8` SUCCESS. Health: READY, HB 200, `dev.mesflow.net`, RSSI -48, queues 0, safe mode off, boot 58, uptime 2223 s, **reset_reason TASK-WDT, previous boot phase CATALOG/HTTP_RESPONSE**, main loop gap max 29,610 ms (#46). |
 
 This is a diagnostic image, **not a release baseline**. The release baseline
-can only be fixed after #46 (PR #47) is merged, built with the diagnostic flag
-off, deployed by the hardware owner and soaked.
+can only be fixed after #46 (PR #47, now merged as `eaa9041`) is built with the
+diagnostic flag off, deployed by the hardware owner and soaked (candidate in 2a).
+
+### 2a. Release candidate after #46 (reported by hardware owner, NOT yet verified installed)
+
+Reported by the Dell hardware/device-release lane before the force step. This lane did not run the OTA.
+
+| Item | Value |
+| --- | --- |
+| Source | main `eaa90418e283f9e4ecc9599c143b9753847c9529` (PR #47 merge, head `8b03b67`; ancestry verified; 10/10 CI per owner) |
+| Release id | `esp-kiosk-5.6.17+20261128.0007.geaa90418e2` |
+| Artifact | `044a2d2d-1c36-4c9e-bc0c-2e6d79190985`, profile `es3c28p-n16r8-m910-gm65uart1`, 1,514,192 B |
+| App SHA256 | `7d9ae5e79f952cffae25a1888c730e92b1f879fc612175b9933c6ad90593202d` |
+| OTA ZIP SHA256 | `c6fd50912e0ebf98b2b07618f985e43fc059e9240178054fa3181957e96287d3` |
+| Flags / scope | diagnostic flag **off**; PR #41 **not** included; single DEV target `fc0c33a9…` (`:39:6C`), DEV agent only |
+| Immediate rollback | `esp-kiosk-5.6.17+20261128.0007.g34f9931da3.dev-scanner-ab` (ZIP `bf8f83545525ea304dab21e08654632054553a4d40ee3efeef91c95b06323476`) |
+| OTA batch | _pending, to be added when the owner reports it_ |
+
+This becomes the release baseline only after the batch is SUCCESS, live health reports this exact build, and the soak and #46 non-recurrence (no TASK-WDT on catalog refresh) are shown.
 
 ## 3. Rollback chain (all preserved, none used by this lane)
 
