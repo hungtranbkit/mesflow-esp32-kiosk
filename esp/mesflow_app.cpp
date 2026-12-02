@@ -43,6 +43,7 @@
 #include "mesflow_scanner_uart_policy.h"
 #include "mesflow_scanner_ab.h"
 #include "mesflow_catalog_transfer_policy.h"
+#include "mesflow_catalog_job.h"
 #include "mesflow_usb_console_tx_policy.h"
 #ifndef MESFLOW_SCANNER_AB_DIAGNOSTIC
 #define MESFLOW_SCANNER_AB_DIAGNOSTIC 0
@@ -4238,24 +4239,81 @@ struct CatalogDebugState {
   uint32_t freePsramBefore = 0;
   uint32_t freePsramAfter = 0;
 };
-static CatalogDebugState catalogDebug;
+static CatalogDebugState catalogDebug;  // loopTask only
 static const char* CATALOG_TEMP_PATH = "/catalog_debug.tmp";
+// The worker writes ONLY these staged paths; loopTask renames them over the
+// live cache files at apply, so no two tasks ever write the same file.
+static const char* WORKER_CACHE_STAGED_FILE = "/workers.bin.staged";
+static const char* OP_CACHE_STAGED_FILE = "/operations.bin.staged";
 
-static void catalogStage(const char* stage) {
-  catalogDebug.stage = stage;
-  remoteLogf("CATDBG stage=%s heap=%u psram=%u", stage,
-             static_cast<unsigned>(ESP.getFreeHeap()),
-             static_cast<unsigned>(ESP.getFreePsram()));
-  Serial.printf("[CATDBG] stage=%s heap=%u psram=%u\n", stage,
-                static_cast<unsigned>(ESP.getFreeHeap()),
-                static_cast<unsigned>(ESP.getFreePsram()));
+// Catalog refresh (#46/#50). runCatalogJob() is the single implementation of
+// download -> parse -> staged cache build. It reads only its input snapshot and
+// writes only its output + staged files, so it can run on the background
+// catalog task. applyCatalogJob() (loopTask only) publishes the result.
+constexpr uint8_t kCatalogJobLogLines = 16;
+constexpr size_t kCatalogJobLogLen = 120;
+struct CatalogJobInput {
+  char url[sizeof(SERVER_BASE) + 40] = "";
+  char stationCode[sizeof(STATION_CODE)] = "";
+  char deviceId[sizeof(DEVICE_ID)] = "";
+  char deviceUuid[sizeof(DEVICE_UUID)] = "";
+  char token[128] = "";
+  char wifiSsid[sizeof(WIFI_SSID)] = "";
+  uint16_t workerCapacity = 0;
+  uint16_t operationCapacity = 0;
+  uint32_t allocCaps = 0;
+  void (*kick)() = nullptr;           // loopTask WDT feed (sync path only)
+  mfcatjob::Owner* owner = nullptr;   // progress + cooperative cancel
+};
+struct CatalogJobOutput {
+  bool ok = false;
+  char message[192] = "";
+  const char* stage = "never-run";    // string literals only
+  int httpStatus = 0;
+  int declaredLength = -1;
+  int written = -1;
+  size_t actualLength = 0;
+  char contentType[48] = "";
+  char preview[161] = "";
+  char parseError[40] = "";
+  uint16_t workersJson = 0, operationsJson = 0;
+  uint32_t elapsedMs = 0, freeHeapBefore = 0, freeHeapAfter = 0, freePsramBefore = 0, freePsramAfter = 0;
+  char revision[sizeof(offlineSnapshotRevision)] = "unknown";
+  CachedWorker* workers = nullptr;
+  CachedOperation* operations = nullptr;
+  uint16_t workerCount = 0, operationCount = 0;
+  bool filesStaged = false;
+  char logs[kCatalogJobLogLines][kCatalogJobLogLen] = {};
+  uint8_t logCount = 0;
+};
+
+static void catalogJobLog(CatalogJobOutput& out, const char* format, ...) {
+  if (out.logCount >= kCatalogJobLogLines) return;
+  char message[kCatalogJobLogLen - 16];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(message, sizeof(message), format, args);
+  va_end(args);
+  snprintf(out.logs[out.logCount++], kCatalogJobLogLen, "%s", message);
+}
+static void catalogJobStage(CatalogJobOutput& out, const char* stage) {
+  out.stage = stage;
+  catalogJobLog(out, "CATDBG stage=%s t=%lu heap=%u psram=%u", stage, static_cast<unsigned long>(millis()),
+                static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(ESP.getFreePsram()));
+}
+static void catalogJobFail(CatalogJobOutput& out, const char* stage, const char* message) {
+  catalogJobStage(out, stage);
+  safeCopy(out.message, sizeof(out.message), message);
 }
 
-// Catalog work runs synchronously in loop(). Feed the task watchdog only after
-// observed progress (bytes copied/parsed); a stalled peer still trips the
-// bounded idle/deadline checks in mfcatalog::copyBody() long before 40 s.
+// Synchronous (fallback) refresh only: loopTask is blocked, so it feeds its
+// watchdog after observed progress. The background task never feeds it.
 static inline void feedCatalogProgressWatchdog() {
   if (mainTaskWdtReady) esp_task_wdt_reset();
+}
+static inline void catalogKick(const CatalogJobInput& in) { if (in.kick) in.kick(); }
+static inline bool catalogCancelled(const CatalogJobInput& in) {
+  return in.owner && in.owner->cancelRequested();
 }
 
 struct CatalogHttpSource {
@@ -4268,132 +4326,123 @@ struct CatalogHttpSource {
 
 struct CatalogFileSink {
   File* file;
-  size_t write(const uint8_t* buffer, size_t length) { return file ? file->write(buffer, length) : 0; }
+  mfcatjob::Owner* owner;
+  size_t total = 0;
+  size_t write(const uint8_t* buffer, size_t length) {
+    const size_t n = file ? file->write(buffer, length) : 0;
+    total += n;
+    if (owner) owner->noteBytes(static_cast<uint32_t>(total));
+    return n;
+  }
 };
 
-static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint16_t& operationsLoaded) {
-  workersLoaded = 0;
-  operationsLoaded = 0;
-  catalogDebug = CatalogDebugState();
-  catalogDebug.freeHeapBefore = ESP.getFreeHeap();
-  catalogDebug.freePsramBefore = ESP.getFreePsram();
-  catalogStage("precheck");
-  if (WiFi.status() != WL_CONNECTED) { message = "WiFi chua ket noi"; catalogStage("fail-wifi"); return false; }
-  if (!fsReady) { message = "LittleFS chua san sang"; catalogStage("fail-littlefs"); return false; }
-  if (!offlineBuffersReady && !allocateOfflineBuffers()) {
-    message = "Khong cap phat duoc cache HEAP/PSRAM";
-    catalogStage("fail-cache-buffers");
-    return false;
-  }
+static void freeCatalogJobArrays(CatalogJobOutput& out) {
+  if (out.workers) heap_caps_free(out.workers);
+  if (out.operations) heap_caps_free(out.operations);
+  out.workers = nullptr; out.operations = nullptr;
+  out.workerCount = 0; out.operationCount = 0;
+}
 
-  // Normalize SERVER_BASE so a saved URL ending in '/' does not create '//api/...'.
-  String base = String(SERVER_BASE);
-  base.trim();
-  while (base.endsWith("/")) base.remove(base.length() - 1);
-  String url = base + "/api/kiosk/offline-snapshot";
-  catalogDebug.url = url;
-  remoteLogf("CATDBG url=%s wifi=%s ip=%s rssi=%d fs_total=%u fs_used=%u", url.c_str(), WIFI_SSID, WiFi.localIP().toString().c_str(), WiFi.RSSI(), static_cast<unsigned>(LittleFS.totalBytes()), static_cast<unsigned>(LittleFS.usedBytes()));
-  catalogStage("http-begin");
+static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
+  const uint32_t started = millis();
+  out.freeHeapBefore = ESP.getFreeHeap();
+  out.freePsramBefore = ESP.getFreePsram();
+  catalogJobStage(out, "precheck");
+  if (WiFi.status() != WL_CONNECTED) { catalogJobFail(out, "fail-wifi", "WiFi chua ket noi"); return; }
+  out.workers = static_cast<CachedWorker*>(heap_caps_calloc(in.workerCapacity, sizeof(CachedWorker), in.allocCaps));
+  out.operations = static_cast<CachedOperation*>(heap_caps_calloc(in.operationCapacity, sizeof(CachedOperation), in.allocCaps));
+  if (!out.workers || !out.operations) {
+    freeCatalogJobArrays(out);
+    catalogJobFail(out, "fail-stage-alloc", "Khong cap phat duoc bo dem catalog moi");
+    return;
+  }
+  catalogJobLog(out, "CATDBG url=%s wifi=%s rssi=%d", in.url, in.wifiSsid, WiFi.RSSI());
+  catalogJobStage(out, "http-begin");
 
   MesHttpSession net;
-  // Flask/nginx may return a chunked HTTP/1.1 body. HTTP/1.0 makes the
-  // response easier and more reliable to persist before JSON parsing.
   // GET() itself cannot feed the watchdog: connect + header wait are bounded
   // to fit inside one WDT period (static_assert in the policy header).
-  if (!net.begin(url, mfcatalog::kConnectTimeoutMs, mfcatalog::kHeaderTimeoutMs, 35, true, true,
+  if (!net.begin(String(in.url), mfcatalog::kConnectTimeoutMs, mfcatalog::kHeaderTimeoutMs, 35, true, true,
                  NetworkRequestKind::CATALOG)) {
-    message = "http.begin that bai: " + url;
-    remoteLogf("CATALOG BEGIN FAIL url=%s", url.c_str());
-    return false;
+    catalogJobFail(out, "fail-http-begin", "http.begin that bai");
+    return;
   }
   HTTPClient& http = net.http();
-  // /api/demo-codes is a kiosk/MES endpoint and may require the same
-  // station/device/token identity as lookup, heartbeat and session APIs.
-  addAuthHeaders(http);
+  http.addHeader("X-Station-ID", in.stationCode);
+  http.addHeader("X-Device-ID", in.deviceId);
+  if (in.deviceUuid[0]) http.addHeader("X-Device-UUID", in.deviceUuid);
+  if (in.token[0]) http.addHeader("X-Kiosk-Token", in.token);
   http.addHeader("Accept", "application/json");
   http.addHeader("Cache-Control", "no-cache");
 
-  const uint32_t started = millis();
   const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::CATALOG);
-  feedCatalogProgressWatchdog();
-  int status = http.GET();
+  catalogKick(in);
+  const int status = http.GET();
   finishHttpPhase(httpStartedAt, NetworkRequestKind::CATALOG);
-  feedCatalogProgressWatchdog();
+  catalogKick(in);
   const int declaredLength = http.getSize();
-  const String contentType = http.header("Content-Type");
-  catalogDebug.httpStatus = status;
-  catalogDebug.declaredLength = declaredLength;
-  catalogDebug.contentType = contentType;
-  remoteLogf("CATDBG headers status=%d declared=%d type=%s location=%s", status, declaredLength, contentType.c_str(), http.header("Location").c_str());
-  catalogStage("http-response");
+  out.httpStatus = status;
+  out.declaredLength = declaredLength;
+  safeCopy(out.contentType, sizeof(out.contentType), http.header("Content-Type").c_str());
+  catalogJobLog(out, "CATDBG headers status=%d declared=%d", status, declaredLength);
+  catalogJobStage(out, "http-response");
   if (status < 200 || status >= 300) {
-    message = status > 0 ? String("MES HTTP ") + status : HTTPClient::errorToString(status);
-    remoteLogf("CATALOG HTTP FAIL status=%d len=%d type=%s url=%s", status,
-               declaredLength, contentType.c_str(), url.c_str());
+    snprintf(out.message, sizeof(out.message), "%s",
+             status > 0 ? (String("MES HTTP ") + status).c_str() : HTTPClient::errorToString(status).c_str());
     net.end();
-    return false;
+    return;
   }
+  if (catalogCancelled(in)) { net.end(); catalogJobFail(out, "cancelled", "Huy cap nhat catalog"); return; }
 
   const char* tempPath = CATALOG_TEMP_PATH;
   LittleFS.remove(tempPath);
   File temp = LittleFS.open(tempPath, "w");
-  if (!temp) {
-    message = "Khong tao duoc /catalog.tmp";
-    net.end();
-    return false;
-  }
+  if (!temp) { net.end(); catalogJobFail(out, "fail-temp-open", "Khong tao duoc /catalog.tmp"); return; }
 
-  // Download first, parse second. This avoids deserializeJson() reading a
-  // temporarily empty/chunked WiFi stream and also leaves exact byte diagnostics.
-  catalogStage("body-download");
-  // Bounded, non-blocking copy that feeds the WDT only on progress. Replaces
-  // HTTPClient::writeToStream(), which blocked the loop for the whole body.
+  // Download first, parse second. Bounded, non-blocking copy (mfcatalog).
+  catalogJobStage(out, "body-download");
   CatalogHttpSource source{http.getStreamPtr(), &http};
-  CatalogFileSink sink{&temp};
-  // Checked internal-heap scratch, allocated after GET/TLS so it never adds to
-  // the loopTask stack during certificate verification.
+  CatalogFileSink sink{&temp, in.owner};
+  // Checked internal-heap scratch, allocated after GET/TLS.
   uint8_t* copyBuffer = static_cast<uint8_t*>(
       heap_caps_malloc(mfcatalog::kCopyBufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
   if (!copyBuffer) {
-    temp.close();
-    net.end();
-    LittleFS.remove(tempPath);
-    message = "Khong cap phat duoc bo dem tai catalog";
-    catalogStage("fail-copy-buffer");
-    return false;
+    temp.close(); net.end(); LittleFS.remove(tempPath);
+    catalogJobFail(out, "fail-copy-buffer", "Khong cap phat duoc bo dem tai catalog");
+    return;
   }
   size_t copied = 0;
+  void (*kick)() = in.kick;
+  mfcatjob::Owner* owner = in.owner;
   const mfcatalog::CopyResult copyResult = mfcatalog::copyBody(
       source, sink, static_cast<long>(declaredLength), mfcatalog::CopyLimits{},
-      []() { return static_cast<uint32_t>(millis()); }, feedCatalogProgressWatchdog,
-      []() { delay(1); }, copyBuffer, mfcatalog::kCopyBufferBytes, copied);
+      []() { return static_cast<uint32_t>(millis()); },
+      [kick]() { if (kick) kick(); },
+      []() { delay(1); },
+      [owner]() { return owner && owner->cancelRequested(); },
+      copyBuffer, mfcatalog::kCopyBufferBytes, copied);
   heap_caps_free(copyBuffer);
-  int written = copyResult == mfcatalog::CopyResult::OK ? static_cast<int>(copied) : -1;
-  remoteLogf("CATDBG copy result=%s bytes=%u", mfcatalog::copyResultName(copyResult),
-             static_cast<unsigned>(copied));
+  const int written = copyResult == mfcatalog::CopyResult::OK ? static_cast<int>(copied) : -1;
+  catalogJobLog(out, "CATDBG copy result=%s bytes=%u t=%lu", mfcatalog::copyResultName(copyResult),
+                static_cast<unsigned>(copied), static_cast<unsigned long>(millis()));
   temp.flush();
-  size_t actualLength = temp.size();
-  catalogDebug.written = written;
-  catalogDebug.actualLength = actualLength;
-  remoteLogf("CATDBG body written=%d actual=%u declared=%d", written, static_cast<unsigned>(actualLength), declaredLength);
+  const size_t actualLength = temp.size();
+  out.written = written;
+  out.actualLength = actualLength;
   temp.close();
   net.end();
 
   if (written < 0 || actualLength == 0) {
-    message = String("Tai body that bai: ") + written + ", bytes=" + actualLength;
-    remoteLogf("CATALOG BODY FAIL written=%d actual=%u declared=%d", written,
-               static_cast<unsigned>(actualLength), declaredLength);
+    snprintf(out.message, sizeof(out.message), "Tai body that bai: %s, bytes=%u",
+             mfcatalog::copyResultName(copyResult), static_cast<unsigned>(actualLength));
+    out.stage = copyResult == mfcatalog::CopyResult::CANCELLED ? "cancelled" : "fail-body";
     LittleFS.remove(tempPath);
-    return false;
+    return;
   }
 
-  catalogStage("body-saved");
+  catalogJobStage(out, "body-saved");
   File input = LittleFS.open(tempPath, "r");
-  if (!input) {
-    message = "Khong mo lai duoc catalog.tmp";
-    LittleFS.remove(tempPath);
-    return false;
-  }
+  if (!input) { LittleFS.remove(tempPath); catalogJobFail(out, "fail-temp-reopen", "Khong mo lai duoc catalog.tmp"); return; }
 
   DynamicJsonDocument filter(1024);
   filter["workers"][0]["qr"] = true;
@@ -4408,23 +4457,14 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   filter["operations"][0]["po"] = true;
   filter["operations"][0]["part"] = true;
 
-  // The filtered document is much smaller than the raw response. Use a
-  // large PSRAM document when available, otherwise a bounded HEAP document.
   const size_t jsonCapacity = (psramFound() && ESP.getFreePsram() > 128U * 1024U)
                                 ? 384U * 1024U : 96U * 1024U;
   PsramJsonDocument doc(jsonCapacity);
   if (doc.capacity() == 0) {
     input.close();
-    message = String("Khong cap phat JSON doc ") + String(static_cast<unsigned>(jsonCapacity)) +
-              "; heap=" + ESP.getFreeHeap() + "; psram=" + ESP.getFreePsram();
-    catalogStage("fail-json-alloc");
-    return false;
+    catalogJobFail(out, "fail-json-alloc", "Khong cap phat JSON doc");
+    return;
   }
-  remoteLogf("CATDBG json capacity=%u mode=%s heap=%u psram=%u",
-             static_cast<unsigned>(jsonCapacity),
-             psramFound() ? "PSRAM/FALLBACK" : "HEAP",
-             static_cast<unsigned>(ESP.getFreeHeap()),
-             static_cast<unsigned>(ESP.getFreePsram()));
 
   // Parse from one PSRAM copy of the saved body: deserializeJson() over a
   // LittleFS File reads byte-by-byte (10.4 s measured for 324,771 bytes).
@@ -4440,57 +4480,56 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
       const size_t got = input.read(reinterpret_cast<uint8_t*>(body) + bodyRead, chunk);
       if (!got) break;
       bodyRead += got;
-      feedCatalogProgressWatchdog();
+      catalogKick(in);
     }
   }
   if (body && bodyRead == actualLength) {
     body[bodyRead] = '\0';
-    remoteLogf("CATDBG parse source=PSRAM bytes=%u", static_cast<unsigned>(bodyRead));
+    catalogJobLog(out, "CATDBG parse source=PSRAM bytes=%u", static_cast<unsigned>(bodyRead));
     err = deserializeJson(doc, static_cast<const char*>(body), bodyRead,
                           DeserializationOption::Filter(filter));
   } else {
-    remoteLogf("CATDBG parse source=FILE psram_copy=%u/%u", static_cast<unsigned>(bodyRead),
-               static_cast<unsigned>(actualLength));
+    catalogJobLog(out, "CATDBG parse source=FILE psram_copy=%u/%u", static_cast<unsigned>(bodyRead),
+                  static_cast<unsigned>(actualLength));
     input.seek(0);
     err = deserializeJson(doc, input, DeserializationOption::Filter(filter));
   }
   if (body) heap_caps_free(body);
   input.close();
-  feedCatalogProgressWatchdog();
+  catalogKick(in);
   File previewFile = LittleFS.open(tempPath, "r");
-  char preview[161] = {0};
-    if (previewFile) {
-    size_t n = previewFile.readBytes(preview, sizeof(preview) - 1);
-    preview[n] = 0;
+  if (previewFile) {
+    const size_t n = previewFile.readBytes(out.preview, sizeof(out.preview) - 1);
+    out.preview[n] = 0;
     previewFile.close();
   }
-  catalogDebug.preview = preview;
   if (err) {
-    catalogDebug.parseError = err.c_str();
-    message = String("JSON ") + err.c_str() + "; bytes=" + actualLength + "; dau=" + preview;
-    remoteLogf("CATALOG PARSE FAIL actual=%u declared=%d err=%s preview=%.80s",
-               static_cast<unsigned>(actualLength), declaredLength, err.c_str(), preview);
-    catalogStage("fail-json-parse");
-    return false;
+    safeCopy(out.parseError, sizeof(out.parseError), err.c_str());
+    snprintf(out.message, sizeof(out.message), "JSON %s; bytes=%u", err.c_str(), static_cast<unsigned>(actualLength));
+    catalogJobStage(out, "fail-json-parse");
+    return;
   }
-  catalogStage("json-parsed");
+  catalogJobStage(out, "json-parsed");
+  if (catalogCancelled(in)) { catalogJobFail(out, "cancelled", "Huy cap nhat catalog"); return; }
 
   JsonArray workers = doc["workers"].as<JsonArray>();
   JsonArray operations = doc["operations"].as<JsonArray>();
-  safeCopy(offlineSnapshotRevision,sizeof(offlineSnapshotRevision),doc["revision"]|"unknown");
-  prefs.begin("mesflow",false);prefs.putString("snap_rev",offlineSnapshotRevision);prefs.end();
-  catalogDebug.workersJson = workers.size();
-  catalogDebug.operationsJson = operations.size();
-  remoteLogf("CATDBG arrays workers=%u operations=%u rootSize=%u", static_cast<unsigned>(workers.size()), static_cast<unsigned>(operations.size()), static_cast<unsigned>(doc.size()));
+  safeCopy(out.revision, sizeof(out.revision), doc["revision"] | "unknown");
+  out.workersJson = workers.size();
+  out.operationsJson = operations.size();
+  catalogJobLog(out, "CATDBG arrays workers=%u operations=%u", static_cast<unsigned>(workers.size()),
+                static_cast<unsigned>(operations.size()));
   if (workers.isNull() || operations.isNull()) {
-    message = "JSON khong co workers/operations";
-    remoteLogf("CATALOG INVALID ROOT bytes=%u", static_cast<unsigned>(actualLength));
     LittleFS.remove(tempPath);
-    return false;
+    catalogJobFail(out, "fail-invalid-root", "JSON khong co workers/operations");
+    return;
   }
 
-  workerCacheCount = 0;
-  operationCacheCount = 0;
+  CachedWorker* workerCache = out.workers;           // staged, job-owned
+  CachedOperation* operationCache = out.operations;  // staged, job-owned
+  uint16_t workerCacheCount = 0, operationCacheCount = 0;
+  const uint16_t workerCacheCapacity = in.workerCapacity;
+  const uint16_t operationCacheCapacity = in.operationCapacity;
   uint32_t epoch = currentEpoch();
   if (!epoch) epoch = 1;
 
@@ -4509,9 +4548,9 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   for (JsonObject x : operations) {
     const char* qr = x["qr"] | "";
     CachedOperation incoming{};
-    const char* station = x["station_code"] | STATION_CODE;
-    if (!station[0]) station = STATION_CODE; // Older unbound snapshot compatibility.
-    if (strcmp(station, STATION_CODE) || !mfoc::copyIdentity(incoming.station, station)) continue;
+    const char* station = x["station_code"] | in.stationCode;
+    if (!station[0]) station = in.stationCode; // Older unbound snapshot compatibility.
+    if (strcmp(station, in.stationCode) || !mfoc::copyIdentity(incoming.station, station)) continue;
     incoming.operationId = x["id"] | 0;
     if (incoming.operationId < 0) incoming.operationId = 0;
     if (!incoming.operationId) incoming.operationId = mfoc::operationId(qr);
@@ -4531,44 +4570,204 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
     if (operationCacheCount < operationCacheCapacity) operationCache[operationCacheCount++] = incoming;
   }
   for (uint16_t i = 0; i < operationCacheCount; ++i) sealObject(operationCache[i]);
+  out.workerCount = workerCacheCount;
+  out.operationCount = operationCacheCount;
+  catalogKick(in);
 
-  feedCatalogProgressWatchdog();
-  catalogStage("cache-save");
-  bool ws = saveArray(WORKER_CACHE_FILE, workerCache, workerCacheCount);
-  feedCatalogProgressWatchdog();
-  bool os = saveArray(OP_CACHE_FILE, operationCache, operationCacheCount);
-  feedCatalogProgressWatchdog();
-  workersLoaded = workerCacheCount;
-  operationsLoaded = operationCacheCount;
+  if (!workerCacheCount && !operationCacheCount) {
+    catalogJobFail(out, "fail-empty", "API tra JSON hop le nhung khong co QR");
+    return;
+  }
+
+  catalogJobStage(out, "cache-stage");
+  const bool ws = saveArray(WORKER_CACHE_STAGED_FILE, workerCache, workerCacheCount);
+  catalogKick(in);
+  const bool os = saveArray(OP_CACHE_STAGED_FILE, operationCache, operationCacheCount);
+  catalogKick(in);
+  catalogJobLog(out, "CATDBG cache staged workers=%u operations=%u ws=%d os=%d",
+                workerCacheCount, operationCacheCount, ws, os);
+  if (!ws || !os) {
+    LittleFS.remove(WORKER_CACHE_STAGED_FILE);
+    LittleFS.remove(OP_CACHE_STAGED_FILE);
+    catalogJobFail(out, "fail-cache-stage", "Tai duoc nhung luu cache that bai");
+    return;
+  }
+  out.filesStaged = true;
+  out.elapsedMs = millis() - started;
+  out.freeHeapAfter = ESP.getFreeHeap();
+  out.freePsramAfter = ESP.getFreePsram();
+  snprintf(out.message, sizeof(out.message), "OK; HTTP %d; %u bytes; %lu ms", status,
+           static_cast<unsigned>(actualLength), static_cast<unsigned long>(out.elapsedMs));
+  out.ok = true;
+  catalogJobStage(out, "staged");
+}
+
+static mfcatjob::Owner catalogJobOwner;
+static CatalogJobInput catalogJobInput;     // owned per mfcatjob::Owner state
+static CatalogJobOutput catalogJobOutput;   // owned per mfcatjob::Owner state
+static uint32_t catalogJobAppliedCount = 0, catalogJobDiscardedCount = 0;
+
+static bool catalogJobBusy() { return catalogJobOwner.busy(); }
+
+static bool prepareCatalogJob(CatalogJobInput& in, CatalogJobOutput& out, void (*kick)()) {
+  out = CatalogJobOutput();
+  if (!fsReady) { catalogJobFail(out, "fail-littlefs", "LittleFS chua san sang"); return false; }
+  if (!offlineBuffersReady && !allocateOfflineBuffers()) {
+    catalogJobFail(out, "fail-cache-buffers", "Khong cap phat duoc cache HEAP/PSRAM");
+    return false;
+  }
+  in = CatalogJobInput();
+  // Normalize SERVER_BASE so a saved URL ending in '/' does not create '//api/...'.
+  String base = String(SERVER_BASE);
+  base.trim();
+  while (base.endsWith("/")) base.remove(base.length() - 1);
+  safeCopy(in.url, sizeof(in.url), (base + "/api/kiosk/offline-snapshot").c_str());
+  safeCopy(in.stationCode, sizeof(in.stationCode), STATION_CODE);
+  safeCopy(in.deviceId, sizeof(in.deviceId), DEVICE_ID);
+  safeCopy(in.deviceUuid, sizeof(in.deviceUuid), DEVICE_UUID);
+  safeCopy(in.token, sizeof(in.token), rt.kioskToken);
+  safeCopy(in.wifiSsid, sizeof(in.wifiSsid), WIFI_SSID);
+  in.workerCapacity = workerCacheCapacity;
+  in.operationCapacity = operationCacheCapacity;
+  const bool usePsram = psramFound() && ESP.getFreePsram() > 256U * 1024U;
+  in.allocCaps = usePsram ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  in.kick = kick;
+  in.owner = &catalogJobOwner;
+  return true;
+}
+
+// loopTask only. Publishes (or discards) a finished job and releases the slot.
+static bool applyCatalogJob(CatalogJobOutput& out, String& message, uint16_t& workersLoaded,
+                            uint16_t& operationsLoaded, bool discard) {
+  catalogDebug = CatalogDebugState();
+  catalogDebug.stage = out.stage;
+  catalogDebug.url = catalogJobInput.url;
+  catalogDebug.contentType = out.contentType;
+  catalogDebug.preview = out.preview;
+  catalogDebug.parseError = out.parseError;
+  catalogDebug.httpStatus = out.httpStatus;
+  catalogDebug.declaredLength = out.declaredLength;
+  catalogDebug.written = out.written;
+  catalogDebug.actualLength = out.actualLength;
+  catalogDebug.workersJson = out.workersJson;
+  catalogDebug.operationsJson = out.operationsJson;
+  catalogDebug.elapsedMs = out.elapsedMs;
+  catalogDebug.freeHeapBefore = out.freeHeapBefore;
+  catalogDebug.freeHeapAfter = out.freeHeapAfter;
+  catalogDebug.freePsramBefore = out.freePsramBefore;
+  catalogDebug.freePsramAfter = out.freePsramAfter;
+  for (uint8_t i = 0; i < out.logCount; ++i) remoteLogf("%s", out.logs[i]);
+  workersLoaded = 0; operationsLoaded = 0;
+  const bool publish = out.ok && out.filesStaged && out.workers && out.operations && !discard;
+  if (!publish) {
+    freeCatalogJobArrays(out);
+    LittleFS.remove(WORKER_CACHE_STAGED_FILE);
+    LittleFS.remove(OP_CACHE_STAGED_FILE);
+    message = discard && out.ok ? String("Bo ket qua catalog qua han; giu cache cu") : String(out.message);
+    if (discard && out.ok) { catalogDebug.stage = "discarded-stale"; ++catalogJobDiscardedCount; }
+    remoteLogf("CATALOG KEEP-OLD-CACHE reason=%s", message.c_str());
+    return false;
+  }
+  // Files first (each rename is atomic in LittleFS), then memory: both sides
+  // hold a complete, sealed snapshot at every step.
+  // LittleFS rename replaces an existing file atomically; only if that is
+  // refused fall back to remove + rename (no power-loss gap on the normal path).
+  auto replaceFile = [](const char* staged, const char* live) {
+    if (LittleFS.rename(staged, live)) return true;
+    LittleFS.remove(live);
+    return LittleFS.rename(staged, live);
+  };
+  const bool wn = replaceFile(WORKER_CACHE_STAGED_FILE, WORKER_CACHE_FILE);
+  const bool on = replaceFile(OP_CACHE_STAGED_FILE, OP_CACHE_FILE);
+  CachedWorker* oldWorkers = workerCache;
+  CachedOperation* oldOperations = operationCache;
+  workerCache = out.workers; workerCacheCount = out.workerCount;
+  operationCache = out.operations; operationCacheCount = out.operationCount;
+  out.workers = nullptr; out.operations = nullptr;
+  if (oldWorkers) heap_caps_free(oldWorkers);
+  if (oldOperations) heap_caps_free(oldOperations);
+  safeCopy(offlineSnapshotRevision, sizeof(offlineSnapshotRevision), out.revision);
+  prefs.begin("mesflow", false); prefs.putString("snap_rev", offlineSnapshotRevision); prefs.end();
+  workersLoaded = workerCacheCount; operationsLoaded = operationCacheCount;
   catalogDebug.workersLoaded = workersLoaded;
   catalogDebug.operationsLoaded = operationsLoaded;
-  catalogDebug.elapsedMs = millis() - started;
-  catalogDebug.freeHeapAfter = ESP.getFreeHeap();
-  catalogDebug.freePsramAfter = ESP.getFreePsram();
-  // Keep raw response in debug build so it can be downloaded from Web Console.
-  remoteLogf("CATDBG cache save workers=%u operations=%u ws=%d os=%d workerFile=%u opFile=%u", workersLoaded, operationsLoaded, ws, os, static_cast<unsigned>(LittleFS.exists(WORKER_CACHE_FILE) ? LittleFS.open(WORKER_CACHE_FILE, "r").size() : 0), static_cast<unsigned>(LittleFS.exists(OP_CACHE_FILE) ? LittleFS.open(OP_CACHE_FILE, "r").size() : 0));
-
-  if (!workersLoaded && !operationsLoaded) {
-    message = "API tra JSON hop le nhung khong co QR";
-    remoteLogf("CATALOG EMPTY workers_json=%u operations_json=%u",
-               static_cast<unsigned>(workers.size()), static_cast<unsigned>(operations.size()));
-    return false;
-  }
-  if (!ws || !os) {
-    message = "Tai duoc nhung luu cache that bai";
-    return false;
-  }
-
-  message = String("OK; HTTP ") + status + "; " + actualLength + " bytes; " +
-            (millis() - started) + " ms; " + url;
-  remoteLogf("CATALOG OK workers=%u operations=%u bytes=%u ms=%lu url=%s",
-             workersLoaded, operationsLoaded, static_cast<unsigned>(actualLength),
-             static_cast<unsigned long>(millis() - started), url.c_str());
-  Serial.printf("[CATALOG] workers=%u operations=%u bytes=%u ms=%lu url=%s\n",
-                workersLoaded, operationsLoaded, static_cast<unsigned>(actualLength),
-                static_cast<unsigned long>(millis() - started), url.c_str());
-  catalogStage("success");
+  catalogDebug.stage = (wn && on) ? "success" : "success-file-rename-failed";
+  ++catalogJobAppliedCount;
+  message = String(out.message) + "; " + catalogJobInput.url;
+  remoteLogf("CATALOG OK workers=%u operations=%u bytes=%u ms=%lu files=%d/%d", workersLoaded, operationsLoaded,
+             static_cast<unsigned>(out.actualLength), static_cast<unsigned long>(out.elapsedMs), wn, on);
+  Serial.printf("[CATALOG] workers=%u operations=%u bytes=%u ms=%lu applied=background\n", workersLoaded,
+                operationsLoaded, static_cast<unsigned>(out.actualLength), static_cast<unsigned long>(out.elapsedMs));
   return true;
+}
+
+// Synchronous refresh (no-PSRAM fallback and host harnesses): same job, same
+// apply, on loopTask with progress-gated watchdog feeding.
+static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint16_t& operationsLoaded) {
+  workersLoaded = 0; operationsLoaded = 0;
+  if (!catalogJobOwner.tryBegin(millis())) { message = "Catalog dang cap nhat"; return false; }
+  bool ok = prepareCatalogJob(catalogJobInput, catalogJobOutput, feedCatalogProgressWatchdog);
+  if (ok) runCatalogJob(catalogJobInput, catalogJobOutput);
+  catalogJobOwner.finish(catalogJobOutput.ok, millis());
+  ok = applyCatalogJob(catalogJobOutput, message, workersLoaded, operationsLoaded, false);
+  catalogJobOwner.consume();
+  return ok;
+}
+
+static void catalogJobTask(void*) {
+  runCatalogJob(catalogJobInput, catalogJobOutput);
+  catalogJobOwner.finish(catalogJobOutput.ok, millis());
+  vTaskDelete(nullptr);
+}
+
+// Background refresh: loopTask only claims the slot, snapshots inputs and
+// starts the worker; scanning, LCD, heartbeat and web keep running.
+static bool startCatalogRefreshAsync(String& message) {
+  if (!psramFound()) { message = "no PSRAM: synchronous refresh only"; return false; }
+  if (otaCheckTaskRunning || otaInstallInProgress) { message = "OTA dang chay"; return false; }
+  if (!backgroundMemoryAllowed()) { message = "Thieu bo nho cho catalog"; return false; }
+  if (!catalogJobOwner.tryBegin(millis())) { message = "Catalog dang cap nhat"; return false; }
+  if (!prepareCatalogJob(catalogJobInput, catalogJobOutput, nullptr)) {
+    catalogJobOwner.finish(false, millis());
+    message = catalogJobOutput.message;
+    return true;  // FAILED result is serviced (and logged) by the loop
+  }
+  // HTTPS + ArduinoJson: same stack/core/priority as the existing OTA check task.
+  if (xTaskCreatePinnedToCore(catalogJobTask, "mesflow-catalog", 24576, nullptr, 1, nullptr, 0) != pdPASS) {
+    catalogJobFail(catalogJobOutput, "fail-task-create", "Khong tao duoc tac vu catalog");
+    catalogJobOwner.finish(false, millis());
+  }
+  message = "queued";
+  return true;
+}
+
+// loopTask, every iteration: O(1) unless a finished result is waiting.
+static void serviceCatalogJob() {
+  const mfcatjob::State state = catalogJobOwner.state();
+  if (state == mfcatjob::State::IDLE || state == mfcatjob::State::RUNNING) {
+    if (state == mfcatjob::State::RUNNING && otaInstallInProgress) catalogJobOwner.requestCancel();
+    return;
+  }
+  const uint32_t now = millis();
+  const bool discard = catalogJobOwner.readyExpired(now);
+  if (state == mfcatjob::State::READY && !discard) {
+    mfcatjob::ApplyInputs in;
+    in.uiReady = uiState == UiState::READY;
+    in.pendingTransaction = hasPendingTransaction();
+    in.scannerDispatchInProgress = scannerDispatchInProgress;
+    in.scannerFramePending = scannerFrameObservedBytes > 0;
+    in.otaInstalling = otaInstallInProgress;
+    if (!mfcatjob::applyAllowed(in)) return;
+  }
+  String message; uint16_t workers = 0, operations = 0;
+  const bool ok = applyCatalogJob(catalogJobOutput, message, workers, operations, discard);
+  catalogJobOwner.consume();
+  if (ok) {
+    lastCatalogAutoRefreshAt = now;
+    Serial.printf("[OFFLINE] snapshot revision=%s workers=%u operations=%u\n", offlineSnapshotRevision, workers, operations);
+  } else {
+    Serial.printf("[OFFLINE] snapshot refresh failed: %s\n", message.c_str());
+  }
 }
 
 static void handleCatalogDebugApi() {
@@ -4592,14 +4791,22 @@ static void handleCatalogDebugApi() {
   doc["free_heap_after"] = catalogDebug.freeHeapAfter;
   doc["free_psram_before"] = catalogDebug.freePsramBefore;
   doc["free_psram_after"] = catalogDebug.freePsramAfter;
-  doc["temp_exists"] = LittleFS.exists(CATALOG_TEMP_PATH);
-  doc["temp_size"] = LittleFS.exists(CATALOG_TEMP_PATH) ? LittleFS.open(CATALOG_TEMP_PATH, "r").size() : 0;
+  doc["job_state"] = mfcatjob::stateName(catalogJobOwner.state());
+  doc["job_bytes"] = catalogJobOwner.bytes();
+  doc["job_age_ms"] = catalogJobOwner.busy() ? millis() - catalogJobOwner.startedAt() : 0;
+  doc["job_overdue"] = catalogJobOwner.overdue(millis());
+  doc["job_starts"] = catalogJobOwner.starts();
+  doc["job_applied"] = catalogJobAppliedCount;
+  doc["job_discarded"] = catalogJobDiscardedCount;
+  doc["temp_exists"] = !catalogJobOwner.running() && LittleFS.exists(CATALOG_TEMP_PATH);
+  doc["temp_size"] = !catalogJobOwner.running() && LittleFS.exists(CATALOG_TEMP_PATH) ? LittleFS.open(CATALOG_TEMP_PATH, "r").size() : 0;
   doc["logs"] = remoteLogsText();
   String body; serializeJsonPretty(doc, body);
   provisionWeb.send(200, "application/json; charset=utf-8", body);
 }
 
 static void handleCatalogRawApi() {
+  if (catalogJobOwner.running()) { provisionWeb.send(409, "text/plain", "Catalog refresh in progress"); return; }
   if (!LittleFS.exists(CATALOG_TEMP_PATH)) { provisionWeb.send(404, "text/plain", "No catalog raw file. Run catalog refresh first."); return; }
   File f = LittleFS.open(CATALOG_TEMP_PATH, "r");
   if (!f) { provisionWeb.send(500, "text/plain", "Cannot open catalog raw file"); return; }
@@ -4608,6 +4815,15 @@ static void handleCatalogRawApi() {
 }
 
 static void handleCatalogRefreshApi() {
+  // PSRAM boards: start the background refresh and return immediately; the
+  // outcome appears in /api/device/catalog-debug (job_state, stage, logs).
+  if (psramFound()) {
+    String message; const bool queued = startCatalogRefreshAsync(message);
+    DynamicJsonDocument doc(384); doc["ok"]=queued; doc["queued"]=queued; doc["message"]=message;
+    doc["job_state"]=mfcatjob::stateName(catalogJobOwner.state());
+    String body; serializeJson(doc,body); provisionWeb.send(queued?202:409,"application/json",body);
+    return;
+  }
   String message; uint16_t workersLoaded=0, operationsLoaded=0; bool ok=refreshCatalogFromMes(message,workersLoaded,operationsLoaded);
   DynamicJsonDocument doc(512); doc["ok"]=ok; doc["message"]=message; doc["workers"]=workersLoaded; doc["operations"]=operationsLoaded; doc["source"]=String(SERVER_BASE)+"/api/demo-codes";
   String body; serializeJson(doc,body); provisionWeb.send(ok?200:502,"application/json",body);
@@ -7413,6 +7629,7 @@ static mfota::SafePoint otaSafePoint() {
   in.longTermSession = rt.hasWorker || rt.hasOperation || rt.activeSessionId > 0;
   in.force = otaForce;
   in.waitingMs = otaAvailableSince ? millis() - otaAvailableSince : 0;
+  in.catalogRefreshBusy = catalogJobBusy();
   return mfota::evaluateSafePoint(in);
 }
 
@@ -7700,6 +7917,8 @@ static void scheduleOtaCheck() {
     return;
   }
   if (otaCheckTaskRunning || !rt.bound || WiFi.status() != WL_CONNECTED || !rt.online) return;
+  // One background TLS client at a time: never overlap the catalog task.
+  if (catalogJobBusy()) return;
   if(!backgroundMemoryAllowed())return;
   if (!reserveOtaCheck()) return;
   // HTTPS + ArduinoJson parsing uses more stack than the normal UI task.
@@ -7911,7 +8130,8 @@ static bool kioskSleepBusy(bool allowQueuedTelemetry = false) {
   return uiState!=UiState::READY || hasPendingTransaction() || countPendingOfflineEvents()>0 || (!allowQueuedTelemetry && actionQueueCount()>0) ||
          rt.hasWorker || rt.hasOperation || rt.activeSessionId != 0 || openOpCount > 0 || scannerFrameLength > 0 ||
          otaInstallInProgress || otaCheckTaskRunning || otaAvailableSince || maintenanceMode || setupPortalActive ||
-         keypadTestActive || keypadCalibrationRequested || keypadCalibrationInProgress || recoveryMenuActive || enrollmentPending;
+         keypadTestActive || keypadCalibrationRequested || keypadCalibrationInProgress || recoveryMenuActive || enrollmentPending ||
+         catalogJobBusy();
 }
 static bool startKioskSleep(uint32_t seconds, bool allowQueuedTelemetry = false) {
 #if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
@@ -10353,12 +10573,15 @@ void maintainConnection() {
     const uint32_t sinceOk=millis()-lastCatalogAutoRefreshAt;
     const bool empty=workerCacheCount==0||operationCacheCount==0;
     const bool due=!lastCatalogAutoRefreshAt||sinceOk>=6UL*60UL*60UL*1000UL||(empty&&sinceOk>=CATALOG_EMPTY_RETRY_MS);
-    if(due&&(!lastCatalogAutoAttemptAt||millis()-lastCatalogAutoAttemptAt>=CATALOG_FAIL_RETRY_MS)&&
+    if(due&&!catalogJobBusy()&&(!lastCatalogAutoAttemptAt||millis()-lastCatalogAutoAttemptAt>=CATALOG_FAIL_RETRY_MS)&&
        scannerFrameLength==0&&ScannerSerial.available()==0&&(!lastUserActionAt||millis()-lastUserActionAt>=10000UL)){
       if (!tryStartBackgroundWork(mfbackground::Work::CATALOG)) return;
       BackgroundWorkTiming timing;
       lastCatalogAutoAttemptAt=millis();String message;uint16_t workers=0,operations=0;
-      if(refreshCatalogFromMes(message,workers,operations)){lastCatalogAutoRefreshAt=millis();Serial.printf("[OFFLINE] snapshot revision=%s workers=%u operations=%u\n",offlineSnapshotRevision,workers,operations);}
+      // PSRAM boards refresh on the background catalog task (#50); the result is
+      // applied by serviceCatalogJob() at the next idle loop point.
+      if(startCatalogRefreshAsync(message)){Serial.printf("[OFFLINE] snapshot refresh %s\n",message.c_str());}
+      else if(!psramFound()&&refreshCatalogFromMes(message,workers,operations)){lastCatalogAutoRefreshAt=millis();Serial.printf("[OFFLINE] snapshot revision=%s workers=%u operations=%u\n",offlineSnapshotRevision,workers,operations);}
       else Serial.printf("[OFFLINE] snapshot refresh failed: %s\n",message.c_str());
     }
   }
@@ -10673,6 +10896,7 @@ void loop() {
   lastLoopAliveAt = loopNow;
   if(mainTaskWdtReady)esp_task_wdt_reset();
   serviceScannerAbCapture(); // timeout/abort/drain before every mode early return
+  serviceCatalogJob();       // O(1) unless a background catalog result is waiting
   serviceLastScanDisplay();
   clearAbnormalBootStreakAfterStableHealth();
 

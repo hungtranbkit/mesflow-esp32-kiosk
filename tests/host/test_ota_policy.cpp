@@ -63,6 +63,13 @@ static void safePoint() {
   CHECK(evaluateSafePoint(s) == SafePoint::SAFE);  // forced: does not wait forever
   s.force = false;
   CHECK(evaluateSafePoint(s) == SafePoint::WAIT_SESSION);
+  { SafePointInputs c = s; c.longTermSession = false; c.force = true;
+    c.catalogRefreshBusy = true;                        // #50: even forced installs wait
+    CHECK(evaluateSafePoint(c) == SafePoint::WAIT_CATALOG);
+    CHECK(std::string(safePointReason(SafePoint::WAIT_CATALOG)) == "WAITING_CATALOG_REFRESH");
+    c.catalogRefreshBusy = false; CHECK(evaluateSafePoint(c) == SafePoint::SAFE);
+    c.pendingTransaction = true; c.catalogRefreshBusy = true;   // transactions still report first
+    CHECK(evaluateSafePoint(c) == SafePoint::WAIT_TRANSACTION); }
   s = base(); s.pendingTransaction = true;         // START/FINISH not ACKed: never interrupt
   CHECK(evaluateSafePoint(s) == SafePoint::WAIT_TRANSACTION);
   s.waitingMs = BLOCKED_TRANSACTION_AFTER_MS;

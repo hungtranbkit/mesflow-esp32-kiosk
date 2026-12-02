@@ -38,6 +38,8 @@ bool safeDegradedMode=false, memoryAllowed=true;
 int scannerFrameLength=0;
 uint32_t lastUserActionAt=0;
 bool backgroundMemoryAllowed() { return memoryAllowed; }
+bool catalogBusy=false;
+bool catalogJobBusy() { return catalogBusy; }  // #50 background catalog job
 std::string agent="https://agent.example";
 const char* otaAgentBase() { return agent.c_str(); }
 const char MESFLOW_ROOT_CA_PEM[]="test-ca";
@@ -105,6 +107,9 @@ void reset() {
 }
 int main() {
   assert(OTA_CHECK_INTERVAL_MS==12000 && OTA_RETRY_INTERVAL_MS==25000);
+  // #50: never start a second background TLS client while the catalog job runs.
+  { reset(); catalogBusy=true; scheduleOtaCheck(); assert(taskCreates==0 && !otaSleepGate.ota);
+    catalogBusy=false; scheduleOtaCheck(); assert(taskCreates==1); }
   // Reconnect consumes the edge while a reservation is held, without touching
   // an in-flight result or its successful/retry cadence after completion.
   for (bool success : {false,true}) {

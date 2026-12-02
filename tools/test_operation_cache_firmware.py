@@ -51,7 +51,7 @@ class OperationCacheFirmware(unittest.TestCase):
             subprocess.run(command, check=True)
 
     def test_snapshot_and_lookup_keep_canonical_fields(self):
-        snapshot = between("static bool refreshCatalogFromMes(", "static void handleCatalogDebugApi()")
+        snapshot = between("static void runCatalogJob(", "static mfcatjob::Owner catalogJobOwner;")
         # Retaining the fields in the actual ArduinoJson filter is essential:
         # otherwise host resolver tests could pass while firmware discards IDs.
         for key in ("id", "qr", "code", "station_code"):
