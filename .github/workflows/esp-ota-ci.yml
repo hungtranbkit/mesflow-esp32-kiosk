@@ -59,6 +59,8 @@ jobs:
           /tmp/test_background_turn_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_last_scan_policy.cpp -o /tmp/test_last_scan_policy
           /tmp/test_last_scan_policy
+          g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_last_scan_render_cache.cpp -o /tmp/test_last_scan_render_cache
+          /tmp/test_last_scan_render_cache
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_last_scan_runtime_regressions.cpp -o /tmp/test_last_scan_runtime_regressions
           /tmp/test_last_scan_runtime_regressions
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_rest_policy.cpp -o /tmp/test_scanner_rest_policy

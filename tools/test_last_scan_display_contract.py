@@ -116,6 +116,23 @@ def test_ready_scan_detail_refreshes_on_frame_result_and_privacy_age():
     assert "lastScan.result = mfls::Result::UNKNOWN;\n    refreshLastScanDisplay();" in dispatch
     assert "const bool acceptedFormat = employee || operation;" in dispatch
     assert "summary.preview" in function_body("static void drawLastScanReadyDetail()")
+    header_paint = function_body("static void drawLastScanHeaderRow()")
+    ready_paint = function_body("static void drawLastScanReadyDetail()")
+    assert header_paint.index("paintHeader(row, color") < header_paint.index("tft.fillRect")
+    assert ready_paint.index("paintRestNotice(restNotice, restColor") < ready_paint.index("tft.fillRect")
+    assert ready_paint.index("paintReadyDetail(line, color") < ready_paint.rindex("tft.fillRect")
+    assert "privacyJustExpired" in service
+    assert "lastScanHeaderSecond" not in SOURCE
+
+
+def test_full_redraw_and_owner_change_invalidate_cached_scan_regions():
+    ready = function_body("void drawReady(uint8_t frame)")
+    header = function_body("void drawIndustrialHeader(uint16_t statusColor = C_OK)")
+    cache = (ROOT / "esp/mesflow_last_scan_display_cache.h").read_text()
+    assert "lastScanRenderCache.invalidate();" in ready
+    assert "lastScanRenderCache.invalidateHeader();" in header
+    assert "setScreenOwner(ownsScreen)" in function_body("static void serviceLastScanDisplay()")
+    assert "invalidate();" in cache
 
 
 def test_layout_reserves_last_scan_row_before_all_screen_content():
@@ -145,7 +162,8 @@ def test_scan_diagnostics_do_not_own_overlay_screens_or_sleep_activity():
     assert "rest-window frames update Last Scan only" in SOURCE
     assert "lastInputAtMs = millis();" in handler
     assert loop.index("serviceLastScanDisplay();") < loop.index("if (keypadTestActive)")
-    assert "lastScanDisplayOwnsScreen() && second != lastScanHeaderSecond" in function_body("static void serviceLastScanDisplay()")
+    assert "lastScanRenderCache.setScreenOwner(ownsScreen)" in function_body("static void serviceLastScanDisplay()")
+    assert "millis() / 1000UL" not in function_body("static void serviceLastScanDisplay()")
 
 
 def test_three_review_fixes_are_wired_to_the_production_call_paths():

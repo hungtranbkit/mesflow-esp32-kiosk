@@ -19,6 +19,7 @@ PREFIX = r"""
 #include <vector>
 #include "mesflow_device_identity.h"
 #include "mesflow_header_layout.h"
+#include "mesflow_last_scan_display_cache.h"
 enum class JsonKind { INTEGER, DECIMAL, BOOLEAN, STRING, NIL };
 struct JsonVariantConst {
   JsonKind kind;
@@ -66,6 +67,7 @@ char SERVER_BASE[192] = "https://mesflow.net:443";
 mfidentity::DisplayChanges identityDisplayChanges;
 constexpr int C_OK = 1, C_BG = 0, C_TEXT = 2, C_MUTED = 3, C_PANEL_2 = 4, C_INFO = 5;
 constexpr auto HEADER_LAYOUT = mflcd::headerLayout240x320();
+static mflcd::LastScanRenderCache lastScanRenderCache;
 constexpr int SW = 240, HEADER_H = 36, FONT_SECTION = 16, FONT_HEADER = 12;
 enum class TextAlign { LEFT };
 struct Tft {
