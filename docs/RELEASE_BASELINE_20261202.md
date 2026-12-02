@@ -66,10 +66,14 @@ Deployed by the Dell hardware/device-release lane; this lane did not run the OTA
 | Immediate rollback | `esp-kiosk-5.6.17+20261128.0007.geaa90418e2` (ZIP `c6fd50912e0ebf98b2b07618f985e43fc059e9240178054fa3181957e96287d3`) |
 | Owner post-OTA | boot 63, `SW`, READY, HB 200. USB A/B with no reader: print gaps 0–13 ms (were 2,000 ms). Catalog OK: body download 17–45 s (fed) plus about 12 s compute. |
 | Independent health (read-only, during reboot series) | build `20261128.0007.g6724e1e357`, boot 64, uptime 64 s, `SW`, streak 0, safe mode off, READY, HB 200, offline queue 0, telemetry queue 1, no pending transaction |
+| Reboot series (owner) | 3 cycles on `g6724e1e357`: READY in 7 / 50 / 7 s; loop gaps 39.5 / 31.5 / 29.2 s (fed, no non-SW reset) |
+| **Rollback rehearsal (owner) — PASS** | rollback batch `00c0e696-23b5-4b9f-b55a-653a262ecbe9` → `geaa90418e2` (boot 67, `SW`, HB 200). The preview gate then correctly refused the forward with `OTA_IN_PROGRESS` until the agent closed that batch. Forward batch `c552e3f3-7fe6-4e4c-ae0f-155306e2d546` → `g6724e1e357` (boot 68, `SW`, HB 200, streak 0). |
+| Independent health after forward (read-only) | build `20261128.0007.g6724e1e357`, boot 68, `SW`, streak 0, safe mode off, READY, HB 200, offline queue 0, telemetry queue 1 |
+| 24 h soak | restarted 21:27:40 ICT on `g6724e1e357`; logs a catalog stage-gap upper bound (worst unfed window) every 15 min, separately from the loop gap |
 
 The first 24 h soak on `geaa90418e2` is superseded after 45 samples with no non-SW reset. The 24 h soak restarts on this build after the 3-cycle reboot series. **Not yet the accepted baseline.**
 
-Watch item: `main_loop_gap_max_ms` was **39,481 ms at 64 s uptime** (likely the boot catalog refresh: up to 45 s of fed body download). The WDT is fed on progress, so this is not a reset by itself. But `loop()` (scanner, UI, heartbeat) was unavailable for about 40 s after boot, and the gap metric now sits at the WDT period. The soak receipt should report the worst *unfed* window separately from the loop gap. Moving the catalog download off `loop()` is the structural follow-up.
+Watch item: `main_loop_gap_max_ms` was **39,481 ms at 64 s uptime** (likely the boot catalog refresh: up to 45 s of fed body download). The WDT is fed on progress, so this is not a reset by itself. But `loop()` (scanner, UI, heartbeat) was unavailable for about 40 s after boot, and the gap metric now sits at the WDT period. The soak receipt should report the worst *unfed* window separately from the loop gap. The structural follow-up is tracked in #50 (options: a download task, deferring the boot refresh, or server-side station filtering).
 
 ## 3. Rollback chain (all preserved, none used by this lane)
 
@@ -81,7 +85,7 @@ Watch item: `main_loop_gap_max_ms` was **39,481 ms at 64 s uptime** (likely the 
 | Historical UTF-8 canary 5.6.6 | `20261130.0001.g49160ee12f.utf8` | app `0d95021dc53071ac9bc239c814024f5cc1de1bd6a97da8e5908cc02dee5009d4` — receipt-backed patched image only, no reproducible source tree (see #28 comment 2026-12-02T08:32Z) |
 
 OTA writes only the inactive dual slot; NVS, LittleFS, identity and queues are
-preserved. A controlled rollback drill is still **not** done (#36).
+preserved. Controlled OTA rollback/forward rehearsal PASSED on 2026-12-02 (owner, batches `00c0e696…` → `geaa90418e2` and `c552e3f3…` → `g6724e1e357`, see §2b). The full-flash backup path has not been exercised.
 
 ## 4. PR / branch reconciliation
 
@@ -133,6 +137,6 @@ credential owner.
 
 #31 LCD physical scan UI, #33 repeat/negative employee scan, #34 physical legacy
 Unicode OP01/OP02 + OPID scan, #35 START/FINISH exactly-once online/offline,
-#36 controlled rollback/reconnect + 24 h soak, #46 WDT fix deploy, mesflow#51
+#36 reconnect test + 24 h soak (OTA rollback rehearsal passed, §2b), #46 WDT fix deploy, mesflow#51
 unattended USB provisioning, Mac commits publication. Each needs the hardware
 owner and, for scans, the person at the kiosk.
