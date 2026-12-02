@@ -88,6 +88,7 @@ The JSON memory behaviour on the device therefore differs from what the source a
    - **(c)** align `~/Arduino/libraries` with the CI pins and rebuild. This affects every lane on Dell, so it needs owner approval.
 
    QA recommends **(b) for this DEV step**, because it changes one variable at a time against a soaked rollback partner. In parallel, open an issue to make the deployed and CI library sets identical before any production release.
+   **Decision (hardware lane, 2026-12-03 ~07:30): (b).** The DEV step deploys the local app `31b2dc6a…eb2a` (1,519,488 B), recorded as a known deviation in the lane's `KNOWN_GOOD.md`. `acceptance_post51.py` now pins the app sha256 reported by the agent's upload: `31b2dc6a…` for deploy and `549fe1fd…` for rollback. A mismatch stops before the forced install. Library alignment is tracked in #54/#55; `~/Arduino/libraries` is unchanged and that is the owner's call. #52's local build `g48a9096a39` also uses ArduinoJson 7.
 3. Builds are not byte-reproducible anyway: `__DATE__` and the build-host paths are embedded. Identify every binary by its **app sha256**, never only by `build_id`.
 
 ## 2. Sequence after the soak
