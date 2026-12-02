@@ -41,6 +41,10 @@
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_scanner_uart_policy.h"
+#include "mesflow_scanner_ab.h"
+#ifndef MESFLOW_SCANNER_AB_DIAGNOSTIC
+#define MESFLOW_SCANNER_AB_DIAGNOSTIC 0
+#endif
 #include "mesflow_wifi_failover_policy.h"
 #include "mesflow_kiosk_sleep_policy.h"
 #include "mesflow_sleep_ota_gate.h"
@@ -282,6 +286,10 @@ static portMUX_TYPE scannerUartMux = portMUX_INITIALIZER_UNLOCKED;
 static void observeScannerUartErrors();
 static bool scannerBaudChangeAllowed();
 static void clearScannerFrame();
+static bool serviceScannerAbCapture();
+static mfscanab::Capture scannerAbCapture;
+static bool scannerAbDraining = false;
+static uint32_t scannerAbDrainAt = 0;
 
 static void onScannerReceiveError(hardwareSerial_error_t error) {
   mfuart::Error kind;
@@ -8015,6 +8023,106 @@ static bool scannerProbeProfileSupported() {
          strcmp(HW_PROFILE, "es3c28p-n16r8-m910-hugeapp-serial") == 0;
 }
 
+static inline bool scannerAbTelemetryIdle() {
+  // Metadata only: no payload/line reads, queue rewrites or unbounded counting.
+  if (!fsReady || !actionQueueHealthy || LittleFS.exists(ACTION_QUEUE_BAK_PATH) ||
+      LittleFS.exists(ACTION_QUEUE_TMP_PATH)) return false;
+  if (!LittleFS.exists(ACTION_QUEUE_PATH)) return true;
+  File f=LittleFS.open(ACTION_QUEUE_PATH,"r");
+  if (!f) return false;
+  const bool empty=f.size()==0;
+  f.close();
+  return empty;
+}
+
+static bool scannerAbEligible(bool requireEmpty) {
+#if MESFLOW_SCANNER_AB_DIAGNOSTIC && MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  const bool dev = strcmp(SERVER_BASE,"https://dev.mesflow.net")==0 ||
+                   strcmp(SERVER_BASE,"https://dev.mesflow.net/")==0 ||
+                   strcmp(SERVER_BASE,"http://dev.mesflow.net")==0 ||
+                   strcmp(SERVER_BASE,"http://dev.mesflow.net/")==0;
+  return dev && scannerProbeProfileSupported() && maintenanceMode &&
+      uiState==UiState::READY && !enrollmentPending && !setupPortalActive &&
+      !safeDegradedMode && !scannerSuppressed && !scannerRestBoundaryDiscarding &&
+      !keypadTestActive && !keypadCalibrationRequested && !keypadCalibrationInProgress &&
+      !recoveryMenuActive && !hasPendingTransaction() && !rt.hasWorker && !rt.hasOperation &&
+      rt.activeSessionId==0 && openOpCount==0 && offlineJournalHealthy &&
+      pendingOfflineCountCacheValid && pendingOfflineCountCache==0 &&
+      !otaInstallInProgress && !otaCheckTaskRunning && !otaAvailableSince &&
+      !pendingWebCommandReady && !deferredFinishReset && scannerAbTelemetryIdle() &&
+      !scannerDispatchInProgress && !scannerAbDraining &&
+      (!requireEmpty || (scannerFrameObservedBytes==0 && ScannerSerial.available()==0));
+#else
+  (void)requireEmpty;
+  return false;
+#endif
+}
+
+static void printScannerAbReport() {
+  const auto& r=scannerAbCapture.report();
+  Serial.printf("[SCANNER AB] reference=%s active=%u draining=%u status=%u bytes=%u high=%u bom=%u "
+                "quiet_frames=%u quiet_prefix=%u quiet_kind=%u quiet_norm=%u quiet_overflow=%u "
+                "current_frames=%u current_prefix=%u current_kind=%u current_norm=%u current_overflow=%u\n",
+      mfscanab::REFERENCE,unsigned(scannerAbCapture.active()),unsigned(scannerAbDraining),unsigned(r.status),unsigned(r.bytes),
+      unsigned(r.highBytes),unsigned(r.bom),unsigned(r.quiet.frames),unsigned(r.quiet.recognized),
+      unsigned(r.quiet.kinds),unsigned(r.quiet.normalizedBytes),unsigned(r.quiet.overflows),
+      unsigned(r.current.frames),unsigned(r.current.recognized),unsigned(r.current.kinds),
+      unsigned(r.current.normalizedBytes),unsigned(r.current.overflows));
+}
+
+static void quarantineScannerAbTail() {
+  clearScannerFrame();
+  memset(scannerFrame,0,sizeof(scannerFrame));
+  scannerAbDraining=true;
+  scannerAbDrainAt=millis();
+}
+
+static bool serviceScannerAbCapture() {
+  if (!scannerAbCapture.active()) scannerAbCapture.tick(millis(),false,true);
+  if (scannerAbDraining) {
+    // Scalar-only tail quarantine, also serviced inside maintenance. Never use
+    // the normal rest buffer/Last Scan path, even after timeout or manual clear.
+    for (unsigned i=0;i<128 && ScannerSerial.available()>0;++i) {
+      if (ScannerSerial.read()>=0) scannerAbDrainAt=millis();
+    }
+    if (ScannerSerial.available()==0 && uint32_t(millis()-scannerAbDrainAt)>=50)
+      scannerAbDraining=false;
+    return true;
+  }
+  if (!scannerAbCapture.active()) return false;
+  updateScannerRest();
+  scannerAbCapture.tick(millis(),scannerAbEligible(false),ScannerSerial.available()==0);
+  // One bounded foreground slice; no callbacks, network, NVS or business calls.
+  for (unsigned i=0;i<128 && scannerAbCapture.active() && ScannerSerial.available()>0;++i) {
+    const int raw=ScannerSerial.read();
+    if (raw>=0) scannerAbCapture.byte(static_cast<uint8_t>(raw),millis());
+  }
+  scannerAbCapture.tick(millis(),scannerAbEligible(false),ScannerSerial.available()==0);
+  if (!scannerAbCapture.active()) {
+    quarantineScannerAbTail(); // expiry/abort cannot leak a queued suffix
+    printScannerAbReport();
+  }
+  return true; // consumed this turn even when it completed/aborted
+}
+
+// Called ONLY by the physical USB CDC router, never remote/virtual scan input.
+static void handleScannerAbCommand(const String& cmd) {
+  if (cmd=="scanner-ab status") { printScannerAbReport(); return; }
+  if (cmd=="scanner-ab clear") {
+    if (scannerAbCapture.active()) quarantineScannerAbTail();
+    scannerAbCapture.clear(); printScannerAbReport(); return;
+  }
+  if (cmd=="scanner-ab arm confirm") {
+    updateScannerRest();
+    const bool armed=scannerAbCapture.arm(millis(),scannerAbEligible(true));
+    if (armed) memset(scannerFrame,0,sizeof(scannerFrame));
+    Serial.printf("[SCANNER AB] armed=%u capture_only=1 timeout_ms=30000 reference=%s\n",
+                  unsigned(armed),mfscanab::REFERENCE);
+    return;
+  }
+  Serial.printf("[SCANNER AB] use arm confirm, status, or clear (USB DEV diagnostic only)\n");
+}
+
 static void runScannerProbe() {
 #if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
   Serial.println("[SCANNER PROBE] DISABLED: compile-only profile has no verified scanner/UART pin map.");
@@ -8563,6 +8671,10 @@ static void handleUsbConsoleLine(String line) {
   String cmd = line;
   cmd.toLowerCase();
   if (cmd == "usb-provision-hello") { handleUsbProvisionHello(); return; }
+  if (cmd == "scanner-ab" || cmd.startsWith("scanner-ab ")) {
+    handleScannerAbCommand(cmd);
+    return;
+  }
   if (maintenanceMode) {
     if (!mfmt::allowedDuringMaintenance(cmd.c_str())) {
       Serial.println("[MAINT] USB command is not allowed in maintenance mode.");
@@ -8821,6 +8933,7 @@ void dispatchScannerFrame(const char* reason) {
 
 void readScannerCommands() {
   updateScannerRest();
+  if (serviceScannerAbCapture()) return;
   observeScannerUartErrors();
   while (ScannerSerial.available() > 0) {
     const int raw = ScannerSerial.read();
@@ -10436,6 +10549,7 @@ void loop() {
   if(lastLoopAliveAt){const uint32_t gap=loopNow-lastLoopAliveAt;if(gap>maxMainLoopGapMs)maxMainLoopGapMs=gap;}
   lastLoopAliveAt = loopNow;
   if(mainTaskWdtReady)esp_task_wdt_reset();
+  serviceScannerAbCapture(); // timeout/abort/drain before every mode early return
   serviceLastScanDisplay();
   clearAbnormalBootStreakAfterStableHealth();
 

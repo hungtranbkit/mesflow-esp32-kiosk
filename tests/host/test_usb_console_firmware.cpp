@@ -27,6 +27,8 @@ unsigned consoleCalls = 0, businessCalls = 0, helloCalls = 0;
 unsigned lastMaintenanceActivityAt = 0, lastInputAtMs = 0;
 std::string businessInput;
 unsigned millis() { return 123; }
+unsigned scannerAbCalls=0;
+void handleScannerAbCommand(const String&) { ++scannerAbCalls; }
 void handleUsbProvisionHello() { ++helloCalls; }
 void handleUsbProvisionProof(String) {}
 void handleUsbProvisionCommit(String) {}
@@ -66,6 +68,8 @@ int main() {
   assert(consoleCalls == 0 && businessCalls == 0);
 
   maintenanceMode = true;
+  handleUsbConsoleLine("scanner-ab arm confirm");
+  assert(scannerAbCalls==1 && businessCalls==0 && consoleCalls==0);
   const unsigned previousStarts = starts;
   handleUsbConsoleLine("keypad-test confirm");
   handleUsbConsoleLine("WF|OPID|3730");
