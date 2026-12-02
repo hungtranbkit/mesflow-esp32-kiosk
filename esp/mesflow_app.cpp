@@ -187,6 +187,16 @@ static const esp_partition_t* inactiveOtaPartition() {
   return next;
 }
 
+// The only console flush: keeps handoff markers intact on HWCDC (see
+// mfconsole::flushBounded) and is a plain flush elsewhere.
+static void consoleFlushForHandoff() {
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  mfconsole::flushBounded(Serial);
+#else
+  Serial.flush();
+#endif
+}
+
 // Arduino marks every boot valid unless this returns true. Returning true
 // keeps a freshly OTA'd image in PENDING_VERIFY until otaLocalSelfCheck()
 // passes, so a crashing image is rolled back by the bootloader instead of
@@ -3158,7 +3168,7 @@ static bool handleUsbProvisionConfig(const String& encoded) {
   copyConfigValue(WIFI_SSID,sizeof(WIFI_SSID),ssid); copyConfigValue(WIFI_PASSWORD,sizeof(WIFI_PASSWORD),password);
   copyConfigValue(SERVER_BASE,sizeof(SERVER_BASE),server); copyConfigValue(STATION_CODE,sizeof(STATION_CODE),station);
   copyConfigValue(DEVICE_ID,sizeof(DEVICE_ID),desiredId);
-  Serial.println("USB_CONFIG_APPLIED"); Serial.flush(); delay(400); ESP.restart();
+  Serial.println("USB_CONFIG_APPLIED"); consoleFlushForHandoff(); delay(400); ESP.restart();
   return true;
 }
 
@@ -7889,7 +7899,7 @@ static bool startKioskSleep(uint32_t seconds, bool allowQueuedTelemetry = false)
   const esp_err_t e=esp_sleep_enable_timer_wakeup(uint64_t(seconds)*1000000ULL);
   if (e!=ESP_OK) { portENTER_CRITICAL(&otaSleepMux); otaSleepGate.endSleep(); portEXIT_CRITICAL(&otaSleepMux); Serial.printf("[KIOSK SLEEP] TIMER ERROR %d\n",int(e)); return false; }
   Serial.printf("[KIOSK SLEEP] START seconds=%lu scanner_power=UNCHANGED\n",(unsigned long)seconds);
-  Serial.flush(); digitalWrite(TFT_BL, LOW); delay(100); esp_deep_sleep_start();
+  consoleFlushForHandoff(); digitalWrite(TFT_BL, LOW); delay(100); esp_deep_sleep_start();
   digitalWrite(TFT_BL, HIGH); portENTER_CRITICAL(&otaSleepMux); otaSleepGate.endSleep(); portEXIT_CRITICAL(&otaSleepMux); Serial.println("[KIOSK SLEEP] ERROR RETURNED"); return false;
 #endif
 }
@@ -8079,7 +8089,7 @@ static void consoleFactoryReset() {
   }
   forceSetupOnNextBoot();
   Serial.println("[CONSOLE] Factory reset OK. Reboot vao Setup Portal...");
-  Serial.flush();
+  consoleFlushForHandoff();
   delay(1000);
   ESP.restart();
 }
@@ -8336,7 +8346,7 @@ static bool handleConsoleCommand(String line) {
     return true;
   }
   if (cmd == "restart" || cmd == "reboot") {
-    Serial.println("[CONSOLE] Reboot..."); Serial.flush(); delay(300); ESP.restart(); return true;
+    Serial.println("[CONSOLE] Reboot..."); consoleFlushForHandoff(); delay(300); ESP.restart(); return true;
   }
   if (cmd == "clear-token" || cmd == "token-reset") { consoleClearToken(); return true; }
   if (cmd == "clear-config" || cmd == "reset-config") { consoleClearConfig(); return true; }

@@ -37,4 +37,20 @@ void beginBoundedConsole(Console& console, unsigned long baud) {
   console.setTxTimeoutMs(kTxTimeoutMs);
 }
 
+// HWCDC::flush() waits up to `tx_timeout_ms` no-progress milliseconds and, on
+// expiry, marks the port disconnected and DROPS the queued TX bytes
+// (HWCDC.cpp 3.3.11 flush(): `tries = tx_timeout_ms`). With the 1 ms write
+// bound that would truncate handoff markers such as USB_CONFIG_APPLIED before
+// a restart even with a live reader, so a flush temporarily restores the
+// core's 100 ms budget and then re-applies the write bound.
+constexpr uint32_t kFlushTimeoutMs = kCoreDefaultTxTimeoutMs;
+static_assert(kFlushTimeoutMs >= 100, "flush must keep the core's no-progress budget");
+
+template <class Console>
+void flushBounded(Console& console) {
+  console.setTxTimeoutMs(kFlushTimeoutMs);
+  console.flush();
+  console.setTxTimeoutMs(kTxTimeoutMs);
+}
+
 }  // namespace mfconsole

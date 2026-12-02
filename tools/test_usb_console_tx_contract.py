@@ -30,3 +30,15 @@ def test_policy_order_and_bounds():
 def test_no_other_console_timeout_overrides():
     assert APP.count("setTxTimeoutMs(") == 0  # only via the policy helper
     assert APP.count("beginBoundedConsole(") == 1
+
+
+def test_console_flush_is_only_the_bounded_handoff_helper():
+    helper_start = APP.index("static void consoleFlushForHandoff() {")
+    helper = APP[helper_start:APP.index("\n}\n", helper_start)]
+    assert "mfconsole::flushBounded(Serial);" in helper
+    outside = APP[:helper_start] + APP[helper_start + len(helper):]
+    assert "Serial.flush()" not in outside
+    marker = APP.index('Serial.println("USB_CONFIG_APPLIED");')
+    assert APP.index("consoleFlushForHandoff();", marker) < APP.index("ESP.restart();", marker)
+    flush = POLICY[POLICY.index("void flushBounded"):]
+    assert flush.index("setTxTimeoutMs(kFlushTimeoutMs)") < flush.index("flush()") < flush.index("setTxTimeoutMs(kTxTimeoutMs)")
