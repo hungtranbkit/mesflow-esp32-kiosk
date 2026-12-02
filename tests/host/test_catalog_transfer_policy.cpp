@@ -127,7 +127,7 @@ int main() {
     assert(x.r == CopyResult::WRITE_FAIL && x.written == 2000); }
 
   // 10. Request bounds encoded in the header fit one WDT period.
-  static_assert(kConnectTimeoutMs + kHeaderTimeoutMs < kWatchdogTimeoutMs, "bounds");
+  static_assert(kConnectTimeoutMs + kTlsHandshakeMaxMs + kHeaderTimeoutMs < kWatchdogTimeoutMs, "bounds");
   assert(std::strcmp(copyResultName(CopyResult::STALLED), "STALLED") == 0);
 
   std::puts("catalog transfer policy: all tests passed");

@@ -23,11 +23,14 @@ constexpr size_t kMaxBodyBytes = 1536U * 1024U;   // LittleFS is 1.5 MB in total
 
 // Catalog request bounds: connect + response-header wait must complete within
 // one watchdog period, because HTTPClient::GET() cannot feed the watchdog.
-constexpr uint16_t kConnectTimeoutMs = 15000;
-constexpr uint16_t kHeaderTimeoutMs = 20000;
+// mfdns::configureVerifiedTls() caps the TLS handshake at 10 s.
+constexpr uint16_t kConnectTimeoutMs = 10000;
+constexpr uint32_t kTlsHandshakeMaxMs = 10000;
+constexpr uint16_t kHeaderTimeoutMs = 15000;
+constexpr size_t kCopyBufferBytes = 2048;  // heap, never the 8 KiB loopTask stack
 static_assert(kIdleStallMs < kWatchdogTimeoutMs, "a stalled body must abort before the WDT fires");
-static_assert(uint32_t(kConnectTimeoutMs) + kHeaderTimeoutMs < kWatchdogTimeoutMs,
-              "GET() is unfeedable: connect + header wait must fit inside one WDT period");
+static_assert(uint32_t(kConnectTimeoutMs) + kTlsHandshakeMaxMs + kHeaderTimeoutMs < kWatchdogTimeoutMs,
+              "GET() is unfeedable: connect + TLS handshake + header wait must fit inside one WDT period");
 
 enum class CopyResult : uint8_t { OK, STALLED, DEADLINE, OVERSIZE, SHORT, READ_FAIL, WRITE_FAIL };
 

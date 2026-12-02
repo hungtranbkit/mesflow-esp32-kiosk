@@ -29,7 +29,8 @@ def test_catalog_request_bounds_fit_one_watchdog_period():
     body = _refresh_body()
     assert "mfcatalog::kConnectTimeoutMs, mfcatalog::kHeaderTimeoutMs" in body
     assert "net.begin(url, 15000, 35000" not in body
-    assert "kConnectTimeoutMs) + kHeaderTimeoutMs < kWatchdogTimeoutMs" in POLICY
+    assert "kConnectTimeoutMs) + kTlsHandshakeMaxMs + kHeaderTimeoutMs < kWatchdogTimeoutMs" in POLICY
+    assert "kTlsHandshakeMaxMs = 10000" in POLICY
     assert "kIdleStallMs < kWatchdogTimeoutMs" in POLICY
 
 
@@ -54,3 +55,14 @@ def test_watchdog_feed_is_progress_gated_and_not_blanket():
     # The copy loop only kicks after a successful write.
     loop = POLICY[POLICY.index("const int got = src.read("):POLICY.index("if (!src.connected())")]
     assert loop.index("written += n;") < loop.index("kick();")
+
+
+def test_catalog_copy_scratch_is_checked_heap_not_loop_stack():
+    body = _refresh_body()
+    assert "uint8_t copyBuffer[" not in body
+    get = body.index("int status = http.GET();")
+    alloc = body.index("heap_caps_malloc(mfcatalog::kCopyBufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)")
+    check = body.index("if (!copyBuffer) {", alloc)
+    copy = body.index("mfcatalog::copyBody(", alloc)
+    free = body.index("heap_caps_free(copyBuffer);", copy)
+    assert get < alloc < check < copy < free

@@ -4339,12 +4339,24 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   // HTTPClient::writeToStream(), which blocked the loop for the whole body.
   CatalogHttpSource source{http.getStreamPtr(), &http};
   CatalogFileSink sink{&temp};
-  uint8_t copyBuffer[2048];
+  // Checked internal-heap scratch, allocated after GET/TLS so it never adds to
+  // the loopTask stack during certificate verification.
+  uint8_t* copyBuffer = static_cast<uint8_t*>(
+      heap_caps_malloc(mfcatalog::kCopyBufferBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (!copyBuffer) {
+    temp.close();
+    net.end();
+    LittleFS.remove(tempPath);
+    message = "Khong cap phat duoc bo dem tai catalog";
+    catalogStage("fail-copy-buffer");
+    return false;
+  }
   size_t copied = 0;
   const mfcatalog::CopyResult copyResult = mfcatalog::copyBody(
       source, sink, static_cast<long>(declaredLength), mfcatalog::CopyLimits{},
       []() { return static_cast<uint32_t>(millis()); }, feedCatalogProgressWatchdog,
-      []() { delay(1); }, copyBuffer, sizeof(copyBuffer), copied);
+      []() { delay(1); }, copyBuffer, mfcatalog::kCopyBufferBytes, copied);
+  heap_caps_free(copyBuffer);
   int written = copyResult == mfcatalog::CopyResult::OK ? static_cast<int>(copied) : -1;
   remoteLogf("CATDBG copy result=%s bytes=%u", mfcatalog::copyResultName(copyResult),
              static_cast<unsigned>(copied));
