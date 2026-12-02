@@ -4670,9 +4670,15 @@ static bool applyCatalogJob(CatalogJobOutput& out, String& message, uint16_t& wo
   }
   // Files first (each rename is atomic in LittleFS), then memory: both sides
   // hold a complete, sealed snapshot at every step.
-  const bool wr = LittleFS.remove(WORKER_CACHE_FILE), wn = LittleFS.rename(WORKER_CACHE_STAGED_FILE, WORKER_CACHE_FILE);
-  const bool orr = LittleFS.remove(OP_CACHE_FILE), on = LittleFS.rename(OP_CACHE_STAGED_FILE, OP_CACHE_FILE);
-  (void)wr; (void)orr;
+  // LittleFS rename replaces an existing file atomically; only if that is
+  // refused fall back to remove + rename (no power-loss gap on the normal path).
+  auto replaceFile = [](const char* staged, const char* live) {
+    if (LittleFS.rename(staged, live)) return true;
+    LittleFS.remove(live);
+    return LittleFS.rename(staged, live);
+  };
+  const bool wn = replaceFile(WORKER_CACHE_STAGED_FILE, WORKER_CACHE_FILE);
+  const bool on = replaceFile(OP_CACHE_STAGED_FILE, OP_CACHE_FILE);
   CachedWorker* oldWorkers = workerCache;
   CachedOperation* oldOperations = operationCache;
   workerCache = out.workers; workerCacheCount = out.workerCount;
@@ -7623,6 +7629,7 @@ static mfota::SafePoint otaSafePoint() {
   in.longTermSession = rt.hasWorker || rt.hasOperation || rt.activeSessionId > 0;
   in.force = otaForce;
   in.waitingMs = otaAvailableSince ? millis() - otaAvailableSince : 0;
+  in.catalogRefreshBusy = catalogJobBusy();
   return mfota::evaluateSafePoint(in);
 }
 

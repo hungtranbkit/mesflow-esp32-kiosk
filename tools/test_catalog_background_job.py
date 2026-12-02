@@ -344,6 +344,16 @@ class CatalogBackgroundWiringContract(unittest.TestCase):
         self.assertIn("if (catalogJobBusy()) return;", ota)
         self.assertIn("catalogJobBusy();", between("static bool kioskSleepBusy(", "}"))
 
+    def test_ota_install_safe_point_waits_for_catalog_job(self):
+        sp = between("static mfota::SafePoint otaSafePoint() {", "static void otaReportWait(")
+        self.assertIn("in.catalogRefreshBusy = catalogJobBusy();", sp)
+        self.assertLess(sp.index("in.catalogRefreshBusy"), sp.index("return mfota::evaluateSafePoint(in);"))
+
+    def test_apply_renames_before_any_remove(self):
+        apply = between("static bool applyCatalogJob(", "static bool refreshCatalogFromMes(")
+        helper = apply[apply.index("auto replaceFile"):apply.index("const bool wn")]
+        self.assertLess(helper.index("LittleFS.rename(staged, live)"), helper.index("LittleFS.remove(live)"))
+
     def test_background_task_does_not_feed_loop_watchdog(self):
         start = between("static bool startCatalogRefreshAsync(String& message) {", "static void serviceCatalogJob()")
         self.assertIn("prepareCatalogJob(catalogJobInput, catalogJobOutput, nullptr)", start)

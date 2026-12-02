@@ -113,9 +113,10 @@ struct SafePointInputs {
   bool longTermSession;      // worker/operation selected or server-confirmed open session
   bool force;                // offer comes from a forced batch
   uint32_t waitingMs;        // how long this offer has been waiting for a safe point
+  bool catalogRefreshBusy = false;  // background catalog job (#50) owns a TLS client + flash writes
 };
 
-enum class SafePoint : uint8_t { SAFE, WAIT_TRANSACTION, WAIT_BUSY, WAIT_SESSION, BLOCKED_TRANSACTION };
+enum class SafePoint : uint8_t { SAFE, WAIT_TRANSACTION, WAIT_BUSY, WAIT_SESSION, BLOCKED_TRANSACTION, WAIT_CATALOG };
 
 static const uint32_t BLOCKED_TRANSACTION_AFTER_MS = 30UL * 60UL * 1000UL;
 
@@ -126,6 +127,9 @@ static const uint32_t BLOCKED_TRANSACTION_AFTER_MS = 30UL * 60UL * 1000UL;
 inline SafePoint evaluateSafePoint(const SafePointInputs& in) {
   const bool txOpen = in.pendingTransaction || in.offlineEvents || in.actionQueue || in.offlineMode;
   if (!in.linkReady || txOpen) return in.waitingMs >= BLOCKED_TRANSACTION_AFTER_MS ? SafePoint::BLOCKED_TRANSACTION : SafePoint::WAIT_TRANSACTION;
+  // Never install while the background catalog job may hold a TLS client or
+  // write LittleFS; its cancel is cooperative, so wait for it to finish.
+  if (in.catalogRefreshBusy) return SafePoint::WAIT_CATALOG;
   if (!in.uiReady || in.maintenanceOrCalibration) return SafePoint::WAIT_BUSY;
   if (in.longTermSession && !in.force) return SafePoint::WAIT_SESSION;
   return SafePoint::SAFE;
@@ -138,6 +142,7 @@ inline const char* safePointReason(SafePoint s) {
     case SafePoint::WAIT_BUSY: return "DEVICE_BUSY";
     case SafePoint::WAIT_SESSION: return "WAITING_SESSION";
     case SafePoint::BLOCKED_TRANSACTION: return "BLOCKED_TRANSACTION";
+    case SafePoint::WAIT_CATALOG: return "WAITING_CATALOG_REFRESH";
   }
   return "DEVICE_BUSY";
 }
