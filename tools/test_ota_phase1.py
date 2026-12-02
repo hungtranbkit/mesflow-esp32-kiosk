@@ -62,9 +62,8 @@ def test_post_json_never_logs_request_body():
 
 
 def test_header_clock_and_signal_regions_do_not_overlap():
-    # Check geometric boundaries, not a fixed brand label or clock position.
-    def value(name):
-        return int(re.search(r"constexpr int16_t " + name + r" = (\d+);", SOURCE).group(1))
-    assert value("CLOCK_X") + value("CLOCK_W") <= value("NET_LED_X") - 10
-    assert value("CLOCK_Y") + value("CLOCK_H") < value("HEADER_H")
-    assert value("NET_LED_X") + 15 <= value("SW")
+    # The executable C++ layout test exercises all production rectangles.
+    # Keep this source contract tied to the shared layout and CI test entry.
+    workflow = (Path(__file__).parents[1] / ".github/workflows/esp-ota-ci.yml").read_text()
+    assert 'mflcd::headerLayout240x320()' in SOURCE
+    assert "tests/host/test_header_layout.cpp" in workflow

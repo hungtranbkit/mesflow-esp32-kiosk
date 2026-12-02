@@ -33,6 +33,7 @@ PREFIX = r'''
 #include <map>
 #include <functional>
 #include "mesflow_sleep_ota_gate.h"
+#include "mesflow_recovery_hold_policy.h"
 struct String : std::string {
   using std::string::string;
   String(const std::string& v):std::string(v){}
@@ -53,6 +54,7 @@ struct Runtime { bool hasWorker=false, hasOperation=false, online=true; int acti
 bool pending=false, deferredFinishReset=false, pendingWebCommandReady=false;
 bool keypadTestActive=false, keypadCalibrationRequested=false, keypadCalibrationInProgress=false;
 bool otaInstallInProgress=false, otaCheckTaskRunning=false, otaLinkReady=true;
+bool enrollmentPending=false;
 unsigned otaAvailableSince=0, openOpCount=0, scannerFrameLength=0;
 bool wifiSetupHoldActive=true, wifiSetupHoldTriggered=true;
 unsigned wifiSetupHoldStartedAt=1;

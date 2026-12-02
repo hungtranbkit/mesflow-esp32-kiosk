@@ -7,4 +7,12 @@ inline bool suppressed(const Config& c, bool clockValid, uint16_t minute) {
   return c.start < c.end ? minute >= c.start && minute < c.end : minute >= c.start || minute < c.end;
 }
 inline bool elapsed(uint32_t previous, uint32_t now, uint32_t interval) { return uint32_t(now - previous) >= interval; }
+inline bool leavingSuppressedWindow(bool wasScheduledSuppressed,
+                                    bool nextScheduledSuppressed) {
+  return wasScheduledSuppressed && !nextScheduledSuppressed;
+}
+inline bool inputSuppressed(bool scheduledSuppressed,
+                            bool boundaryDiscarding) {
+  return scheduledSuppressed || boundaryDiscarding;
+}
 }
