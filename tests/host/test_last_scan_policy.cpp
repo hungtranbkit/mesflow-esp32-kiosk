@@ -76,7 +76,7 @@ int main() {
   check(scanCompletionResult(0, false, false, false) == Result::REJECTED,
         "stale success screen without request or transition is rejected");
   check(scanCompletionResult(0, false, true, false) == Result::SUCCESS,
-        "offline workflow success requires a state transition");
+        "offline workflow success follows explicit accepted outcome");
   check(std::strcmp(resultName(Result::REST), "REST_SUPPRESSED") == 0, "rest result explicit");
   check(std::strcmp(sourceName(Source::UART), "UART") == 0, "UART source distinct");
   check(std::strcmp(sourceName(Source::USB_VIRTUAL), "USB_VIRTUAL") == 0, "injection source distinct");

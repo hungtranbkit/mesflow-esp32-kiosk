@@ -16,6 +16,50 @@ struct Summary {
   char preview[16] = {};
 };
 
+// Caller metadata must be snapshotted before the current frame overwrites
+// Last Scan state. During scanner dispatch, the frame source is authoritative;
+// otherwise the input flags belong to the current direct caller.
+struct InputContext {
+  Source source = Source::USB_SERIAL;
+};
+
+inline InputContext captureInputContext(bool scannerDispatchInProgress,
+                                        bool lastInputWasVirtual,
+                                        bool lastInputWasKeypad,
+                                        Source currentFrameSource) {
+  if (scannerDispatchInProgress) return {currentFrameSource};
+  if (lastInputWasVirtual) return {Source::USB_VIRTUAL};
+  if (lastInputWasKeypad) return {Source::KEYPAD};
+  return {Source::USB_SERIAL};
+}
+
+inline void applyAcceptedInputMetadata(const InputContext& context,
+                                       const Summary& currentSummary,
+                                       bool& lastInputWasVirtual,
+                                       bool& lastInputWasKeypad,
+                                       char* preview, size_t previewCapacity) {
+  lastInputWasVirtual = context.source == Source::USB_VIRTUAL;
+  lastInputWasKeypad = context.source == Source::KEYPAD;
+  if (!preview || !previewCapacity) return;
+  std::snprintf(preview, previewCapacity, "%s", currentSummary.preview);
+}
+
+struct WorkflowOutcome {
+  bool accepted = false;
+  void begin() { accepted = false; }
+  void markAccepted() { accepted = true; }
+};
+
+inline bool recordWorkflowOutcome(WorkflowOutcome& outcome, bool accepted) {
+  if (accepted) outcome.markAccepted();
+  return accepted;
+}
+
+template <typename Lookup>
+bool recordWorkflowLookup(WorkflowOutcome& outcome, Lookup lookup) {
+  return recordWorkflowOutcome(outcome, lookup());
+}
+
 inline bool startsWith(const uint8_t* bytes, size_t length, const char* prefix) {
   const size_t n = std::strlen(prefix);
   return bytes && length >= n && std::memcmp(bytes, prefix, n) == 0;
@@ -88,7 +132,7 @@ inline Result lookupResult(int httpStatus, bool accepted, bool attempted) {
 }
 
 inline Result scanCompletionResult(int httpStatus, bool requestAttempted,
-                                   bool workflowAdvanced, bool errorScreen) {
+                                   bool workflowAccepted, bool errorScreen) {
   if (requestAttempted) {
     if (httpStatus == 404) return Result::NOT_FOUND;
     if (httpStatus >= 200 && httpStatus < 300 && !errorScreen)
@@ -96,7 +140,7 @@ inline Result scanCompletionResult(int httpStatus, bool requestAttempted,
     if (httpStatus <= 0 || httpStatus >= 500) return Result::API_ERROR;
     return Result::REJECTED;
   }
-  return workflowAdvanced ? Result::SUCCESS : Result::REJECTED;
+  return workflowAccepted ? Result::SUCCESS : Result::REJECTED;
 }
 
 inline const char* resultName(Result result) {

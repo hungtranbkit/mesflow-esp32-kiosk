@@ -57,6 +57,7 @@
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_last_scan_policy.h"
+#include "mesflow_recovery_hold_policy.h"
 #include "mesflow_header_layout.h"
 #include "mesflow_usb_console_policy.h"
 #include "mesflow_vietnamese_font.h"
@@ -362,6 +363,7 @@ struct LastScanState {
   mfls::Summary summary;
   mfls::Source source = mfls::Source::UART;
   mfls::Result result = mfls::Result::NONE;
+  mfls::WorkflowOutcome workflowOutcome;
   uint32_t count = 0;
   uint32_t atMs = 0;
   uint32_t lookupMs = 0;
@@ -8213,6 +8215,7 @@ static void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source sou
   lastScan.summary = mfls::summarize(bytes, length, SCANNER_FRAME_MAX);
   lastScan.source = source;
   lastScan.result = result;
+  lastScan.workflowOutcome.begin();
   lastScan.count++;
   lastScan.atMs = millis();
   lastScan.lookupMs = 0;
@@ -8224,18 +8227,10 @@ static void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source sou
   refreshLastScanDisplay();
 }
 
-static bool isWorkflowSuccessState(UiState state) {
-  return state == UiState::WORKER_OK || state == UiState::OPERATION_OK ||
-         state == UiState::INPUT_GOOD || state == UiState::INPUT_DEFECT ||
-         state == UiState::START_SUCCESS || state == UiState::FINISH_SUCCESS;
-}
-
 static mfls::Result classifyLastScanCompletion(int httpStatus, bool attempted,
-                                                UiState stateBeforeScan) {
+                                                bool workflowAccepted) {
   if (safeDegradedMode) return mfls::Result::SAFE_MODE;
-  const bool workflowAdvanced = uiState != stateBeforeScan &&
-                                isWorkflowSuccessState(uiState);
-  return mfls::scanCompletionResult(httpStatus, attempted, workflowAdvanced,
+  return mfls::scanCompletionResult(httpStatus, attempted, workflowAccepted,
                                     uiState == UiState::ERROR_STATE);
 }
 
@@ -8243,7 +8238,6 @@ struct LastScanCompletion {
   bool active = false;
   uint32_t startedAt = 0;
   uint32_t previousHttpGeneration = 0;
-  UiState stateBeforeScan = UiState::READY;
   bool ownsDispatchFlag = false;
   ~LastScanCompletion() {
     if (!active || !lastScan.count) return;
@@ -8253,13 +8247,17 @@ struct LastScanCompletion {
     lastScan.httpStatus = attempted ? rt.lastHttpStatus : 0;
     if (lastScan.result == mfls::Result::LOOKUP)
       lastScan.result = classifyLastScanCompletion(lastScan.httpStatus, attempted,
-                                                   stateBeforeScan);
+                                                   lastScan.workflowOutcome.accepted);
     refreshLastScanDisplay();
     if (ownsDispatchFlag) scannerDispatchInProgress = false;
   }
 };
 
 void handleSerialLine(String line) {
+  // Snapshot the current caller before recording this scan changes Last Scan.
+  const mfls::InputContext inputContext = mfls::captureInputContext(
+      scannerDispatchInProgress, lastInputWasVirtual, lastInputWasKeypad,
+      lastScan.source);
   line.trim();
   if (!line.length()) return;
   if (keypadTestActive) {
@@ -8270,21 +8268,23 @@ void handleSerialLine(String line) {
     // Diagnostics are separate from accepted workflow input: unknown and
     // rest-window frames update Last Scan only, never the production idle timer.
     lastInputAtMs = millis();
-    lastInputWasVirtual = lastScan.source == mfls::Source::USB_VIRTUAL;
-    lastInputWasKeypad = false;
-    safeCopy(lastInputPreview, sizeof(lastInputPreview), lastScan.summary.preview);
   }
   LastScanCompletion completion;
-  if (!scannerDispatchInProgress && !lastInputWasKeypad) {
+  if (!scannerDispatchInProgress && inputContext.source != mfls::Source::KEYPAD) {
     scannerDispatchInProgress = true;
     completion.ownsDispatchFlag = true;
-    const mfls::Source source = lastInputWasVirtual ? mfls::Source::USB_VIRTUAL : mfls::Source::USB_SERIAL;
-    recordLastScan(reinterpret_cast<const uint8_t*>(line.c_str()), line.length(), source,
+    recordLastScan(reinterpret_cast<const uint8_t*>(line.c_str()), line.length(), inputContext.source,
                    mfls::Result::LOOKUP);
     completion.active = true;
     completion.startedAt = lastScan.atMs;
     completion.previousHttpGeneration = scannerHttpGeneration;
-    completion.stateBeforeScan = uiState;
+  }
+  if (line.startsWith("WF|EMP|") || isOperationQr(line.c_str())) {
+    // recordLastScan above (or dispatchScannerFrame) has already summarized
+    // this frame, so preview cannot inherit data from the previous scan.
+    mfls::applyAcceptedInputMetadata(inputContext, lastScan.summary,
+                                     lastInputWasVirtual, lastInputWasKeypad,
+                                     lastInputPreview, sizeof(lastInputPreview));
   }
 
   // Console/admin commands are NOT handled here: this path also carries LAN
@@ -8332,11 +8332,13 @@ void handleSerialLine(String line) {
                   mfls::sourceName(lastScan.source), static_cast<unsigned>(line.length()));
     if (offlineMode || WiFi.status() != WL_CONNECTED || serverLinkState==ServerLinkState::UNREACHABLE || serverLinkState==ServerLinkState::WIFI_DOWN) {
       offlineMode = true;
-      if (!offlineLookupWorker(line.c_str())) return;
+      if (!mfls::recordWorkflowLookup(lastScan.workflowOutcome,
+              [&]() { return offlineLookupWorker(line.c_str()); })) return;
     } else {
       if (!rt.bound && !bindKiosk()) return;
       clearRuntimeSelection();
       if (!lookupQr(line.c_str(), true)) return;   // fills openOps (server + unsynced local) and picks the screen
+      mfls::recordWorkflowOutcome(lastScan.workflowOutcome, true);
     }
     if (rt.activeSessionId != 0) {
       emitActionEvent("FINISH_REQUESTED", "USER_ACTION", "PENDING");
@@ -8362,6 +8364,7 @@ void handleSerialLine(String line) {
       const int open = findOpenOp(line.c_str());
       if (open >= 0) {   // an operation this employee already runs -> finish it
         selectOpenOp(open);
+        mfls::recordWorkflowOutcome(lastScan.workflowOutcome, true);
         emitActionEvent("FINISH_REQUESTED", "USER_ACTION", "PENDING");
         Serial.printf("[MULTI-OP] chon viec dang mo: %s\n", rt.operationName);
         setUi(UiState::INPUT_GOOD);
@@ -8392,7 +8395,8 @@ void handleSerialLine(String line) {
         serverLinkState == ServerLinkState::WIFI_DOWN};
     if (mflink::shouldUseOfflineOperationLookup(lookupInputs)) {
       offlineMode = true;
-      offlineLookupOperationAndStart(line.c_str());
+      mfls::recordWorkflowLookup(lastScan.workflowOutcome,
+              [&]() { return offlineLookupOperationAndStart(line.c_str()); });
       return;
     }
 
@@ -8423,6 +8427,7 @@ void handleSerialLine(String line) {
       safeCopy(rt.workerName, sizeof(rt.workerName), selectedWorkerName);
       return;
     }
+    mfls::recordWorkflowOutcome(lastScan.workflowOutcome, true);
     return;
   }
 
@@ -9762,9 +9767,14 @@ void serviceKeypad() {
       keypadEmittedPair = -1;
     } else {
       // Another key or an invalid multi-key state cancels the hold completely.
-      wifiSetupHoldActive = false;
-      wifiSetupHoldTriggered = false;
-      wifiSetupHoldStartedAt = 0;
+      const bool anotherOverlayOwnsScreen = maintenanceMode || setupPortalActive ||
+          keypadTestActive || keypadCalibrationRequested ||
+          keypadCalibrationInProgress || recoveryMenuActive ||
+          enrollmentPending || otaInstallInProgress;
+      mfrecovery::cancelWifiSetupHold(
+          wifiSetupHoldActive, wifiSetupHoldTriggered, wifiSetupHoldStartedAt,
+          recoveryCountdownShown, anotherOverlayOwnsScreen,
+          []() { redrawProductionUi(); });
     }
     return;
   }

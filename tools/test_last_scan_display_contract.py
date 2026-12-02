@@ -148,6 +148,25 @@ def test_scan_diagnostics_do_not_own_overlay_screens_or_sleep_activity():
     assert "lastScanDisplayOwnsScreen() && second != lastScanHeaderSecond" in function_body("static void serviceLastScanDisplay()")
 
 
+def test_three_review_fixes_are_wired_to_the_production_call_paths():
+    handler = function_body("void handleSerialLine(String line)")
+    keypad = function_body("void serviceKeypad()")
+    record = function_body("static void recordLastScan(")
+    assert handler.index("captureInputContext(") < handler.index("line.trim();")
+    assert "inputContext.source" in handler and "applyAcceptedInputMetadata(inputContext, lastScan.summary" in handler
+    assert "inputContext.source != mfls::Source::KEYPAD" in handler
+    assert "lastScan.workflowOutcome.begin();" in record
+    assert "recordWorkflowOutcome(lastScan.workflowOutcome," in handler
+    assert "recordWorkflowLookup(lastScan.workflowOutcome" in handler
+    assert "offlineLookupWorker(line.c_str())" in handler
+    assert "offlineLookupOperationAndStart(line.c_str())" in handler
+    assert "workflowOutcome.accepted" in function_body("~LastScanCompletion()")
+    assert "stateBeforeScan" not in function_body("~LastScanCompletion()")
+    assert "mfrecovery::cancelWifiSetupHold(" in keypad
+    assert "redrawProductionUi();" in keypad
+    assert "recoveryCountdownShown, anotherOverlayOwnsScreen" in SOURCE
+
+
 def test_rest_exit_discards_queued_uart_until_quiet_before_dispatch():
     update = function_body("static void updateScannerRest()")
     reader = function_body("void readScannerCommands()")
