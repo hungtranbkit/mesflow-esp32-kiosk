@@ -43,6 +43,7 @@
 #include "mesflow_scanner_uart_policy.h"
 #include "mesflow_scanner_ab.h"
 #include "mesflow_catalog_transfer_policy.h"
+#include "mesflow_usb_console_tx_policy.h"
 #ifndef MESFLOW_SCANNER_AB_DIAGNOSTIC
 #define MESFLOW_SCANNER_AB_DIAGNOSTIC 0
 #endif
@@ -10372,7 +10373,13 @@ void setup() {
   bootResetReason = esp_reset_reason();
   bootAtMs = millis();
   otaBootPrepare();
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  // HWCDC console: bound TX so an enumerated-but-unread USB port cannot stall
+  // loop() ~2 s per print (see mesflow_usb_console_tx_policy.h).
+  mfconsole::beginBoundedConsole(Serial, 115200);
+#else
   Serial.begin(115200);
+#endif
   NetworkPhaseRecord priorNetworkPhase{};
   previousBootNetworkPhaseValid = readNetworkPhase(priorNetworkPhase);
   if (previousBootNetworkPhaseValid) {
