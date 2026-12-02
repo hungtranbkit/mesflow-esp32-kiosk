@@ -40,6 +40,7 @@
 #include "mesflow_keypad_policy.h"
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_qr_policy.h"
+#include "mesflow_scanner_compare_capture.h"
 #include "mesflow_scanner_uart_policy.h"
 #include "mesflow_wifi_failover_policy.h"
 #include "mesflow_kiosk_sleep_policy.h"
@@ -357,6 +358,9 @@ static size_t scannerFrameLength = 0;
 static uint32_t scannerFrameObservedBytes = 0;
 static bool scannerFrameOverflow = false;
 static uint32_t scannerLastByteAt = 0;
+static mfscancap::Capture scannerCompareCapture;
+static char scannerCompareAbortReason[32] = "";
+static bool pendingWebCommandReady = false;
 static uint32_t scannerByteCount = 0;
 static uint32_t scannerFrameCount = 0;
 static uint32_t scannerSuppressedByteCount = 0;
@@ -3780,6 +3784,142 @@ static String remoteHelpText() {
   );
 }
 
+static const char* scannerCompareStateName(mfscancap::State state) {
+  switch (state) {
+    case mfscancap::State::ARMED: return "ARMED";
+    case mfscancap::State::RESULT: return "RESULT";
+    case mfscancap::State::ABORTED: return "ABORTED";
+    case mfscancap::State::EXPIRED: return "EXPIRED";
+    default: return "IDLE";
+  }
+}
+
+static const char* scannerCompareKindName(mfframecmp::Kind kind) {
+  switch (kind) {
+    case mfframecmp::Kind::EMPLOYEE: return "EMPLOYEE";
+    case mfframecmp::Kind::LEGACY_OPERATION: return "LEGACY_OP";
+    case mfframecmp::Kind::OPID: return "OPID";
+    default: return "OTHER";
+  }
+}
+
+static const char* scannerCompareEndName(mfframecmp::End end) {
+  switch (end) {
+    case mfframecmp::End::CR_LF: return "CR_LF";
+    case mfframecmp::End::QUIET_GAP: return "QUIET_GAP_50MS";
+    case mfframecmp::End::BUFFER_FULL: return "BUFFER_FULL";
+    case mfframecmp::End::OVERFLOW: return "OVERFLOW";
+    default: return "INCOMPLETE";
+  }
+}
+
+static bool scannerCompareTargetAllowed() {
+#if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+  return false;
+#else
+  String server = SERVER_BASE;
+  server.trim(); server.toLowerCase();
+  while (server.endsWith("/")) server.remove(server.length() - 1);
+  String mac = WiFi.macAddress();
+  mac.toUpperCase();
+  return strcmp(HW_PROFILE, "es3c28p-n16r8-m910-gm65uart1") == 0 &&
+         strcmp(DEVICE_UUID, "fc0c33a9-2f76-424f-a256-217699b57712") == 0 &&
+         strcmp(DEVICE_ID, "ESP32-KIOSK-001") == 0 &&
+         mac == "84:C7:BB:79:39:6C" &&
+         (server == "https://dev.mesflow.net" || server == "https://dev.mesflow.net:443") &&
+         WiFi.status() == WL_CONNECTED && rt.bound;
+#endif
+}
+
+static mfscancap::Guards scannerCompareGuards(bool inspectFiles = true) {
+  const bool queuesOrWork = !rt.bound || !offlineJournalHealthy ||
+      !pendingOfflineCountCacheValid || countPendingOfflineEvents() != 0 ||
+      (inspectFiles && actionQueueCount() != 0) || offlineSessionCount != 0 || hasPendingTransaction() ||
+      rt.hasWorker || rt.hasOperation || rt.activeSessionId != 0 || openOpCount != 0;
+  return {
+      scannerSuppressed || !scannerRestClockValid || scannerRestBoundaryDiscarding,
+      safeDegradedMode,
+      otaInstallInProgress || otaCheckTaskRunning || otaAvailableSince != 0,
+      queuesOrWork,
+  };
+}
+
+static const char* scannerCompareEligibility(bool requireEmptyUart) {
+  if (!scannerCompareTargetAllowed()) return "DEV_TARGET_MISMATCH";
+  if (scannerSuppressed || !scannerRestClockValid || scannerRestBoundaryDiscarding)
+    return "SCANNER_NOT_ACTIVE";
+  if (safeDegradedMode) return "SAFE_MODE";
+  if (otaInstallInProgress || otaCheckTaskRunning || otaAvailableSince)
+    return "OTA_BUSY";
+  if (uiState != UiState::READY || !offlineJournalHealthy || !pendingOfflineCountCacheValid ||
+      countPendingOfflineEvents() != 0 || (requireEmptyUart && actionQueueCount() != 0) ||
+      offlineSessionCount != 0 ||
+      hasPendingTransaction() || rt.hasWorker || rt.hasOperation || rt.activeSessionId != 0 ||
+      openOpCount != 0 || keypadTestActive || keypadCalibrationRequested ||
+      keypadCalibrationInProgress || recoveryMenuActive || setupPortalActive || maintenanceMode ||
+      enrollmentPending || scannerDispatchInProgress || pendingWebCommandReady)
+    return "WORK_OR_MODE_BUSY";
+  if (scannerFrameObservedBytes || scannerFrameLength || scannerFrameOverflow ||
+      (requireEmptyUart && ScannerSerial.available() > 0))
+    return "SCANNER_INPUT_BUSY";
+  return nullptr;
+}
+
+static String scannerCompareStatusText() {
+  String out = String("scanner-compare state=") + scannerCompareStateName(scannerCompareCapture.state());
+  if (scannerCompareCapture.state() == mfscancap::State::ARMED) {
+    out += "; capture=RAM_ONLY; timeout_ms=";
+    out += String(mfscancap::Capture::kMaxArmMs);
+    out += "; quiet_gap_ms=";
+    out += String(mfscancap::Capture::kQuietGapMs);
+    out += "; dispatch=DISABLED\n";
+    return out;
+  }
+  if (scannerCompareCapture.state() == mfscancap::State::ABORTED)
+    return out + "; raw capture discarded; reason=" + scannerCompareAbortReason + "\n";
+  const mfframecmp::Comparison* c = scannerCompareCapture.result();
+  if (!c) return out + "; no frame summary\n";
+  out.reserve(520);
+  out += "; captured="; out += String(c->capturedBytes);
+  out += "; ascii="; out += String(c->asciiPrintableCount);
+  out += "; high="; out += String(c->highByteCount);
+  out += "; control="; out += String(c->controlCount);
+  out += "; nul="; out += String(c->nulCount);
+  out += "; CR="; out += String(c->crCount);
+  out += "; LF="; out += String(c->lfCount);
+  out += "; BOM="; out += c->leadingUtf8Bom ? "YES" : "NO";
+  out += "; oversize="; out += c->inputOversize ? "YES" : "NO";
+  out += "; truncated="; out += c->inputTruncated ? "YES" : "NO";
+  out += "; current="; out += scannerCompareKindName(c->currentFirst.kind);
+  out += c->currentFirst.strictPrefix ? "/PREFIX/" : "/NO_PREFIX/";
+  out += scannerCompareEndName(c->currentFirst.end);
+  out += "; current_segments="; out += String(c->currentSegmentCount);
+  out += "; current_kind_mask="; out += String(c->currentKindMask, HEX);
+  out += "; archived="; out += scannerCompareKindName(c->archivedFirst.kind);
+  out += c->archivedFirst.strictPrefix ? "/PREFIX/" : "/NO_PREFIX/";
+  out += scannerCompareEndName(c->archivedFirst.end);
+  out += "; archived_segments="; out += String(c->archivedSegmentCount);
+  out += "; archived_kind_mask="; out += String(c->archivedKindMask, HEX);
+  out += "; dispatch=NEVER\n";
+  return out;
+}
+
+static String scannerCompareCommand(const String& command) {
+  if (command == "scanner-compare cancel") {
+    scannerCompareCapture.cancel();
+    scannerCompareAbortReason[0] = '\0';
+    return "scanner-compare state=IDLE; capture cleared; dispatch=NEVER\n";
+  }
+  if (!scannerCompareTargetAllowed()) return "scanner-compare DISABLED=DEV_TARGET_MISMATCH\n";
+  if (command == "scanner-compare status") return scannerCompareStatusText();
+  const char* reason = scannerCompareEligibility(true);
+  if (reason) return String("scanner-compare REFUSED=") + reason + "\n";
+  if (!scannerCompareCapture.arm(millis(), scannerCompareGuards()))
+    return "scanner-compare REFUSED=GUARD_CHANGED\n";
+  scannerCompareAbortReason[0] = '\0';
+  return "scanner-compare ARMED; scan one known non-sensitive DEV QA code within 10s; no business dispatch\n";
+}
+
 static String executeRemoteCommand(String line, bool& delayedReboot, bool& openSetup) {
   delayedReboot = false;
   openSetup = false;
@@ -3787,6 +3927,9 @@ static String executeRemoteCommand(String line, bool& delayedReboot, bool& openS
   String cmd = line;
   cmd.toLowerCase();
   remoteLogf("WEB command: %s", cmd.c_str());
+  if (cmd == "scanner-compare arm" || cmd == "scanner-compare status" ||
+      cmd == "scanner-compare cancel")
+    return scannerCompareCommand(cmd);
 #if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
   if (cmd.startsWith("keypad") || cmd.startsWith("test-keypad") || cmd.startsWith("calibrate-keypad"))
     return "Keypad DISABLED: JC peripheral wiring is unverified.\n";
@@ -4147,7 +4290,6 @@ health();loadTestData();refreshLogs();timer=setInterval(health,5000);
 // executed from loop(). This prevents the synchronous WebServer handler from
 // waiting through a MES lookup/START/FINISH HTTP transaction.
 static String pendingWebCommand;
-static bool pendingWebCommandReady = false;
 static uint32_t lastWebCommandAcceptedAt = 0;
 
 static bool isDeferredWebCommand(const String& lower) {
@@ -8822,6 +8964,35 @@ void dispatchScannerFrame(const char* reason) {
 void readScannerCommands() {
   updateScannerRest();
   observeScannerUartErrors();
+  if (scannerCompareCapture.state() == mfscancap::State::ARMED) {
+    const char* blocked = scannerCompareEligibility(false);
+    if (blocked) {
+      safeCopy(scannerCompareAbortReason, sizeof(scannerCompareAbortReason), blocked);
+      mfscancap::Guards stopped = scannerCompareGuards(false);
+      stopped.transactionPending = true;  // The capture-only reader must fail closed.
+      scannerCompareCapture.poll(millis(), stopped);
+      Serial.printf("[SCANNER COMPARE] state=ABORTED reason=%s; raw capture discarded\n",
+                    scannerCompareAbortReason);
+      return;
+    }
+    while (ScannerSerial.available() > 0) {
+      const int raw = ScannerSerial.read();
+      if (raw < 0) continue;
+      const uint32_t atMs = millis();
+      if (scannerByteCount < UINT32_MAX) ++scannerByteCount;
+      scannerLastByteAt = atMs;
+      scannerCompareCapture.push(static_cast<uint8_t>(raw), atMs);
+    }
+    const mfscancap::Poll poll =
+        scannerCompareCapture.poll(millis(), scannerCompareGuards(false));
+    if (poll == mfscancap::Poll::COMPLETE) {
+      const String summary = scannerCompareStatusText();
+      Serial.printf("[SCANNER COMPARE] %s", summary.c_str());
+    } else if (poll == mfscancap::Poll::EXPIRED) {
+      Serial.println("[SCANNER COMPARE] state=EXPIRED; no UART bytes; no dispatch");
+    }
+    return;  // The armed frame is never sent to scanner/business dispatch.
+  }
   while (ScannerSerial.available() > 0) {
     const int raw = ScannerSerial.read();
     if (raw < 0) continue;

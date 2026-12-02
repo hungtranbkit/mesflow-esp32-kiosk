@@ -10,6 +10,7 @@
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_last_scan_policy.h"
 #include "mesflow_scanner_rest_policy.h"
+#include "mesflow_scanner_compare_capture.h"
 
 // Deterministic failure avoids libc abort/core-dump behavior under a restricted
 // runner, and lets mutation checks distinguish regressions from runner failures.
@@ -71,6 +72,7 @@ struct Console {
     std::vsnprintf(buffer, sizeof(buffer), format, args); va_end(args);
     logs += buffer;
   }
+  void println(const char* value) { assert(!callbackActive); logs += value; logs += '\n'; }
 } Serial;
 std::map<std::string, uint32_t> saved;
 unsigned nvsWrites = 0;
@@ -101,6 +103,8 @@ uint8_t scannerFrame[SCANNER_FRAME_MAX] = {};
 size_t scannerFrameLength = 0;
 uint32_t scannerFrameObservedBytes = 0, scannerLastByteAt = 0, scannerByteCount = 0;
 uint32_t scannerFrameCount = 0, scannerSuppressedByteCount = 0;
+mfscancap::Capture scannerCompareCapture;
+char scannerCompareAbortReason[32] = "";
 bool scannerFrameOverflow = false;
 bool scannerSuppressed = false, maintenanceMode = false, setupPortalActive = false;
 bool scannerRestScheduleSuppressed = false, scannerRestBoundaryDiscarding = false;
@@ -136,6 +140,12 @@ void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source,
 void drawSimple(const char*, const char*, const char*, const char*, int) {}
 void drawLastScanHeaderRow() {}
 void refreshLastScanDisplay() {}
+void safeCopy(char* destination, size_t capacity, const char* source) {
+  std::snprintf(destination, capacity, "%s", source ? source : "");
+}
+mfscancap::Guards scannerCompareGuards(bool = true) { return {}; }
+const char* scannerCompareEligibility(bool) { return nullptr; }
+String scannerCompareStatusText() { return "summary=metadata-only"; }
 using mfqr::isOperationQr;
 unsigned businessCalls = 0;
 std::string businessInput;
@@ -150,6 +160,7 @@ static void clearScannerFrame();
 #include "scanner_uart_functions.h"
 
 void reset() {
+  scannerCompareCapture.cancel(); scannerCompareAbortReason[0] = '\0';
   scannerUartPolicy = {}; scannerUartMailbox = {}; ScannerSerial = {};
   scannerBaud = 115200; clearScannerFrame(); scannerLastByteAt = 0;
   scannerByteCount = scannerFrameCount = scannerSuppressedByteCount = 0;
@@ -180,6 +191,7 @@ void frame(const std::string& input) {
 
 int main() {
   reset();
+  assert(scannerCompareCapture.state() == mfscancap::State::IDLE);
   emit(UART_NO_ERROR); emit(UART_FRAME_ERROR, 10); emit(UART_PARITY_ERROR);
   emit(UART_BREAK_ERROR); emit(UART_FIFO_OVF_ERROR); emit(UART_BUFFER_FULL_ERROR);
   assert(scannerUartPolicy.errorEvents == 0 && scannerUartMailbox.events == 14);
@@ -196,6 +208,22 @@ int main() {
   burst(); burst(); reattachScanner(9600);
   assert(ScannerSerial.begins == 0 && nvsWrites == 0 && scannerBaud == 115200);
 #else
+  reset();
+  assert(scannerCompareCapture.arm(clockMs, {}));
+  const std::string captured = "WF|EMP|QA-TEST-000001\r\n";
+  for (unsigned char byte : captured) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
+  assert(businessCalls == 0 && scannerFrameLength == 0 && scannerFrameObservedBytes == 0);
+  assert(scannerCompareCapture.state() == mfscancap::State::ARMED);
+  clockMs += 50; readScannerCommands();
+  assert(scannerCompareCapture.state() == mfscancap::State::RESULT);
+  assert(scannerCompareCapture.result()->currentFirst.kind == mfframecmp::Kind::EMPLOYEE);
+  assert(scannerCompareCapture.result()->archivedFirst.kind == mfframecmp::Kind::EMPLOYEE);
+  assert(!scannerCompareCapture.result()->businessDispatchPerformed);
+  assert(scannerCompareCapture.bufferCleared());
+  assert(logs.find("WF|EMP|QA-TEST-000001") == std::string::npos);
+  assert(logs.find("summary=metadata-only") != std::string::npos);
+
   reset();
   for (unsigned i = 0; i < 100; ++i) { clockMs += 1000; readScannerCommands(); }
   assert(scannerBaud == 115200 && ScannerSerial.begins == 0);
