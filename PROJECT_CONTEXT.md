@@ -1,5 +1,34 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-03 06:45 ICT, #50 background catalog refresh, hardware/device lane)
+
+- **Merged PR #51 (`fd1ca05`):** the catalog refresh runs on its own task (`mesflow-catalog`, 24 KiB, core 0, prio 1).
+  - Single owner `mfcatjob::Owner` (`esp/mesflow_catalog_job.h`): CAS IDLE→RUNNING→READY/FAILED→IDLE with acquire/release ordering.
+  - `runCatalogJob()` touches only its input snapshot, its output, and `*.staged` files.
+  - loopTask applies a result in `serviceCatalogJob()` only at an idle point (`applyAllowed`): rename staged over live, swap pointers. On failure or expiry the stale cache is kept.
+  - The OTA safe point waits for the job (`WAIT_CATALOG`).
+  - The sync path (with WDT feeding) remains only for boards without PSRAM.
+  - Host tests: `tests/host/test_catalog_job.cpp` and `tools/test_catalog_background_job.py` (11 fault scenarios, plain and TSan).
+- **Built, not installed:** `20261128.0007.gfd1ca0575b`, normal build (scanner A/B diagnostic 0).
+  - Zip `a143cf95…1ca2`, app `31b2dc6a…eb2a`, size 1,519,488. RELEASE_VERIFY PASS.
+  - Staged in `task-artifacts/esp-catalog-wdt-20261202/` with the rollback chain verified (`KNOWN_GOOD.md`).
+  - CI host-test steps run locally at `fd1ca05`: 182 passed.
+- **Device:** `:39:6C` is still on `g6724e1e357` in its 24 h soak (boot 68, from 2026-12-02 21:27:41 to about 2026-12-03 21:28 ICT). At 06:33 it was clean: 0 non-SW resets, uptime monotonic, heap_min 79,156, 0 unreachable. Do not flash, reboot, force a refresh or OTA during the soak.
+- **Open PR #52 (`agent/claude/catalog-followups-20261203`, head `48a9096`, not deployed):**
+  - DNS admission: off-loop tasks wait ≤2.5 s for the resolver; loopTask stays at wait 0.
+  - Running heap floor (≥32 KB free, ≥16 KB block) after TLS, per copy chunk and after the parse; aborts with `fail-low-memory`.
+  - Known-length body downloaded to PSRAM, with no 325 KB LittleFS temp write.
+  - New health fields `catalog_job_loop_gap_max_ms` and `main_loop_gap_recent_max_ms`. The since-boot `main_loop_gap_max_ms` includes startup, about 4.8 s.
+  - New tests: `tests/host/test_bounded_dns_concurrency.cpp` (real threads, TSan) and `tools/test_catalog_followups_contract.py`, plus DNS mutations.
+  - Local exact-head result: 190 passed, build `g48a9096a39` RELEASE_VERIFY PASS.
+  - Merge only after the gfd1ca0575b DEV acceptance, so each build gets its own hardware evidence.
+- **Post-soak runner:** `task-artifacts/esp-catalog-wdt-20261202/acceptance_post51.py`, with subcommands `gates`, `deploy --go`, `measure`, `reboots --go`, `c3` and `rollback --go`.
+  - Gates: 24 h clean soak log, live uptime ≥86400 on boot 68, identity, idle, SHAs, USB free.
+  - Rollback to g6724e1e357 is automatic on a hard post-check failure.
+  - Records metadata only, never previews.
+  - Dry run on 2026-12-03 06:33: gates correctly FAIL (soak 9.08 h), and `deploy --go` refused before any OTA.
+- **Not proven on hardware:** the loop gap ≤100 ms during a refresh, scan-to-screen ≤500 ms (needs the owner, `c3`), and the effect of #52. Any build with #51 needs its own 24 h soak and owner acceptance before it becomes the baseline.
+
 ## Latest handoff (2026-12-02 20:30 ICT, catalog TASK-WDT fix, release owner workspace-5d)
 _Text supplied by the hardware/device-release lane (workspace-5d) and added here by the Release & QA lane to avoid a conflicting edit._
 
