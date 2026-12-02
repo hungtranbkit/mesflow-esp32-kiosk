@@ -1,5 +1,12 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-03 06:30 ICT, post-soak plan, Release & QA lane)
+
+- PR #51 merged as `fd1ca05` (the squash tree equals the reviewed head `71e4a2a`). Local replay of CI host-tests and cache-tests passes (pytest 182 + 27 subtests).
+- Artifact `20261128.0007.gfd1ca0575b` (run 46991841331): `RELEASE_VERIFY PASS`. Profile, partition table and bootloader are identical to `g6724e1e357`. Zip `a34baef3…`, app `80ec4bf0…`. Not installed anywhere.
+- `docs/POST_SOAK_SEQUENCE_M910_DEV.md` covers the order of steps (optional phase A/A2 on the candidate during the soak, then soak end, the candidate decision, OTA `fd1ca05`, the #50 proof with loop gap < 1 s and C3, a new soak), the soak criteria, and the rollback and stop criteria.
+- Soak of `g6724e1e357` at 8.78 h is clean (boot 68 SW, 0 unreachable, heap_min 79,156). It is NOT complete; it ends 2026-12-03 21:27:40 ICT. Watch item: main task stack high-water = 2,296 B.
+
 ## Latest handoff (2026-12-02 20:30 ICT, catalog TASK-WDT fix, release owner workspace-5d)
 _Text supplied by the hardware/device-release lane (workspace-5d) and added here by the Release & QA lane to avoid a conflicting edit._
 

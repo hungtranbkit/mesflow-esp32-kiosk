@@ -6,9 +6,11 @@ expired). Code/docs only: this lane made no flash, OTA, serial, config, queue
 or production change. The Dell `mesflow-claude-scanner-audit-p0-20261202` lane
 is still the only hardware/device-release owner for `:39:6C`.
 
-## 0. Status (updated 2026-12-02 22:10 ICT)
+## 0. Status (updated 2026-12-03 06:30 ICT)
 
 **Release candidate (not accepted):** `20261128.0007.g6724e1e357` from main `6724e1e` (§2b), installed on M910 DEV `:39:6C`.
+**Soak at 8.78 h (2026-12-03 06:14):** clean. Boot 68 SW throughout, 0 unreachable samples, heap_min 79,156. **Not complete**: it ends 2026-12-03 21:27:40 ICT.
+**Next candidate, merged but not installed:** `20261128.0007.gfd1ca0575b` (main `fd1ca05`, PR #51, #50 background catalog). OTA zip `a34baef3…9068`, app `80ec4bf0…860b`, independently verified. The order of steps, go/no-go numbers and rollback criteria are in `docs/POST_SOAK_SEQUENCE_M910_DEV.md`.
 **Accepted baseline:** none yet. The candidate becomes the baseline only after both of these pass:
 1. the 24 h soak (started 2026-12-02 21:27:40 ICT) completes with no non-SW reset;
 2. the physical acceptance checklist (`docs/PHYSICAL_ACCEPTANCE_M910_DEV.md`, #31/#33/#34/#35/#36) passes with the owner at the kiosk.
