@@ -57,6 +57,7 @@
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_last_scan_policy.h"
+#include "mesflow_last_scan_display_cache.h"
 #include "mesflow_recovery_hold_policy.h"
 #include "mesflow_header_layout.h"
 #include "mesflow_usb_console_policy.h"
@@ -372,7 +373,8 @@ struct LastScanState {
   uint16_t frameBytes = 0;
 };
 static LastScanState lastScan;
-static uint32_t lastScanHeaderSecond = UINT32_MAX;
+static mflcd::LastScanRenderCache lastScanRenderCache;
+static bool lastScanPrivacyExpiredDisplayed = false;
 static bool scannerDispatchInProgress = false;
 static uint32_t scannerHttpGeneration = 0;
 // This is input suppression only. GM65 TX is wired to ESP RX; there is no
@@ -387,6 +389,7 @@ void drawReady(uint8_t frame = 0);
 static void drawLastScanHeaderRow();
 static void drawLastScanReadyDetail();
 static void refreshLastScanDisplay();
+static bool lastScanDisplayOwnsScreen();
 static void scannerRestDisplayChanged();
 static void loadScannerRestConfig() {
   Preferences p;
@@ -4856,6 +4859,8 @@ static const char* lastScanSourceShort(mfls::Source source) {
 }
 
 static void drawLastScanHeaderRow() {
+  lastScanRenderCache.setScreenOwner(lastScanDisplayOwnsScreen());
+  if (!lastScanRenderCache.ownsScreen()) return;
   char preview[16]; safeCopy(preview, sizeof(preview), lastScan.summary.preview);
   if (strncmp(preview, "EMP ", 4) == 0) memmove(preview + 3, preview + 4, strlen(preview + 4) + 1);
   else if (strncmp(preview, "OPID ", 5) == 0) {
@@ -4864,8 +4869,7 @@ static void drawLastScanHeaderRow() {
   }
   char row[64];
   const uint32_t now = millis();
-  const uint32_t ageSeconds = lastScan.count ? (now - lastScan.atMs) / 1000UL : 0;
-  const bool privacyExpired = lastScan.count && ageSeconds >= 60UL;
+  const bool privacyExpired = lastScan.count && now - lastScan.atMs >= 60000UL;
   const bool hasPreview = lastScan.count && !privacyExpired;
   const char* result = scannerSuppressed ? "TAM NGHI QUET" : lastScanResultShort(lastScan.result);
   if (!lastScan.count) {
@@ -4877,23 +4881,22 @@ static void drawLastScanHeaderRow() {
                   static_cast<unsigned long>(scannerByteCount));
   } else if (!scannerSuppressed && lastScan.result == mfls::Result::UNKNOWN) {
     mfls::formatUnknownStatusRow(row, sizeof(row), lastScan.source,
-                                 lastScan.frameBytes, ageSeconds);
+                                 lastScan.frameBytes, 0);
   } else if (hasPreview) {
     const char* source = lastScanSourceShort(lastScan.source);
-    snprintf(row, sizeof(row), "%s %s %s %uB %lus", source, preview, result,
-             static_cast<unsigned>(lastScan.frameBytes),
-             static_cast<unsigned long>(ageSeconds));
+    snprintf(row, sizeof(row), "%s %s %s %uB", source, preview, result,
+             static_cast<unsigned>(lastScan.frameBytes));
   } else {
-    snprintf(row, sizeof(row), "%s LAST %uB %s %lus", lastScanSourceShort(lastScan.source),
-             static_cast<unsigned>(lastScan.frameBytes), result,
-             static_cast<unsigned long>(ageSeconds));
+    snprintf(row, sizeof(row), "%s LAST %uB %s", lastScanSourceShort(lastScan.source),
+             static_cast<unsigned>(lastScan.frameBytes), result);
   }
+  const uint16_t color = lastScanResultColor(scannerSuppressed ? mfls::Result::REST : lastScan.result);
+  if (!lastScanRenderCache.shouldPaintHeader(row, color)) return;
   const mflcd::Rect& box = HEADER_LAYOUT.lastScan.bounds;
   tft.fillRect(0, box.y, SW, box.height, C_BG);
   drawTextBox(row, box.x, box.y, box.width, box.height,
               HEADER_LAYOUT.lastScan.maxScale, HEADER_LAYOUT.lastScan.minScale, 1,
-              TextAlign::LEFT, lastScanResultColor(scannerSuppressed ? mfls::Result::REST : lastScan.result), true);
-  lastScanHeaderSecond = now / 1000UL;
+              TextAlign::LEFT, color, true);
 }
 
 static bool lastScanDisplayOwnsScreen() {
@@ -4911,7 +4914,8 @@ static bool lastScanDisplayOwnsScreen() {
 }
 
 static void refreshLastScanDisplay() {
-  if (!lastScanDisplayOwnsScreen()) return;
+  lastScanRenderCache.setScreenOwner(lastScanDisplayOwnsScreen());
+  if (!lastScanRenderCache.ownsScreen()) return;
   drawLastScanHeaderRow();
   if (uiState == UiState::READY) drawLastScanReadyDetail();
 }
@@ -4930,32 +4934,42 @@ static void drawFirmwareBuildLabel() {
 }
 
 static void serviceLastScanDisplay() {
-  const uint32_t second = millis() / 1000UL;
-  if (lastScanDisplayOwnsScreen() && second != lastScanHeaderSecond)
+  const bool ownsScreen = lastScanDisplayOwnsScreen();
+  const bool ownershipChanged = lastScanRenderCache.setScreenOwner(ownsScreen);
+  if (!ownsScreen) return;
+  const bool privacyJustExpired = lastScan.count &&
+      millis() - lastScan.atMs >= 60000UL && !lastScanPrivacyExpiredDisplayed;
+  if (privacyJustExpired) lastScanPrivacyExpiredDisplayed = true;
+  if (ownershipChanged || privacyJustExpired)
     refreshLastScanDisplay();
 }
 
 static void drawLastScanReadyDetail() {
-  if (!lastScanDisplayOwnsScreen()) return;
+  lastScanRenderCache.setScreenOwner(lastScanDisplayOwnsScreen());
+  if (!lastScanRenderCache.ownsScreen()) return;
   char line[64];
-  const uint32_t now = millis();
-  const uint32_t frameAge = lastScan.count ? (now - lastScan.atMs) / 1000UL : 0;
-  const uint32_t idleAge = scannerLastByteAt ? (now - scannerLastByteAt) / 1000UL : 0;
+  const uint32_t frameAgeSeconds = lastScan.count
+      ? (millis() - lastScan.atMs) / 1000UL : 0;
   mfls::formatReadyDetailRow(line, sizeof(line), lastScan.count > 0,
-                             scannerSuppressed, scannerByteCount, idleAge,
+                             scannerSuppressed, scannerByteCount, 0,
                              lastScan.source, lastScan.result,
                              lastScan.summary.preview,
-                             lastScan.frameBytes, frameAge);
-  if (scannerSuppressed)
-    drawCenteredTextFit("TẠM NGHỈ QUÉT", SCREEN_LEFT_MARGIN, 204, 216, 24,
-                        FONT_HEADER, FONT_HEADER, 1, C_WARN, true);
-  else
+                             lastScan.frameBytes, frameAgeSeconds);
+  const char* restNotice = scannerSuppressed ? "TẠM NGHỈ QUÉT" : "";
+  const uint16_t restColor = scannerSuppressed ? C_WARN : C_BG;
+  if (lastScanRenderCache.shouldPaintRestNotice(restNotice, restColor)) {
     tft.fillRect(SCREEN_LEFT_MARGIN, 204, 216, 24, C_BG);
+    if (scannerSuppressed) {
+      drawCenteredTextFit("TẠM NGHỈ QUÉT", SCREEN_LEFT_MARGIN, 204, 216, 24,
+                          FONT_HEADER, FONT_HEADER, 1, C_WARN, true);
+    }
+  }
+  const uint16_t color = lastScan.result == mfls::Result::UNKNOWN ? C_WARN : C_MUTED;
+  if (!lastScanRenderCache.shouldPaintReadyDetail(line, color)) return;
   tft.fillRect(SCREEN_LEFT_MARGIN, 230, 216, 24, C_BG);
   drawCenteredTextFit(line, SCREEN_LEFT_MARGIN, 230, 216, 24,
                       FONT_HEADER, FONT_HEADER, 1,
-                      lastScan.result == mfls::Result::UNKNOWN ? C_WARN : C_MUTED,
-                      false);
+                      color, false);
 }
 
 void drawIndustrialHeader(uint16_t statusColor = C_OK) {
@@ -4974,7 +4988,10 @@ void drawIndustrialHeader(uint16_t statusColor = C_OK) {
               HEADER_LAYOUT.deviceNumber.maxScale,
               HEADER_LAYOUT.deviceNumber.minScale, 1, TextAlign::LEFT,
               C_INFO, true);
-  if (lastScanDisplayOwnsScreen()) drawLastScanHeaderRow();
+  if (lastScanDisplayOwnsScreen()) {
+    lastScanRenderCache.invalidateHeader();
+    drawLastScanHeaderRow();
+  }
   drawFirmwareBuildLabel();
   identityDisplayChanges.drawn();
   // Worker screens expose only signal strength; detailed network state remains
@@ -5044,6 +5061,9 @@ void drawStatusGlyph(int16_t cx, int16_t cy, uint16_t color, char glyph) {
 
 void drawReady(uint8_t frame) {
   (void)frame;
+  lastScanRenderCache.invalidate();
+  lastScanPrivacyExpiredDisplayed = lastScan.count &&
+      millis() - lastScan.atMs >= 60000UL;
   if (!rt.bound && enrollmentPending && enrollmentCode[0]) {
     // Fresh server: the admin approves THIS kiosk by matching this code on
     // /kiosk-management. Not a secret (derived from a hash, shown on both sides).
@@ -8218,6 +8238,7 @@ static void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source sou
   lastScan.workflowOutcome.begin();
   lastScan.count++;
   lastScan.atMs = millis();
+  lastScanPrivacyExpiredDisplayed = false;
   lastScan.lookupMs = 0;
   lastScan.elapsedMs = 0;
   lastScan.httpStatus = 0;

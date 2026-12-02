@@ -183,14 +183,13 @@ inline const char* sourceName(Source source) {
 inline void formatUnknownStatusRow(char* output, size_t capacity, Source source,
                                    uint16_t byteCount, uint32_t ageSeconds) {
   if (!output || !capacity) return;
-  std::snprintf(output, capacity, "%s OTHER QR %uB UNKNOWN_QR %lus",
-                sourceName(source), static_cast<unsigned>(byteCount),
-                static_cast<unsigned long>(ageSeconds));
+  (void)ageSeconds;  // Age is available in health; changing UI text each second flickers.
+  std::snprintf(output, capacity, "%s OTHER QR %uB UNKNOWN_QR",
+                sourceName(source), static_cast<unsigned>(byteCount));
 }
 
-// READY detail is rendered from this privacy-safe snapshot after every frame,
-// every result transition, and once per second for age/privacy expiry.
-// `safePreview` must come from summarize(); raw QR bytes never reach this API.
+// READY detail is stable between meaningful frame/result/privacy changes.
+// Age remains available in health; `safePreview` must come from summarize().
 inline void formatReadyDetailRow(char* output, size_t capacity, bool hasFrame,
                                  bool suppressed, uint32_t cumulativeBytes,
                                  uint32_t idleAgeSeconds, Source source,
@@ -198,14 +197,15 @@ inline void formatReadyDetailRow(char* output, size_t capacity, bool hasFrame,
                                  const char* safePreview, uint16_t frameBytes,
                                  uint32_t frameAgeSeconds) {
   if (!output || !capacity) return;
+  (void)idleAgeSeconds;
+  (void)frameAgeSeconds;
   if (!hasFrame) {
     if (suppressed)
       std::snprintf(output, capacity, "TAM NGHI QUET · UART %luB",
                     static_cast<unsigned long>(cumulativeBytes));
     else if (cumulativeBytes)
-      std::snprintf(output, capacity, "UART %luB · CHUA NHAN FRAME · %lus",
-                    static_cast<unsigned long>(cumulativeBytes),
-                    static_cast<unsigned long>(idleAgeSeconds));
+      std::snprintf(output, capacity, "UART %luB · CHUA NHAN FRAME",
+                    static_cast<unsigned long>(cumulativeBytes));
     else
       std::snprintf(output, capacity, "UART: 0 BYTE · CHUA NHAN MA");
     return;
@@ -218,13 +218,11 @@ inline void formatReadyDetailRow(char* output, size_t capacity, bool hasFrame,
     formatUnknownStatusRow(output, capacity, source, frameBytes,
                            frameAgeSeconds);
   } else if (!privacyExpired && safePreview && safePreview[0]) {
-    std::snprintf(output, capacity, "%s · %s · %s · %lus", sourceLabel,
-                  safePreview, resultLabel,
-                  static_cast<unsigned long>(frameAgeSeconds));
+    std::snprintf(output, capacity, "%s · %s · %s", sourceLabel,
+                  safePreview, resultLabel);
   } else {
-    std::snprintf(output, capacity, "%s LAST %uB %s %lus", sourceLabel,
-                  static_cast<unsigned>(frameBytes), resultLabel,
-                  static_cast<unsigned long>(frameAgeSeconds));
+    std::snprintf(output, capacity, "%s LAST %uB %s", sourceLabel,
+                  static_cast<unsigned>(frameBytes), resultLabel);
   }
 }
 
