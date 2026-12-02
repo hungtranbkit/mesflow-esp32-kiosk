@@ -1399,7 +1399,7 @@ void serviceNetworkIndicator(bool force = false);
 void drawError();
 void syncClockFromServer(uint32_t serverEpoch);
 void handleSerialLine(String line);
-bool httpPostJson(const char* path, DynamicJsonDocument& request, DynamicJsonDocument& response, bool auth, bool quick = false, const char* baseOverride = nullptr);
+bool httpPostJson(const char* path, DynamicJsonDocument& request, DynamicJsonDocument& response, bool auth, bool quick = false, const char* baseOverride = nullptr, bool trackLinkState = true);
 
 // ============================================================
 // Offline cache + append-only event journal (LittleFS)
@@ -6563,16 +6563,18 @@ bool httpPostJson(const char* path,
                   DynamicJsonDocument& response,
                   bool auth,
                   bool quick,
-                  const char* baseOverride) {
+                  const char* baseOverride,
+                  bool trackLinkState) {
   noteScannerHttpRequest(baseOverride);
   // Same reconnect-window fix as httpGetJson(), with one exception: `quick`
   // callers skip this explicit Wi-Fi wait and use shorter transport timeouts.
   // They still block the loop during DNS/TLS/response handling; those settings
   // are not a complete request deadline.
-  // START/FINISH (quick=false) is an operator-facing action and gets the wait.
-  const bool wifiUp = quick ? (WiFi.status() == WL_CONNECTED) : waitForWifiBriefly();
+  // START/FINISH (quick=false) gets the wait. The independent OTA channel
+  // never waits for MES reconnect or contributes MES link evidence.
+  const bool wifiUp = (quick || !trackLinkState) ? (WiFi.status() == WL_CONNECTED) : waitForWifiBriefly();
   if (!wifiUp) {
-    recordServerResult(false,true,-1,"POST-wifi");
+    if (trackLinkState) recordServerResult(false,true,-1,"POST-wifi");
     setError(-1, "WiFi chua ket noi");
     return false;
   }
@@ -6632,8 +6634,8 @@ bool httpPostJson(const char* path,
         bool decoded = decodeResponse(http, status, response);
         net.end();
 
-        if (!decoded){recordServerResult(false,false,status,"POST-decode");return false;}
-        recordServerResult(status < 500,false,status,"POST");
+        if (!decoded){if (trackLinkState) recordServerResult(false,false,status,"POST-decode");return false;}
+        if (trackLinkState) recordServerResult(status < 500,false,status,"POST");
         Serial.printf("[GET OK] HTTP=%d json_used=%u heap=%u\n", status,
                       static_cast<unsigned>(response.memoryUsage()),
                       static_cast<unsigned>(ESP.getFreeHeap()));
@@ -6660,7 +6662,7 @@ bool httpPostJson(const char* path,
   }
 
   setError(lastStatus, lastMessage.c_str());
-  recordServerResult(false,false,lastStatus,"POST");
+  if (trackLinkState) recordServerResult(false,false,lastStatus,"POST");
   return false;
 }
 
@@ -7382,7 +7384,7 @@ static bool otaEvent(const char* status, const char* errorCode = "", const char*
   req["timestamp"] = currentEpoch();
   const bool previousSuppress = suppressNetworkUiErrors;
   suppressNetworkUiErrors = true;  // background OTA never hijacks the LCD (no ERROR_STATE)
-  const bool ok = httpPostJson("/api/esp-ota/event", req, resp, true, false, base);
+  const bool ok = httpPostJson("/api/esp-ota/event", req, resp, true, false, base, false);
   suppressNetworkUiErrors = previousSuppress;
   return mfota::eventAcknowledged(ok, resp.containsKey("ok"), resp["ok"] | false,
                                   resp.containsKey("applied"), resp["applied"] | false);
@@ -7624,12 +7626,50 @@ static void checkForOta() {
   performOtaUpdate();
 }
 
-static void otaCheckTask(void*) {
-  checkForOta();
+// The poll owns its timestamps/result while the OTA reservation is held.
+// Reconnect may consume the link-ready edge, but must not erase that result
+// or queue a second immediate poll after the owner publishes completion.
+static void noteOtaLinkReady() {
+  bool reset = false;
+  portENTER_CRITICAL(&otaSleepMux);
+  if (rt.bound && rt.online && !otaLinkReady) {
+    otaLinkReady = true;
+    if (!otaSleepGate.ota) {
+      lastOtaCheckAt = 0;
+      otaCheckSucceeded = false;
+      otaAvailableWaitingIdle = false;
+      reset = true;
+    }
+  }
+  portEXIT_CRITICAL(&otaSleepMux);
+  if (reset) Serial.println("[OTA] LINK_READY immediate check scheduled");
+}
+
+static bool reserveOtaCheck() {
+  bool reserved = false;
+  portENTER_CRITICAL(&otaSleepMux);
+  // Do not even read the owner's mutable poll state until it releases the gate.
+  if (!otaSleepGate.ota) {
+    const uint32_t interval = otaAvailableWaitingIdle || !otaCheckSucceeded ? otaRetryIntervalMs() : OTA_CHECK_INTERVAL_MS;
+    if (!lastOtaCheckAt || millis() - lastOtaCheckAt >= interval) {
+      reserved = otaSleepGate.beginOta();
+      if (reserved) otaCheckTaskRunning = true;
+    }
+  }
+  portEXIT_CRITICAL(&otaSleepMux);
+  return reserved;
+}
+
+static void releaseOtaCheck() {
   portENTER_CRITICAL(&otaSleepMux);
   otaCheckTaskRunning = false;
   otaSleepGate.endOta();
   portEXIT_CRITICAL(&otaSleepMux);
+}
+
+static void otaCheckTask(void*) {
+  checkForOta();
+  releaseOtaCheck();
   vTaskDelete(nullptr);
 }
 
@@ -7650,19 +7690,10 @@ static void scheduleOtaCheck() {
   }
   if (otaCheckTaskRunning || !rt.bound || WiFi.status() != WL_CONNECTED || !rt.online) return;
   if(!backgroundMemoryAllowed())return;
-  const uint32_t interval = otaAvailableWaitingIdle || !otaCheckSucceeded ? otaRetryIntervalMs() : OTA_CHECK_INTERVAL_MS;
-  if (lastOtaCheckAt && millis() - lastOtaCheckAt < interval) return;
-  portENTER_CRITICAL(&otaSleepMux);
-  const bool otaReserved = otaSleepGate.beginOta();
-  if (otaReserved) otaCheckTaskRunning = true;
-  portEXIT_CRITICAL(&otaSleepMux);
-  if (!otaReserved) return;
+  if (!reserveOtaCheck()) return;
   // HTTPS + ArduinoJson parsing uses more stack than the normal UI task.
   if (xTaskCreatePinnedToCore(otaCheckTask, "mesflow-ota-check", 24576, nullptr, 1, nullptr, 0) != pdPASS) {
-    portENTER_CRITICAL(&otaSleepMux);
-    otaCheckTaskRunning = false;
-    otaSleepGate.endOta();
-    portEXIT_CRITICAL(&otaSleepMux);
+    releaseOtaCheck();
     Serial.println("[OTA] Cannot allocate OTA check task");
   }
 }
@@ -10264,15 +10295,9 @@ void maintainConnection() {
     // Do not block scanner/UI while waiting for station binding.
     return;
   }
-  // A newly restored MES link gets an immediate OTA check instead of waiting
-  // for the normal cooldown.  This also covers bind completion after boot.
-  if (rt.bound && rt.online && !otaLinkReady) {
-    otaLinkReady = true;
-    lastOtaCheckAt = 0;
-    otaCheckSucceeded = false;
-    otaAvailableWaitingIdle = false;
-    Serial.println("[OTA] LINK_READY immediate check scheduled");
-  }
+  // A newly restored MES link gets an immediate OTA check only when no
+  // existing poll owns the reservation (including its completion window).
+  noteOtaLinkReady();
   // Do not start background network/flash work while scanner input or a
   // just-completed operator action is being handled by the foreground loop.
   if(scannerFrameLength>0||(lastUserActionAt&&millis()-lastUserActionAt<1500UL))return;
