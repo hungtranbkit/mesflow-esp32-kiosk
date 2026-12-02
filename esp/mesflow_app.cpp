@@ -360,6 +360,7 @@ static bool scannerFrameOverflow = false;
 static uint32_t scannerLastByteAt = 0;
 static mfscancap::Capture scannerCompareCapture;
 static char scannerCompareAbortReason[32] = "";
+static uint32_t scannerCompareLastQueueCheckAt = 0;
 static bool pendingWebCommandReady = false;
 static uint32_t scannerByteCount = 0;
 static uint32_t scannerFrameCount = 0;
@@ -3831,10 +3832,10 @@ static bool scannerCompareTargetAllowed() {
 #endif
 }
 
-static mfscancap::Guards scannerCompareGuards(bool inspectFiles = true) {
+static mfscancap::Guards scannerCompareGuards(bool inspectActionQueue = true) {
   const bool queuesOrWork = !rt.bound || !offlineJournalHealthy ||
       !pendingOfflineCountCacheValid || countPendingOfflineEvents() != 0 ||
-      (inspectFiles && actionQueueCount() != 0) || offlineSessionCount != 0 || hasPendingTransaction() ||
+      (inspectActionQueue && actionQueueCount() != 0) || offlineSessionCount != 0 || hasPendingTransaction() ||
       rt.hasWorker || rt.hasOperation || rt.activeSessionId != 0 || openOpCount != 0;
   return {
       scannerSuppressed || !scannerRestClockValid || scannerRestBoundaryDiscarding,
@@ -3844,7 +3845,8 @@ static mfscancap::Guards scannerCompareGuards(bool inspectFiles = true) {
   };
 }
 
-static const char* scannerCompareEligibility(bool requireEmptyUart) {
+static const char* scannerCompareEligibility(bool requireEmptyUart,
+                                             bool inspectActionQueue) {
   if (!scannerCompareTargetAllowed()) return "DEV_TARGET_MISMATCH";
   if (scannerSuppressed || !scannerRestClockValid || scannerRestBoundaryDiscarding)
     return "SCANNER_NOT_ACTIVE";
@@ -3852,7 +3854,8 @@ static const char* scannerCompareEligibility(bool requireEmptyUart) {
   if (otaInstallInProgress || otaCheckTaskRunning || otaAvailableSince)
     return "OTA_BUSY";
   if (uiState != UiState::READY || !offlineJournalHealthy || !pendingOfflineCountCacheValid ||
-      countPendingOfflineEvents() != 0 || (requireEmptyUart && actionQueueCount() != 0) ||
+      countPendingOfflineEvents() != 0 ||
+      (inspectActionQueue && actionQueueCount() != 0) ||
       offlineSessionCount != 0 ||
       hasPendingTransaction() || rt.hasWorker || rt.hasOperation || rt.activeSessionId != 0 ||
       openOpCount != 0 || keypadTestActive || keypadCalibrationRequested ||
@@ -3908,15 +3911,17 @@ static String scannerCompareCommand(const String& command) {
   if (command == "scanner-compare cancel") {
     scannerCompareCapture.cancel();
     scannerCompareAbortReason[0] = '\0';
+    scannerCompareLastQueueCheckAt = 0;
     return "scanner-compare state=IDLE; capture cleared; dispatch=NEVER\n";
   }
   if (!scannerCompareTargetAllowed()) return "scanner-compare DISABLED=DEV_TARGET_MISMATCH\n";
   if (command == "scanner-compare status") return scannerCompareStatusText();
-  const char* reason = scannerCompareEligibility(true);
+  const char* reason = scannerCompareEligibility(true, true);
   if (reason) return String("scanner-compare REFUSED=") + reason + "\n";
   if (!scannerCompareCapture.arm(millis(), scannerCompareGuards()))
     return "scanner-compare REFUSED=GUARD_CHANGED\n";
   scannerCompareAbortReason[0] = '\0';
+  scannerCompareLastQueueCheckAt = millis();
   return "scanner-compare ARMED; scan one known non-sensitive DEV QA code within 10s; no business dispatch\n";
 }
 
@@ -8965,10 +8970,14 @@ void readScannerCommands() {
   updateScannerRest();
   observeScannerUartErrors();
   if (scannerCompareCapture.state() == mfscancap::State::ARMED) {
-    const char* blocked = scannerCompareEligibility(false);
+    const uint32_t guardNow = millis();
+    const bool inspectActionQueue =
+        static_cast<uint32_t>(guardNow - scannerCompareLastQueueCheckAt) >= 250UL;
+    if (inspectActionQueue) scannerCompareLastQueueCheckAt = guardNow;
+    const char* blocked = scannerCompareEligibility(false, inspectActionQueue);
     if (blocked) {
       safeCopy(scannerCompareAbortReason, sizeof(scannerCompareAbortReason), blocked);
-      mfscancap::Guards stopped = scannerCompareGuards(false);
+      mfscancap::Guards stopped = scannerCompareGuards(inspectActionQueue);
       stopped.transactionPending = true;  // The capture-only reader must fail closed.
       scannerCompareCapture.poll(millis(), stopped);
       Serial.printf("[SCANNER COMPARE] state=ABORTED reason=%s; raw capture discarded\n",
@@ -8984,7 +8993,7 @@ void readScannerCommands() {
       scannerCompareCapture.push(static_cast<uint8_t>(raw), atMs);
     }
     const mfscancap::Poll poll =
-        scannerCompareCapture.poll(millis(), scannerCompareGuards(false));
+        scannerCompareCapture.poll(millis(), scannerCompareGuards(inspectActionQueue));
     if (poll == mfscancap::Poll::COMPLETE) {
       const String summary = scannerCompareStatusText();
       Serial.printf("[SCANNER COMPARE] %s", summary.c_str());

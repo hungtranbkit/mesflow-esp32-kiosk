@@ -44,6 +44,11 @@ class ScannerCompareCaptureContractTests(unittest.TestCase):
         self.assertNotIn("handleSerialLine", command)
         self.assertNotIn("HTTP", command)
 
+    def test_capture_rechecks_queue_without_requiring_uart_empty(self):
+        self.assertIn("scannerCompareEligibility(false, inspectActionQueue)", SOURCE)
+        self.assertIn("(inspectActionQueue && actionQueueCount() != 0)", SOURCE)
+        self.assertIn("scannerCompareLastQueueCheckAt", SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,8 @@ uint32_t scannerFrameObservedBytes = 0, scannerLastByteAt = 0, scannerByteCount 
 uint32_t scannerFrameCount = 0, scannerSuppressedByteCount = 0;
 mfscancap::Capture scannerCompareCapture;
 char scannerCompareAbortReason[32] = "";
+uint32_t scannerCompareLastQueueCheckAt = 0;
+bool simulatedActionQueueNonempty = false;
 bool scannerFrameOverflow = false;
 bool scannerSuppressed = false, maintenanceMode = false, setupPortalActive = false;
 bool scannerRestScheduleSuppressed = false, scannerRestBoundaryDiscarding = false;
@@ -144,7 +146,9 @@ void safeCopy(char* destination, size_t capacity, const char* source) {
   std::snprintf(destination, capacity, "%s", source ? source : "");
 }
 mfscancap::Guards scannerCompareGuards(bool = true) { return {}; }
-const char* scannerCompareEligibility(bool) { return nullptr; }
+const char* scannerCompareEligibility(bool, bool inspectActionQueue) {
+  return inspectActionQueue && simulatedActionQueueNonempty ? "WORK_OR_MODE_BUSY" : nullptr;
+}
 String scannerCompareStatusText() { return "summary=metadata-only"; }
 using mfqr::isOperationQr;
 unsigned businessCalls = 0;
@@ -161,6 +165,7 @@ static void clearScannerFrame();
 
 void reset() {
   scannerCompareCapture.cancel(); scannerCompareAbortReason[0] = '\0';
+  scannerCompareLastQueueCheckAt = 0; simulatedActionQueueNonempty = false;
   scannerUartPolicy = {}; scannerUartMailbox = {}; ScannerSerial = {};
   scannerBaud = 115200; clearScannerFrame(); scannerLastByteAt = 0;
   scannerByteCount = scannerFrameCount = scannerSuppressedByteCount = 0;
@@ -223,6 +228,17 @@ int main() {
   assert(scannerCompareCapture.bufferCleared());
   assert(logs.find("WF|EMP|QA-TEST-000001") == std::string::npos);
   assert(logs.find("summary=metadata-only") != std::string::npos);
+
+  reset();
+  assert(scannerCompareCapture.arm(clockMs, {}));
+  for (unsigned char byte : std::string("WF|EMP|QA")) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
+  assert(scannerCompareCapture.state() == mfscancap::State::ARMED);
+  simulatedActionQueueNonempty = true;
+  clockMs += 250; readScannerCommands();
+  assert(scannerCompareCapture.state() == mfscancap::State::ABORTED);
+  assert(scannerCompareCapture.result() == nullptr && scannerCompareCapture.bufferCleared());
+  assert(businessCalls == 0);
 
   reset();
   for (unsigned i = 0; i < 100; ++i) { clockMs += 1000; readScannerCommands(); }

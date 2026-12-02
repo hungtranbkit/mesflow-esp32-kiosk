@@ -51,6 +51,13 @@ static void strictAsciiAndUtf8PrefixTests() {
   c = compare(padded.data(), padded.size(), true);
   assert(c.currentFirst.strictPrefix && c.archivedFirst.strictPrefix);
 
+  // The legacy decoder removes embedded controls before classification;
+  // current CR/LF framing ends the first frame at the delimiter.
+  auto embeddedControl = bytes("WF|\r\nEMP|QA-04");
+  c = compare(embeddedControl.data(), embeddedControl.size(), true);
+  assert(c.currentFirst.kind == Kind::OTHER && !c.currentFirst.strictPrefix);
+  assert(c.archivedFirst.kind == Kind::EMPLOYEE && c.archivedFirst.strictPrefix);
+
   auto bom = bytes(std::string("  \xef\xbb\xbfWF|EMP|QA-01\r", 18));
   c = compare(bom.data(), bom.size(), true);
   assert(c.leadingUtf8Bom);

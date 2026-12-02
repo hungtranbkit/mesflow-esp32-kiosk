@@ -72,7 +72,10 @@ inline bool prefixAt(const TimedByte* bytes, size_t begin, size_t end,
   bool leadingTrimComplete = false;
   for (size_t i = begin; i < end && matched < prefixLength; ++i) {
     const uint8_t value = bytes[i].value;
-    if (value == '\r' || value == '\n') break;
+    // The old decoder and the current decoder both remove control bytes
+    // before strict prefix classification. Framing boundaries are modeled
+    // separately by compare(); a CR/LF inside an archived frame is data to
+    // the framer, but not data to the decoder.
     if (!dataByte(value)) continue;
     if (!leadingTrimComplete && value == ' ') continue; // String.trim() leading space.
     leadingTrimComplete = true;
