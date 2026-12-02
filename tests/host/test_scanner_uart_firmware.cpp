@@ -9,6 +9,7 @@
 #include "mesflow_scanner_uart_policy.h"
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_last_scan_policy.h"
+#include "mesflow_scanner_rest_policy.h"
 
 // Deterministic failure avoids libc abort/core-dump behavior under a restricted
 // runner, and lets mutation checks distinguish regressions from runner failures.
@@ -102,6 +103,8 @@ uint32_t scannerFrameObservedBytes = 0, scannerLastByteAt = 0, scannerByteCount 
 uint32_t scannerFrameCount = 0, scannerSuppressedByteCount = 0;
 bool scannerFrameOverflow = false;
 bool scannerSuppressed = false, maintenanceMode = false, setupPortalActive = false;
+bool scannerRestScheduleSuppressed = false, scannerRestBoundaryDiscarding = false;
+uint32_t scannerRestBoundaryLastByteAt = 0;
 bool keypadTestActive = false, keypadCalibrationRequested = false;
 bool keypadCalibrationInProgress = false, recoveryMenuActive = false;
 bool safeDegradedMode = false, offlineJournalHealthy = true;
@@ -118,11 +121,13 @@ struct LastScan { mfls::Result result = mfls::Result::NONE; mfls::Summary summar
 struct LastScanCompletion {
   bool active = false;
   uint32_t startedAt = 0, previousHttpGeneration = 0;
+  UiState stateBeforeScan = UiState::READY;
   ~LastScanCompletion() {} // The business completion/UI boundary is not under test.
 };
 bool scannerProbeProfileSupported() { return profileSupported; }
 bool hasPendingTransaction() { return pendingTransaction; }
 void updateScannerRest() {} // Explicit test inputs own rest state.
+void scannerRestDisplayChanged() {}
 void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source,
                     mfls::Result result, uint32_t) {
   lastScan.result = result;
@@ -130,6 +135,7 @@ void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source,
 }
 void drawSimple(const char*, const char*, const char*, const char*, int) {}
 void drawLastScanHeaderRow() {}
+void refreshLastScanDisplay() {}
 using mfqr::isOperationQr;
 unsigned businessCalls = 0;
 std::string businessInput;
@@ -148,6 +154,8 @@ void reset() {
   scannerBaud = 115200; clearScannerFrame(); scannerLastByteAt = 0;
   scannerByteCount = scannerFrameCount = scannerSuppressedByteCount = 0;
   scannerSuppressed = maintenanceMode = setupPortalActive = keypadTestActive = false;
+  scannerRestScheduleSuppressed = scannerRestBoundaryDiscarding = false;
+  scannerRestBoundaryLastByteAt = 0;
   keypadCalibrationRequested = keypadCalibrationInProgress = recoveryMenuActive = false;
   safeDegradedMode = otaInstallInProgress = otaCheckTaskRunning = false;
   scannerDispatchInProgress = pendingTransaction = false;
@@ -294,10 +302,25 @@ int main() {
   clockMs += 3001; frame(qr); assert(businessCalls == 2);
   reset(); burst(); frame("not a QR");
   assert(!scannerUartPolicy.confirmed && scannerUartPolicy.streak == 1 && businessCalls == 0);
+  assert(lastScan.result == mfls::Result::UNKNOWN && lastScan.summary.kind == mfls::Kind::OTHER);
   reset(); frame(std::string(300, 'W'));
   assert(lastScan.result == mfls::Result::FRAME_ERROR && businessCalls == 0 && !scannerUartPolicy.confirmed);
-  reset(); scannerSuppressed = true; frame("WF|EMP|REST01");
+  reset(); scannerRestScheduleSuppressed = true; scannerSuppressed = true;
+  for (unsigned char byte : std::string("WF|EMP|REST-QUEUED\r")) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
   assert(lastScan.result == mfls::Result::REST && businessCalls == 0 && !scannerUartPolicy.confirmed);
+  reset(); scannerRestBoundaryDiscarding = true; scannerSuppressed = true;
+  scannerRestBoundaryLastByteAt = clockMs;
+  for (unsigned char byte : std::string("WF|EMP|REST-EXIT-QUEUED\r")) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
+  assert(lastScan.result == mfls::Result::REST && businessCalls == 0);
+  assert(scannerRestBoundaryDiscarding && scannerRestBoundaryLastByteAt == clockMs);
+  clockMs += SCANNER_FRAME_TIMEOUT_MS;
+  readScannerCommands();
+  assert(!scannerRestBoundaryDiscarding && !scannerSuppressed && businessCalls == 0);
+  for (unsigned char byte : std::string("WF|EMP|ACTIVE-AFTER-REST\r")) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
+  assert(businessCalls == 1);
   reset(); safeDegradedMode = true; frame("WF|EMP|SAFE01");
   assert(lastScan.result == mfls::Result::SAFE_MODE && businessCalls == 0 && !scannerUartPolicy.confirmed);
   reset();
@@ -306,5 +329,5 @@ int main() {
   clockMs += 49; readScannerCommands(); assert(businessCalls == 0);
   clockMs += 1; readScannerCommands(); assert(businessCalls == 1);
 #endif
-  std::puts("Actual UART callback, recovery, gates, saved/manual mode and UTF8 dispatch: PASS");
+  std::puts("Actual UART callback, recovery, gates, rest-boundary discard, saved/manual mode and UTF8 dispatch: PASS");
 }

@@ -57,6 +57,7 @@
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_last_scan_policy.h"
+#include "mesflow_header_layout.h"
 #include "mesflow_usb_console_policy.h"
 #include "mesflow_vietnamese_font.h"
 
@@ -377,8 +378,13 @@ static uint32_t scannerHttpGeneration = 0;
 static mfscan::Config scannerRest{true, 22 * 60, 6 * 60};
 static bool scannerSuppressed = false;
 static bool scannerRestClockValid = false;
+static bool scannerRestScheduleSuppressed = false;
+static bool scannerRestBoundaryDiscarding = false;
+static uint32_t scannerRestBoundaryLastByteAt = 0;
 void drawReady(uint8_t frame = 0);
 static void drawLastScanHeaderRow();
+static void drawLastScanReadyDetail();
+static void refreshLastScanDisplay();
 static void scannerRestDisplayChanged();
 static void loadScannerRestConfig() {
   Preferences p;
@@ -394,12 +400,23 @@ static void updateScannerRest() {
   const bool valid = now >= 1704067200 && localtime_r(&now, &local) != nullptr;
   const uint16_t minute = valid ? local.tm_hour * 60 + local.tm_min : 0;
   const bool next = mfscan::suppressed(scannerRest, valid, minute);
-  if (next != scannerSuppressed || valid != scannerRestClockValid) {
+  if (next != scannerRestScheduleSuppressed || valid != scannerRestClockValid) {
     // A partial frame never crosses the business-input boundary. During rest,
     // readScannerCommands() captures a bounded, masked diagnostic frame only.
     scannerFrameLength = 0; scannerFrameObservedBytes = 0; scannerFrameOverflow = false;
-    scannerSuppressed = next; scannerRestClockValid = valid;
-    Serial.printf("[SCANNER WINDOW] input=%s clock=%s (power unchanged)\n", next ? "SUPPRESSED" : "ACTIVE", valid ? "VALID" : "UNAVAILABLE");
+    const bool wasScheduledRest = scannerRestScheduleSuppressed;
+    scannerRestScheduleSuppressed = next;
+    if (mfscan::leavingSuppressedWindow(wasScheduledRest, next)) {
+      // Bytes queued during rest remain diagnostic-only until one complete
+      // frame timeout passes with an empty UART.
+      scannerRestBoundaryDiscarding = true;
+      scannerRestBoundaryLastByteAt = millis();
+    } else if (next) {
+      scannerRestBoundaryDiscarding = false;
+    }
+    scannerRestClockValid = valid;
+    scannerSuppressed = mfscan::inputSuppressed(next, scannerRestBoundaryDiscarding);
+    Serial.printf("[SCANNER WINDOW] input=%s clock=%s (power unchanged)\n", scannerSuppressed ? "SUPPRESSED" : "ACTIVE", valid ? "VALID" : "UNAVAILABLE");
     scannerRestDisplayChanged();
   }
 }
@@ -603,12 +620,22 @@ constexpr int16_t HEADER_H = 36;
 constexpr int16_t SCREEN_LEFT_MARGIN = 12;
 constexpr int16_t SCREEN_RIGHT_MARGIN = 12;
 constexpr int16_t HEADER_Y = 0;
-constexpr int16_t TITLE_Y = 52;
 constexpr int16_t CONTENT_TOP = 94;
 constexpr int16_t CONTENT_BOTTOM = 260;
 constexpr int16_t FOOTER_Y = 272;
 constexpr int16_t FOOTER_H = 48;
 constexpr int16_t UI_MARGIN = SCREEN_LEFT_MARGIN;
+constexpr auto HEADER_LAYOUT = mflcd::headerLayout240x320();
+static_assert(SW == HEADER_LAYOUT.screen.width && SH == HEADER_LAYOUT.screen.height,
+              "header layout must match the production LCD geometry");
+static_assert(HEADER_H == HEADER_LAYOUT.header.height,
+              "Last Scan row must remain below the fixed header band");
+static_assert(!mflcd::rectanglesOverlap(HEADER_LAYOUT.lastScan.bounds,
+                                        HEADER_LAYOUT.pageTitle),
+              "Last Scan status must not overlap page titles");
+static_assert(!mflcd::rectanglesOverlap(HEADER_LAYOUT.lastScan.bounds,
+                                        HEADER_LAYOUT.sectionLabel),
+              "Last Scan status must not overlap section labels");
 constexpr uint8_t FONT_HEADER = 1;
 constexpr uint8_t FONT_TITLE = 3;
 constexpr uint8_t FONT_SECTION = 2;
@@ -675,6 +702,7 @@ static void serviceRuntimeKeypadCalibration();
 static void enterMaintenanceMode(bool duringBoot);
 static void openRecoveryMenu();
 extern bool recoveryMenuActive;
+static int recoveryCountdownShown = -1;
 static bool recoveryInfoActive = false;
 void handleKeypadKey(char key);
 static void exitMaintenanceMode();
@@ -1161,14 +1189,9 @@ int16_t touchSliderValue = 50;
 // changes, so it does not flicker or waste SPI bandwidth.
 constexpr time_t MIN_VALID_EPOCH = 1700000000;
 // 240px header: name + stable ID on the left, clock and signal at the right.
-constexpr int16_t CLOCK_X = 150;
-constexpr int16_t CLOCK_Y = 6;
-constexpr int16_t CLOCK_W = 56;
-constexpr int16_t CLOCK_H = 22;
-
 // Header network indicator: blinking green means Wi-Fi + MES connection are alive.
-constexpr int16_t NET_LED_X = 220;
-constexpr int16_t NET_LED_Y = 19;
+constexpr int16_t NET_LED_X = HEADER_LAYOUT.networkIndicator.x + 10;
+constexpr int16_t NET_LED_Y = HEADER_LAYOUT.networkIndicator.y + 10;
 constexpr uint32_t NET_LED_BLINK_MS = 1200;
 uint32_t lastNetLedBlinkAt = 0;
 bool netLedOn = false;
@@ -2411,7 +2434,8 @@ static bool findUiGlyph(const MesflowFont* font, uint32_t codepoint, MesflowGlyp
 
 static int16_t measureUiText(const char* text, uint8_t size) {
   if (!text) return 0;
-  if (size >= 4) return strlen(text) * 6 * size; // quantity path is ASCII digits only
+  if (size >= mflcd::kLegacyTftTextScaleThreshold)
+    return strlen(text) * 6 * size; // quantity path is ASCII digits only
   const MesflowFont* font = uiFont(size); int16_t width = 0;
   const char* cursor = text;
   while (*cursor) {
@@ -2436,7 +2460,7 @@ void printText(int16_t x, int16_t y, const char* text, uint8_t size = 1,
                uint16_t color = C_TEXT, bool bold = false) {
   (void)bold; // subset assets use Arial Bold consistently
   if (!text) return;
-  if (size >= 4) {
+  if (size >= mflcd::kLegacyTftTextScaleThreshold) {
     tft.setTextWrap(false); tft.setTextSize(size); tft.setTextColor(color); tft.setCursor(x, y); tft.print(text);
     return;
   }
@@ -2476,7 +2500,9 @@ void drawTextBox(const char* text, int16_t x, int16_t y, int16_t width, int16_t 
   if (!text || !text[0] || width <= 0 || height <= 0 || maxLines == 0) return;
   String source(text); source.replace("\n", " "); source.trim();
   for (int size = maxSize; size >= minSize; --size) {
-    const int16_t lineH = size >= 4 ? 8 * size + 3 : uiFont(size)->lineHeight;
+    const int16_t lineH = size >= mflcd::kLegacyTftTextScaleThreshold
+                              ? 8 * size + 3
+                              : uiFont(size)->lineHeight;
     const uint8_t allowed = min<uint8_t>(min<uint8_t>(maxLines, 4), height / lineH);
     if (allowed == 0) continue;
     String lines[4]; uint8_t count = 0; int pos = 0;
@@ -2533,14 +2559,14 @@ void drawCenteredTextFit(const char* text, int16_t x, int16_t y, int16_t width, 
 }
 
 void drawPageTitle(const char* title, uint16_t color = C_TEXT) {
-  drawCenteredTextFit(title, SCREEN_LEFT_MARGIN, TITLE_Y,
-                      SW - SCREEN_LEFT_MARGIN - SCREEN_RIGHT_MARGIN, 58,
+  const mflcd::Rect& region = HEADER_LAYOUT.pageTitle;
+  drawCenteredTextFit(title, region.x, region.y, region.width, region.height,
                       FONT_TITLE, FONT_TITLE - 1, 2, color, true);
 }
 
 void drawSectionLabel(const char* label) {
-  drawTextBox(label, SCREEN_LEFT_MARGIN, 44,
-              SW - SCREEN_LEFT_MARGIN - SCREEN_RIGHT_MARGIN, 24,
+  const mflcd::Rect& region = HEADER_LAYOUT.sectionLabel;
+  drawTextBox(label, region.x, region.y, region.width, region.height,
               FONT_HEADER, FONT_HEADER, 1, TextAlign::LEFT, C_MUTED, true);
 }
 
@@ -2616,12 +2642,11 @@ void drawTopClock(bool force) {
   if (!force && minuteKey == lastClockMinuteKey) return;
   lastClockMinuteKey = minuteKey;
 
-  tft.fillRect(CLOCK_X, CLOCK_Y, CLOCK_W, CLOCK_H, C_BG);
-  tft.setTextWrap(false);
-  tft.setTextSize(FONT_HEADER);
-  tft.setTextColor(valid ? C_INFO : C_MUTED, C_BG);
-  tft.setCursor(CLOCK_X + 16, CLOCK_Y + 7);
-  tft.print(text);
+  const mflcd::Rect& box = HEADER_LAYOUT.clock.bounds;
+  tft.fillRect(box.x, box.y, box.width, box.height, C_BG);
+  drawTextBox(text, box.x, box.y, box.width, box.height,
+              HEADER_LAYOUT.clock.maxScale, HEADER_LAYOUT.clock.minScale, 1,
+              TextAlign::CENTER, valid ? C_INFO : C_MUTED, true);
 }
 
 void serviceNetworkIndicator(bool force) {
@@ -2638,7 +2663,8 @@ void serviceNetworkIndicator(bool force) {
   lastDrawnServerState = link;
   const uint16_t color = !wifi ? C_ERR :
       (serverLinkState == ServerLinkState::AVAILABLE ? C_OK : C_WARN);
-  tft.fillRect(NET_LED_X - 10, NET_LED_Y - 10, 25, 21, C_BG);
+  const mflcd::Rect& indicator = HEADER_LAYOUT.networkIndicator;
+  tft.fillRect(indicator.x, indicator.y, indicator.width, indicator.height, C_BG);
   for (int i = 0; i < 3; ++i) {
     const int16_t h = 4 + i * 4;
     const int16_t x = NET_LED_X - 8 + i * 7;
@@ -4834,7 +4860,7 @@ static void drawLastScanHeaderRow() {
     memmove(preview + 2, preview + 5, strlen(preview + 5) + 1);
     preview[0] = 'I'; preview[1] = 'D';
   }
-  char row[44];
+  char row[64];
   const uint32_t now = millis();
   const uint32_t ageSeconds = lastScan.count ? (now - lastScan.atMs) / 1000UL : 0;
   const bool privacyExpired = lastScan.count && ageSeconds >= 60UL;
@@ -4847,6 +4873,9 @@ static void drawLastScanHeaderRow() {
                scannerRest.end / 60, scannerRest.end % 60);
     else snprintf(row, sizeof(row), "UART CHUA NHAN MA · %lu BYTE",
                   static_cast<unsigned long>(scannerByteCount));
+  } else if (!scannerSuppressed && lastScan.result == mfls::Result::UNKNOWN) {
+    mfls::formatUnknownStatusRow(row, sizeof(row), lastScan.source,
+                                 lastScan.frameBytes, ageSeconds);
   } else if (hasPreview) {
     const char* source = lastScanSourceShort(lastScan.source);
     snprintf(row, sizeof(row), "%s %s %s %uB %lus", source, preview, result,
@@ -4857,10 +4886,32 @@ static void drawLastScanHeaderRow() {
              static_cast<unsigned>(lastScan.frameBytes), result,
              static_cast<unsigned long>(ageSeconds));
   }
-  tft.fillRect(0, HEADER_H, SW, 15, C_BG);
-  drawTextBox(row, 6, HEADER_H, SW - 12, 15, FONT_HEADER, FONT_HEADER, 1,
+  const mflcd::Rect& box = HEADER_LAYOUT.lastScan.bounds;
+  tft.fillRect(0, box.y, SW, box.height, C_BG);
+  drawTextBox(row, box.x, box.y, box.width, box.height,
+              HEADER_LAYOUT.lastScan.maxScale, HEADER_LAYOUT.lastScan.minScale, 1,
               TextAlign::LEFT, lastScanResultColor(scannerSuppressed ? mfls::Result::REST : lastScan.result), true);
   lastScanHeaderSecond = now / 1000UL;
+}
+
+static bool lastScanDisplayOwnsScreen() {
+  const mflcd::ScreenOwner screen =
+      uiState == UiState::BOOT ? mflcd::ScreenOwner::BOOT :
+      uiState == UiState::WIFI ? mflcd::ScreenOwner::WIFI_SETUP :
+      uiState == UiState::BINDING ? mflcd::ScreenOwner::BINDING :
+      uiState == UiState::TOUCH_TEST ? mflcd::ScreenOwner::TOUCH_DIAGNOSTIC :
+                                      mflcd::ScreenOwner::PRODUCTION;
+  return mflcd::lastScanMayDraw(
+      screen, {maintenanceMode, setupPortalActive, keypadTestActive,
+               keypadCalibrationRequested || keypadCalibrationInProgress,
+               recoveryMenuActive, recoveryCountdownShown >= 0,
+               enrollmentPending, otaInstallInProgress});
+}
+
+static void refreshLastScanDisplay() {
+  if (!lastScanDisplayOwnsScreen()) return;
+  drawLastScanHeaderRow();
+  if (uiState == UiState::READY) drawLastScanReadyDetail();
 }
 
 static void drawFirmwareBuildLabel() {
@@ -4868,59 +4919,60 @@ static void drawFirmwareBuildLabel() {
   suffix = suffix ? suffix + 1 : FW_BUILD_ID;
   if (*suffix == 'g') ++suffix;
   char label[24];
-  snprintf(label, sizeof(label), "%.6s %.7s", FW_VERSION, suffix);
-  // A single 8-pixel line below the clock; the scan strip is below the header.
-  tft.fillRect(136, 28, 83, 8, C_BG);
-  tft.setTextSize(1);
-  tft.setTextColor(C_MUTED, C_BG);
-  tft.setCursor(136, 28);
-  tft.print(label);
+  snprintf(label, sizeof(label), "%.6s %.6s", FW_VERSION, suffix);
+  const mflcd::Rect& box = HEADER_LAYOUT.build.bounds;
+  tft.fillRect(box.x, box.y, box.width, box.height, C_BG);
+  drawTextBox(label, box.x, box.y, box.width, box.height,
+              HEADER_LAYOUT.build.maxScale, HEADER_LAYOUT.build.minScale, 1,
+              TextAlign::LEFT, C_MUTED, false);
 }
 
 static void serviceLastScanDisplay() {
   const uint32_t second = millis() / 1000UL;
-  if (second != lastScanHeaderSecond) drawLastScanHeaderRow();
+  if (lastScanDisplayOwnsScreen() && second != lastScanHeaderSecond)
+    refreshLastScanDisplay();
 }
 
 static void drawLastScanReadyDetail() {
+  if (!lastScanDisplayOwnsScreen()) return;
   char line[64];
-  if (scannerSuppressed) {
+  const uint32_t now = millis();
+  const uint32_t frameAge = lastScan.count ? (now - lastScan.atMs) / 1000UL : 0;
+  const uint32_t idleAge = scannerLastByteAt ? (now - scannerLastByteAt) / 1000UL : 0;
+  mfls::formatReadyDetailRow(line, sizeof(line), lastScan.count > 0,
+                             scannerSuppressed, scannerByteCount, idleAge,
+                             lastScan.source, lastScan.result,
+                             lastScan.summary.preview,
+                             lastScan.frameBytes, frameAge);
+  if (scannerSuppressed)
     drawCenteredTextFit("TẠM NGHỈ QUÉT", SCREEN_LEFT_MARGIN, 204, 216, 24,
                         FONT_HEADER, FONT_HEADER, 1, C_WARN, true);
-    if (!lastScan.count) snprintf(line, sizeof(line), "UART: 0 BYTE · CHƯA NHẬN MÃ");
-    else if (millis() - lastScan.atMs < 60000UL)
-      snprintf(line, sizeof(line), "%s · %uB · %lus", lastScan.summary.preview,
-               static_cast<unsigned>(lastScan.frameBytes),
-               static_cast<unsigned long>((millis() - lastScan.atMs) / 1000UL));
-    else snprintf(line, sizeof(line), "UART: LAST %u BYTE · MA DA AN",
-                  static_cast<unsigned>(lastScan.frameBytes));
-  } else if (!lastScan.count) {
-    const uint32_t age = scannerLastByteAt ? (millis() - scannerLastByteAt) / 1000UL : 0;
-    if (scannerLastByteAt)
-      snprintf(line, sizeof(line), "UART %lu BYTE · %lus · CHƯA NHẬN MÃ",
-               static_cast<unsigned long>(scannerByteCount), static_cast<unsigned long>(age));
-    else snprintf(line, sizeof(line), "UART: 0 BYTE · CHƯA NHẬN MÃ");
-  } else {
-    snprintf(line, sizeof(line), "%s · %uB · %s · %lus", lastScan.summary.preview,
-             static_cast<unsigned>(lastScan.frameBytes), lastScanResultShort(lastScan.result),
-             static_cast<unsigned long>((millis() - lastScan.atMs) / 1000UL));
-  }
+  else
+    tft.fillRect(SCREEN_LEFT_MARGIN, 204, 216, 24, C_BG);
+  tft.fillRect(SCREEN_LEFT_MARGIN, 230, 216, 24, C_BG);
   drawCenteredTextFit(line, SCREEN_LEFT_MARGIN, 230, 216, 24,
-                      FONT_HEADER, FONT_HEADER, 1, C_MUTED, false);
+                      FONT_HEADER, FONT_HEADER, 1,
+                      lastScan.result == mfls::Result::UNKNOWN ? C_WARN : C_MUTED,
+                      false);
 }
 
 void drawIndustrialHeader(uint16_t statusColor = C_OK) {
   // One consistent header on every production screen.
   tft.fillRect(0, 0, SW, HEADER_H, C_BG);
   // Use the Vietnamese font and UTF-8 aware fitting for editable names.
-  drawTextBox(DEVICE_NAME, 10, 1, CLOCK_X - 16, 21,
-              FONT_SECTION, FONT_HEADER, 1, TextAlign::LEFT, C_TEXT, true);
+  const mflcd::Rect& name = HEADER_LAYOUT.deviceName.bounds;
+  drawTextBox(DEVICE_NAME, name.x, name.y, name.width, name.height,
+              HEADER_LAYOUT.deviceName.maxScale, HEADER_LAYOUT.deviceName.minScale,
+              1, TextAlign::LEFT, C_TEXT, true);
   char displayNumber[11], label[20];
   mfidentity::formatDisplayNumber(effectiveDisplayNumber(), displayNumber);
   snprintf(label, sizeof(label), "ID %s", displayNumber);
-  tft.fillRect(8, 19, 104, 15, C_BG);
-  printText(10, 19, label, 12, C_INFO, true);
-  drawLastScanHeaderRow();
+  const mflcd::Rect& number = HEADER_LAYOUT.deviceNumber.bounds;
+  drawTextBox(label, number.x, number.y, number.width, number.height,
+              HEADER_LAYOUT.deviceNumber.maxScale,
+              HEADER_LAYOUT.deviceNumber.minScale, 1, TextAlign::LEFT,
+              C_INFO, true);
+  if (lastScanDisplayOwnsScreen()) drawLastScanHeaderRow();
   drawFirmwareBuildLabel();
   identityDisplayChanges.drawn();
   // Worker screens expose only signal strength; detailed network state remains
@@ -5014,6 +5066,7 @@ void drawReady(uint8_t frame) {
 }
 
 static void scannerRestDisplayChanged() {
+  if (!lastScanDisplayOwnsScreen()) return;
   if (uiState == UiState::READY) drawReady(0);
   else drawLastScanHeaderRow();
 }
@@ -5034,12 +5087,12 @@ void drawWorker(uint8_t frame = 0) {
     drawCenteredTextFit(rt.workerName[0] ? rt.workerName : rt.workerCode, SCREEN_LEFT_MARGIN, 82, 216, 58, FONT_VALUE, FONT_VALUE - 1, 2, C_TEXT, true);
     drawCenteredTextFit("QUÉT CÔNG ĐOẠN", SCREEN_LEFT_MARGIN, 166, 216, 58, FONT_TITLE, FONT_TITLE - 1, 2, C_INFO, true);
   } else {
-    drawCenteredTextFit(rt.workerName[0] ? rt.workerName : rt.workerCode, SCREEN_LEFT_MARGIN, 64, 216, 34, FONT_SECTION, FONT_SECTION - 1, 1, C_TEXT, true);
+    drawCenteredTextFit(rt.workerName[0] ? rt.workerName : rt.workerCode, SCREEN_LEFT_MARGIN, 70, 216, 30, FONT_SECTION, FONT_SECTION - 1, 1, C_TEXT, true);
     char head[40]; snprintf(head, sizeof(head), "ĐANG CHẠY %u VIỆC", openOpCount);
-    drawCenteredTextFit(head, SCREEN_LEFT_MARGIN, 100, 216, 30, FONT_SECTION, FONT_SECTION - 1, 1, C_WARN, true);
+    drawCenteredTextFit(head, SCREEN_LEFT_MARGIN, 108, 216, 28, FONT_SECTION, FONT_SECTION - 1, 1, C_WARN, true);
     const uint8_t shown = openOpCount < 3 ? openOpCount : 3;
     for (uint8_t i = 0; i < shown; i++)
-      drawCenteredTextFit(openOps[i].opName, SCREEN_LEFT_MARGIN, 132 + i * 28, 216, 26, FONT_SECTION, FONT_SECTION - 1, 1, C_MUTED, false);
+      drawCenteredTextFit(openOps[i].opName, SCREEN_LEFT_MARGIN, 144 + i * 25, 216, 24, FONT_SECTION, FONT_SECTION - 1, 1, C_MUTED, false);
     drawCenteredTextFit("QUÉT MÃ: CHỐT / THÊM VIỆC", SCREEN_LEFT_MARGIN, 220, 216, 26, FONT_SECTION, FONT_SECTION - 1, 1, C_INFO, true);
   }
   drawFooter("* HỦY", "");
@@ -5069,7 +5122,6 @@ void drawStartSuccess() {
 void drawQtyInput(const char* title, int value) {
   tft.fillScreen(C_BG);
   drawIndustrialHeader(C_INFO);
-  drawSectionLabel("KẾT THÚC");
   drawPageTitle(title);
   char number[18]; snprintf(number, sizeof(number), "%d", value);
   drawCenteredTextFit(number, SCREEN_LEFT_MARGIN, 135, 216, 96, FONT_QUANTITY, FONT_QUANTITY - 1, 1, C_TEXT, true);
@@ -5200,7 +5252,6 @@ static void handleMaintenanceApiUrl() {
 
 static void drawMaintenanceScreen() {
   tft.fillScreen(C_BG); drawIndustrialHeader(WiFi.status() == WL_CONNECTED ? C_OK : C_ERR);
-  drawSectionLabel("MESFLOW");
   drawCenteredTextFit("BẢO TRÌ", SCREEN_LEFT_MARGIN, 54, 216, 28, FONT_TITLE, FONT_TITLE - 1, 1, C_TEXT, true);
   drawTextBox("WI-FI", 18, 86, 42, 20, FONT_HEADER, FONT_HEADER, 1, TextAlign::LEFT, C_MUTED, true);
   const String ssid = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String(WIFI_SSID);
@@ -8169,30 +8220,30 @@ static void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source sou
   lastScan.httpStatus = 0;
   const size_t shownBytes = observedBytes == SIZE_MAX ? length : observedBytes;
   lastScan.frameBytes = static_cast<uint16_t>(shownBytes > UINT16_MAX ? UINT16_MAX : shownBytes);
-  lastInputAtMs = lastScan.atMs;
   inputEventCount++;
-  lastInputWasKeypad = false;
-  lastInputWasVirtual = source == mfls::Source::USB_VIRTUAL;
-  safeCopy(lastInputPreview, sizeof(lastInputPreview), lastScan.summary.preview);
-  drawLastScanHeaderRow();
+  refreshLastScanDisplay();
 }
 
-static mfls::Result classifyLastScanCompletion(int httpStatus, bool attempted) {
+static bool isWorkflowSuccessState(UiState state) {
+  return state == UiState::WORKER_OK || state == UiState::OPERATION_OK ||
+         state == UiState::INPUT_GOOD || state == UiState::INPUT_DEFECT ||
+         state == UiState::START_SUCCESS || state == UiState::FINISH_SUCCESS;
+}
+
+static mfls::Result classifyLastScanCompletion(int httpStatus, bool attempted,
+                                                UiState stateBeforeScan) {
   if (safeDegradedMode) return mfls::Result::SAFE_MODE;
-  if (httpStatus == 404) return mfls::Result::NOT_FOUND;
-  if (httpStatus <= 0 && !attempted && uiState == UiState::ERROR_STATE) return mfls::Result::REJECTED;
-  if (httpStatus > 0 && httpStatus < 200) return mfls::Result::REJECTED;
-  const bool accepted = (httpStatus >= 200 && httpStatus < 300 && uiState != UiState::ERROR_STATE) ||
-      uiState == UiState::WORKER_OK || uiState == UiState::OPERATION_OK ||
-      uiState == UiState::INPUT_GOOD || uiState == UiState::INPUT_DEFECT ||
-      uiState == UiState::START_SUCCESS || uiState == UiState::FINISH_SUCCESS;
-  return mfls::lookupResult(httpStatus, accepted, attempted);
+  const bool workflowAdvanced = uiState != stateBeforeScan &&
+                                isWorkflowSuccessState(uiState);
+  return mfls::scanCompletionResult(httpStatus, attempted, workflowAdvanced,
+                                    uiState == UiState::ERROR_STATE);
 }
 
 struct LastScanCompletion {
   bool active = false;
   uint32_t startedAt = 0;
   uint32_t previousHttpGeneration = 0;
+  UiState stateBeforeScan = UiState::READY;
   bool ownsDispatchFlag = false;
   ~LastScanCompletion() {
     if (!active || !lastScan.count) return;
@@ -8201,8 +8252,9 @@ struct LastScanCompletion {
     const bool attempted = scannerHttpGeneration != previousHttpGeneration;
     lastScan.httpStatus = attempted ? rt.lastHttpStatus : 0;
     if (lastScan.result == mfls::Result::LOOKUP)
-      lastScan.result = classifyLastScanCompletion(lastScan.httpStatus, attempted);
-    drawLastScanHeaderRow();
+      lastScan.result = classifyLastScanCompletion(lastScan.httpStatus, attempted,
+                                                   stateBeforeScan);
+    refreshLastScanDisplay();
     if (ownsDispatchFlag) scannerDispatchInProgress = false;
   }
 };
@@ -8214,6 +8266,14 @@ void handleSerialLine(String line) {
     Serial.println("[KEYPAD TEST] Bo qua scanner/scan gia lap trong che do test.");
     return;
   }
+  if (line.startsWith("WF|EMP|") || isOperationQr(line.c_str())) {
+    // Diagnostics are separate from accepted workflow input: unknown and
+    // rest-window frames update Last Scan only, never the production idle timer.
+    lastInputAtMs = millis();
+    lastInputWasVirtual = lastScan.source == mfls::Source::USB_VIRTUAL;
+    lastInputWasKeypad = false;
+    safeCopy(lastInputPreview, sizeof(lastInputPreview), lastScan.summary.preview);
+  }
   LastScanCompletion completion;
   if (!scannerDispatchInProgress && !lastInputWasKeypad) {
     scannerDispatchInProgress = true;
@@ -8224,6 +8284,7 @@ void handleSerialLine(String line) {
     completion.active = true;
     completion.startedAt = lastScan.atMs;
     completion.previousHttpGeneration = scannerHttpGeneration;
+    completion.stateBeforeScan = uiState;
   }
 
   // Console/admin commands are NOT handled here: this path also carries LAN
@@ -8692,7 +8753,7 @@ void dispatchScannerFrame(const char* reason) {
     lastScan.result = mfls::Result::DUPLICATE;
     Serial.printf("[SCANNER FRAME] source=UART result=DUPLICATE bytes=%u\n",
                   static_cast<unsigned>(scannerFrameObservedBytes));
-    drawLastScanHeaderRow();
+    refreshLastScanDisplay();
     clearScannerFrame();
     return;
   }
@@ -8716,16 +8777,18 @@ void dispatchScannerFrame(const char* reason) {
     completion.active = true;
     completion.startedAt = millis();
     completion.previousHttpGeneration = scannerHttpGeneration;
+    completion.stateBeforeScan = uiState;
     handleSerialLine(scannerText);
     scannerDispatchInProgress = false;
   } else {
     lastScan.result = mfls::Result::UNKNOWN;
+    refreshLastScanDisplay();
   }
 
   Serial.printf("[SCANNER FRAME] source=UART type=%s result=%s bytes=%lu reason=%s\n",
                 mfls::kindName(lastScan.summary.kind), mfls::resultName(lastScan.result),
                 static_cast<unsigned long>(scannerFrameObservedBytes), reason);
-  drawLastScanHeaderRow();
+  refreshLastScanDisplay();
   clearScannerFrame();
 }
 
@@ -8738,14 +8801,19 @@ void readScannerCommands() {
     const uint8_t value = static_cast<uint8_t>(raw);
     if (scannerByteCount < UINT32_MAX) ++scannerByteCount;
     scannerLastByteAt = millis();
+    if (scannerRestBoundaryDiscarding)
+      scannerRestBoundaryLastByteAt = scannerLastByteAt;
     if (scannerFrameObservedBytes < UINT32_MAX) ++scannerFrameObservedBytes;
     if (scannerFrameLength < SCANNER_FRAME_MAX) scannerFrame[scannerFrameLength++] = value;
     else scannerFrameOverflow = true;
 
     if (value == '\r' || value == '\n') {
       if (scannerFrameObservedBytes > 1) {
-        if (scannerSuppressed) finishSuppressedScannerFrame("CR_LF");
-        else dispatchScannerFrame("CR_LF");
+        if (mfscan::inputSuppressed(scannerRestScheduleSuppressed,
+                                    scannerRestBoundaryDiscarding))
+          finishSuppressedScannerFrame("CR_LF");
+        else
+          dispatchScannerFrame("CR_LF");
       } else clearScannerFrame();  // second byte of CRLF
     }
   }
@@ -8754,8 +8822,16 @@ void readScannerCommands() {
   // path is diagnostic only; it cannot call the business dispatcher.
   if (scannerFrameObservedBytes > 0 &&
       millis() - scannerLastByteAt >= SCANNER_FRAME_TIMEOUT_MS) {
-    if (scannerSuppressed) finishSuppressedScannerFrame("TIMEOUT");
+    if (mfscan::inputSuppressed(scannerRestScheduleSuppressed,
+                                scannerRestBoundaryDiscarding))
+      finishSuppressedScannerFrame("TIMEOUT");
     else dispatchScannerFrame("TIMEOUT");
+  }
+  if (scannerRestBoundaryDiscarding && scannerFrameObservedBytes == 0 &&
+      millis() - scannerRestBoundaryLastByteAt >= SCANNER_FRAME_TIMEOUT_MS) {
+    scannerRestBoundaryDiscarding = false;
+    scannerSuppressed = scannerRestScheduleSuppressed;
+    scannerRestDisplayChanged();
   }
   recoverScannerUartIfNeeded();
 }
@@ -9335,12 +9411,11 @@ static void appendKeypadDigit(char key) {
 constexpr uint32_t RECOVERY_COUNTDOWN_FROM_MS = 3000;
 constexpr uint32_t RECOVERY_MENU_HOLD_MS = 5000;
 bool recoveryMenuActive = false;
-static int recoveryCountdownShown = -1;
 
 static void drawRecoveryMenu() {
   tft.fillScreen(C_BG);
   drawIndustrialHeader(WiFi.status() == WL_CONNECTED ? C_OK : C_ERR);
-  drawCenteredTextFit("MENU KHÔI PHỤC", SCREEN_LEFT_MARGIN, 34, 216, 26, FONT_TITLE, FONT_TITLE - 1, 1, C_INFO, true);
+  drawCenteredTextFit("MENU KHÔI PHỤC", SCREEN_LEFT_MARGIN, 38, 216, 22, FONT_TITLE, FONT_TITLE - 1, 1, C_INFO, true);
   const char* items[] = {"Thử lại mạng", "Đồng bộ lại", "Cài đặt Wi-Fi", "Quay lại", "Khởi động lại",
                          "Thông tin thiết bị", "Bảo trì (đổi server)"};
   for (uint8_t i = 0; i < 7; i++) {
@@ -9362,7 +9437,7 @@ static void drawRecoveryCountdown(int secondsLeft) {
 static void drawRecoveryInfo() {
   tft.fillScreen(C_BG);
   drawIndustrialHeader(WiFi.status() == WL_CONNECTED ? C_OK : C_ERR);
-  drawCenteredTextFit("THÔNG TIN THIẾT BỊ", SCREEN_LEFT_MARGIN, 34, 216, 26, FONT_SECTION, FONT_SECTION - 1, 1, C_INFO, true);
+  drawCenteredTextFit("THÔNG TIN THIẾT BỊ", SCREEN_LEFT_MARGIN, 38, 216, 22, FONT_SECTION, FONT_SECTION - 1, 1, C_INFO, true);
   char lines[9][72];
   snprintf(lines[0], 72, "FW %s", FW_VERSION);
   snprintf(lines[1], 72, "ID %s", DEVICE_ID);
@@ -9374,7 +9449,7 @@ static void drawRecoveryInfo() {
   snprintf(lines[7], 72, "Bàn phím %s", keypadAvailable ? (keypadMappingReady ? "OK" : "CHƯA HIỆU CHỈNH") : "KHÔNG THẤY");
   snprintf(lines[8], 72, "UUID %.8s", DEVICE_UUID);
   for (uint8_t i = 0; i < 9; i++)
-    drawTextBox(lines[i], 14, 62 + i * 25, 212, 23, FONT_HEADER, FONT_HEADER - 1, 1, TextAlign::LEFT, C_TEXT, false);
+    drawTextBox(lines[i], 14, 66 + i * 22, 212, 21, FONT_HEADER, FONT_HEADER - 1, 1, TextAlign::LEFT, C_TEXT, false);
   drawFooter("PHÍM BẤT KỲ", "VỀ MENU");
 }
 

@@ -24,6 +24,41 @@ int main() {
   const uint8_t unknown[] = "random-private-payload\r";
   auto other = summarize(unknown, sizeof(unknown) - 1, 256);
   check(other.kind == Kind::OTHER && std::strcmp(other.preview, "OTHER QR") == 0, "unknown payload hidden");
+  char unknownRow[64] = {};
+  formatUnknownStatusRow(unknownRow, sizeof(unknownRow), Source::UART, 14, 3);
+  check(std::strcmp(unknownRow, "UART OTHER QR 14B UNKNOWN_QR 3s") == 0,
+        "unknown scan status shows only safe type, byte count, result, and age");
+  char ready[64] = {};
+  formatReadyDetailRow(ready, sizeof(ready), false, false, 0, 0,
+                       Source::UART, Result::NONE, "", 0, 0);
+  check(std::strcmp(ready, "UART: 0 BYTE · CHUA NHAN MA") == 0,
+        "READY starts with no-frame status");
+  formatReadyDetailRow(ready, sizeof(ready), true, false, 14, 0,
+                       Source::UART, Result::UNKNOWN, other.preview, 14, 0);
+  check(std::strcmp(ready, "UART OTHER QR 14B UNKNOWN_QR 0s") == 0,
+        "unknown UART frame immediately replaces stale zero-byte READY detail");
+  check(std::strstr(ready, "random-private-payload") == nullptr,
+        "unknown QR payload never enters READY detail");
+  formatReadyDetailRow(ready, sizeof(ready), true, false, 22, 0,
+                       Source::UART, Result::SUCCESS, emp.preview, 18, 2);
+  check(std::strcmp(ready, "UART · EMP **21 · SUCCESS · 2s") == 0,
+        "employee detail uses masked summary");
+  formatReadyDetailRow(ready, sizeof(ready), true, false, 70, 0,
+                       Source::UART, Result::NOT_FOUND, old.preview, 70, 4);
+  check(std::strcmp(ready, "UART · OP01 · NOT_FOUND · 4s") == 0,
+        "legacy operation detail exposes only operation code");
+  formatReadyDetailRow(ready, sizeof(ready), true, false, 70, 0,
+                       Source::UART, Result::SUCCESS, id.preview, 13, 5);
+  check(std::strcmp(ready, "UART · OPID 3730 · SUCCESS · 5s") == 0,
+        "OPID detail keeps stable operation identity visible");
+  formatReadyDetailRow(ready, sizeof(ready), true, false, 70, 0,
+                       Source::UART, Result::UNKNOWN, other.preview, 14, 60);
+  check(std::strcmp(ready, "UART OTHER QR 14B UNKNOWN_QR 60s") == 0,
+        "privacy expiry hides scan preview but keeps status and age");
+  formatReadyDetailRow(ready, sizeof(ready), false, true, 14, 8,
+                       Source::UART, Result::REST, "", 0, 0);
+  check(std::strcmp(ready, "TAM NGHI QUET · UART 14B") == 0,
+        "suppressed input remains diagnostic-only and visible");
   auto huge = summarize(unknown, sizeof(unknown) - 1, 8);
   check(huge.kind == Kind::OVERSIZE, "oversized frame fails closed");
   check(lookupResult(404, false, true) == Result::NOT_FOUND, "HTTP 404");
@@ -32,6 +67,16 @@ int main() {
   check(lookupResult(0, false, false) == Result::REJECTED, "no lookup attempt");
   check(lookupResult(0, true, false) == Result::SUCCESS, "accepted offline cache lookup");
   check(lookupResult(404, false, true) == Result::NOT_FOUND, "404 remains not found");
+  check(scanCompletionResult(200, true, false, false) == Result::SUCCESS,
+        "scan-specific HTTP 200 is reported as successful");
+  check(scanCompletionResult(200, true, false, true) == Result::REJECTED,
+        "HTTP 200 with scan error is not reported as success");
+  check(scanCompletionResult(404, true, true, false) == Result::NOT_FOUND,
+        "scan-specific 404 is not hidden by a changed UI state");
+  check(scanCompletionResult(0, false, false, false) == Result::REJECTED,
+        "stale success screen without request or transition is rejected");
+  check(scanCompletionResult(0, false, true, false) == Result::SUCCESS,
+        "offline workflow success requires a state transition");
   check(std::strcmp(resultName(Result::REST), "REST_SUPPRESSED") == 0, "rest result explicit");
   check(std::strcmp(sourceName(Source::UART), "UART") == 0, "UART source distinct");
   check(std::strcmp(sourceName(Source::USB_VIRTUAL), "USB_VIRTUAL") == 0, "injection source distinct");

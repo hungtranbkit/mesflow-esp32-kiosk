@@ -36,9 +36,9 @@ def test_suppressed_scan_is_framed_for_diagnostics_only():
     assert "handleSerialLine" not in body
     assert "dispatchScannerFrame" not in body
     reader = function_body("void readScannerCommands()")
-    assert "scannerSuppressed) finishSuppressedScannerFrame" in reader
-    assert 'else dispatchScannerFrame("CR_LF")' in reader
-    assert 'else dispatchScannerFrame("TIMEOUT")' in reader
+    assert "mfscan::inputSuppressed(scannerRestScheduleSuppressed," in reader
+    assert 'dispatchScannerFrame("CR_LF")' in reader
+    assert 'dispatchScannerFrame("TIMEOUT")' in reader
 
 
 def test_overflow_fails_closed_without_dispatching_truncated_prefix():
@@ -72,15 +72,20 @@ def test_lcd_and_health_expose_only_safe_metadata():
     assert "privacyExpired" in header
     assert "lastScanSourceShort" in header
     assert "lastScanResultShort" in header
+    assert "mfls::formatUnknownStatusRow" in header
+    assert "lastScan.result == mfls::Result::UNKNOWN" in header
     assert "TAM NGHI QUET" in header
 
 
 def test_build_label_comes_from_running_firmware_macros_and_shared_header():
     label = function_body("static void drawFirmwareBuildLabel()")
     assert "FW_VERSION" in label and "FW_BUILD_ID" in label
-    assert 'snprintf(label, sizeof(label), "%.6s %.7s"' in label
+    assert 'snprintf(label, sizeof(label), "%.6s %.6s"' in label
+    assert "HEADER_LAYOUT.build.bounds" in label
+    assert "drawTextBox(label" in label
     header = function_body("void drawIndustrialHeader(uint16_t statusColor = C_OK)")
     assert "drawFirmwareBuildLabel();" in header
+    assert "HEADER_LAYOUT.deviceNumber.bounds" in header
     assert 'device["firmware_build"] = FW_BUILD_ID' in SOURCE
 
 
@@ -98,3 +103,57 @@ def test_duplicate_guard_keeps_only_bounded_fingerprint():
     body = function_body("void dispatchScannerFrame(const char* reason)")
     assert "static uint64_t lastFingerprint" in body
     assert "static String lastDispatchedScan" not in body
+
+
+def test_ready_scan_detail_refreshes_on_frame_result_and_privacy_age():
+    record = function_body("static void recordLastScan(")
+    completion = function_body("~LastScanCompletion()")
+    service = function_body("static void serviceLastScanDisplay()")
+    dispatch = function_body("void dispatchScannerFrame(const char* reason)")
+    assert "refreshLastScanDisplay();" in record
+    assert "refreshLastScanDisplay();" in completion
+    assert "refreshLastScanDisplay();" in service
+    assert "lastScan.result = mfls::Result::UNKNOWN;\n    refreshLastScanDisplay();" in dispatch
+    assert "const bool acceptedFormat = employee || operation;" in dispatch
+    assert "summary.preview" in function_body("static void drawLastScanReadyDetail()")
+
+
+def test_layout_reserves_last_scan_row_before_all_screen_content():
+    layout = (ROOT / "esp/mesflow_header_layout.h").read_text()
+    assert "{6, 36, 228, 16}" in layout
+    assert "{6, 52, 228, 58}" in layout
+    assert "{10, 52, 220, 16}" in layout
+    assert "HEADER_LAYOUT.pageTitle" in SOURCE
+    assert "HEADER_LAYOUT.sectionLabel" in SOURCE
+    assert 'drawSectionLabel("MESFLOW")' not in SOURCE
+    assert 'drawSectionLabel("KẾT THÚC")' not in SOURCE
+    assert "SCREEN_LEFT_MARGIN, 70, 216, 30" in SOURCE
+    assert "SCREEN_LEFT_MARGIN, 78, 216, 78" in SOURCE
+    assert "SCREEN_LEFT_MARGIN, 70, 216, 50" in SOURCE
+
+
+def test_scan_diagnostics_do_not_own_overlay_screens_or_sleep_activity():
+    owner = function_body("static bool lastScanDisplayOwnsScreen()")
+    record = function_body("static void recordLastScan(")
+    handler = function_body("void handleSerialLine(String line)")
+    loop = function_body("void loop()")
+    for guard in ("maintenanceMode", "setupPortalActive", "keypadTestActive",
+                  "keypadCalibrationRequested", "recoveryMenuActive",
+                  "recoveryCountdownShown", "enrollmentPending", "otaInstallInProgress"):
+        assert guard in owner
+    assert "lastInputAtMs" not in record
+    assert "rest-window frames update Last Scan only" in SOURCE
+    assert "lastInputAtMs = millis();" in handler
+    assert loop.index("serviceLastScanDisplay();") < loop.index("if (keypadTestActive)")
+    assert "lastScanDisplayOwnsScreen() && second != lastScanHeaderSecond" in function_body("static void serviceLastScanDisplay()")
+
+
+def test_rest_exit_discards_queued_uart_until_quiet_before_dispatch():
+    update = function_body("static void updateScannerRest()")
+    reader = function_body("void readScannerCommands()")
+    assert "mfscan::leavingSuppressedWindow(wasScheduledRest, next)" in update
+    assert "scannerRestBoundaryDiscarding = true;" in update
+    assert "mfscan::inputSuppressed(scannerRestScheduleSuppressed,\n                                    scannerRestBoundaryDiscarding)" in reader
+    assert "finishSuppressedScannerFrame(\"CR_LF\")" in reader
+    assert "finishSuppressedScannerFrame(\"TIMEOUT\")" in reader
+    assert "millis() - scannerRestBoundaryLastByteAt >= SCANNER_FRAME_TIMEOUT_MS" in reader

@@ -87,6 +87,18 @@ inline Result lookupResult(int httpStatus, bool accepted, bool attempted) {
   return Result::REJECTED;
 }
 
+inline Result scanCompletionResult(int httpStatus, bool requestAttempted,
+                                   bool workflowAdvanced, bool errorScreen) {
+  if (requestAttempted) {
+    if (httpStatus == 404) return Result::NOT_FOUND;
+    if (httpStatus >= 200 && httpStatus < 300 && !errorScreen)
+      return Result::SUCCESS;
+    if (httpStatus <= 0 || httpStatus >= 500) return Result::API_ERROR;
+    return Result::REJECTED;
+  }
+  return workflowAdvanced ? Result::SUCCESS : Result::REJECTED;
+}
+
 inline const char* resultName(Result result) {
   switch (result) {
     case Result::LOOKUP: return "LOOKUP";
@@ -122,6 +134,54 @@ inline const char* sourceName(Source source) {
     case Source::KEYPAD: return "KEYPAD";
   }
   return "UNKNOWN";
+}
+
+inline void formatUnknownStatusRow(char* output, size_t capacity, Source source,
+                                   uint16_t byteCount, uint32_t ageSeconds) {
+  if (!output || !capacity) return;
+  std::snprintf(output, capacity, "%s OTHER QR %uB UNKNOWN_QR %lus",
+                sourceName(source), static_cast<unsigned>(byteCount),
+                static_cast<unsigned long>(ageSeconds));
+}
+
+// READY detail is rendered from this privacy-safe snapshot after every frame,
+// every result transition, and once per second for age/privacy expiry.
+// `safePreview` must come from summarize(); raw QR bytes never reach this API.
+inline void formatReadyDetailRow(char* output, size_t capacity, bool hasFrame,
+                                 bool suppressed, uint32_t cumulativeBytes,
+                                 uint32_t idleAgeSeconds, Source source,
+                                 Result result,
+                                 const char* safePreview, uint16_t frameBytes,
+                                 uint32_t frameAgeSeconds) {
+  if (!output || !capacity) return;
+  if (!hasFrame) {
+    if (suppressed)
+      std::snprintf(output, capacity, "TAM NGHI QUET · UART %luB",
+                    static_cast<unsigned long>(cumulativeBytes));
+    else if (cumulativeBytes)
+      std::snprintf(output, capacity, "UART %luB · CHUA NHAN FRAME · %lus",
+                    static_cast<unsigned long>(cumulativeBytes),
+                    static_cast<unsigned long>(idleAgeSeconds));
+    else
+      std::snprintf(output, capacity, "UART: 0 BYTE · CHUA NHAN MA");
+    return;
+  }
+
+  const char* sourceLabel = sourceName(source);
+  const char* resultLabel = resultName(result);
+  const bool privacyExpired = frameAgeSeconds >= 60UL;
+  if (result == Result::UNKNOWN && !suppressed) {
+    formatUnknownStatusRow(output, capacity, source, frameBytes,
+                           frameAgeSeconds);
+  } else if (!privacyExpired && safePreview && safePreview[0]) {
+    std::snprintf(output, capacity, "%s · %s · %s · %lus", sourceLabel,
+                  safePreview, resultLabel,
+                  static_cast<unsigned long>(frameAgeSeconds));
+  } else {
+    std::snprintf(output, capacity, "%s LAST %uB %s %lus", sourceLabel,
+                  static_cast<unsigned>(frameBytes), resultLabel,
+                  static_cast<unsigned long>(frameAgeSeconds));
+  }
 }
 
 }  // namespace mfls
