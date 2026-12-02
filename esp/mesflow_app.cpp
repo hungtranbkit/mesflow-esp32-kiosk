@@ -1196,6 +1196,11 @@ bool safeDegradedMode = false;
 char safeModeReason[48] = "";
 bool mainTaskWdtReady = false;
 uint32_t maxMainLoopGapMs = 0;
+// Hardware proof for #50 (target <= 100 ms): the since-boot max above is
+// dominated by startup, so also keep the max gap seen while a background
+// catalog job was RUNNING, and the max over the last completed 60 s window.
+uint32_t catalogJobLoopGapMaxMs = 0;
+uint32_t loopGapWindowMaxMs = 0, loopGapRecentMaxMs = 0, loopGapWindowStartedAt = 0;
 uint32_t lowMemoryDeferrals = 0;
 mfmem::BackgroundMemoryGuard backgroundMemoryGuard;
 uint32_t lastOfflineAckAtEpoch = 0;
@@ -4098,6 +4103,8 @@ static void handleDeviceHealthApi() {
   hardware["offline_last_ack_epoch"] = lastOfflineAckAtEpoch;
   hardware["loop_alive_age_ms"] = now - lastLoopAliveAt;
   hardware["main_loop_gap_max_ms"] = maxMainLoopGapMs;
+  hardware["main_loop_gap_recent_max_ms"] = loopGapRecentMaxMs;          // last completed 60 s window
+  hardware["catalog_job_loop_gap_max_ms"] = catalogJobLoopGapMaxMs;       // while a catalog job was busy
   hardware["background_last_work"] = mfbackground::name(backgroundTurn.lastWork());
   hardware["background_last_ms"] = backgroundTurn.lastMs();
   hardware["background_max_work"] = mfbackground::name(backgroundTurn.maxWork());
@@ -10977,7 +10984,10 @@ void loop() {
   otaLocalSelfCheck();
   otaUiTick();
   const uint32_t loopNow=millis();
-  if(lastLoopAliveAt){const uint32_t gap=loopNow-lastLoopAliveAt;if(gap>maxMainLoopGapMs)maxMainLoopGapMs=gap;}
+  if(lastLoopAliveAt){const uint32_t gap=loopNow-lastLoopAliveAt;if(gap>maxMainLoopGapMs)maxMainLoopGapMs=gap;
+    if(catalogJobBusy()&&gap>catalogJobLoopGapMaxMs)catalogJobLoopGapMaxMs=gap;
+    if(gap>loopGapWindowMaxMs)loopGapWindowMaxMs=gap;
+    if(loopNow-loopGapWindowStartedAt>=60000UL){loopGapRecentMaxMs=loopGapWindowMaxMs;loopGapWindowMaxMs=0;loopGapWindowStartedAt=loopNow;}}
   lastLoopAliveAt = loopNow;
   if(mainTaskWdtReady)esp_task_wdt_reset();
   serviceScannerAbCapture(); // timeout/abort/drain before every mode early return

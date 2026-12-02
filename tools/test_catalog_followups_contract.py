@@ -65,3 +65,12 @@ def test_catalog_debug_reports_job_heap_and_body_destination():
     dbg = _between("static void handleCatalogDebugApi() {", "static void handleCatalogRawApi")
     for key in ('doc["job_heap_min"]', 'doc["job_largest_block_min"]', 'doc["body_in_psram"]'):
         assert key in dbg
+
+
+def test_loop_gap_during_catalog_job_is_reported():
+    loop = _between("void loop() {", "serviceScannerAbCapture();")
+    assert "if(catalogJobBusy()&&gap>catalogJobLoopGapMaxMs)catalogJobLoopGapMaxMs=gap;" in loop
+    assert "loopGapRecentMaxMs=loopGapWindowMaxMs" in loop
+    for key in ('hardware["catalog_job_loop_gap_max_ms"]', 'hardware["main_loop_gap_recent_max_ms"]',
+                'hardware["main_loop_gap_max_ms"]'):
+        assert key in SOURCE
