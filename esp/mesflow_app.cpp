@@ -30,6 +30,11 @@
 #include <mbedtls/md.h>
 #include <mbedtls/base64.h>
 #include <esp_task_wdt.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <strings.h>
 #include "mesflow_ota_policy.h"
 #include "mesflow_operation_cache.h"
 #include "mesflow_keypad_policy.h"
@@ -47,6 +52,7 @@
 #include "mesflow_background_memory_guard.h"
 #include "mesflow_http_buffer.h"
 #include "mesflow_link_state_policy.h"
+#include "mesflow_bounded_dns_policy.h"
 #include "mesflow_background_turn_policy.h"
 #include "mesflow_usb_provision_policy.h"
 #include "mesflow_last_scan_policy.h"
@@ -647,6 +653,272 @@ static void handleDebugShowScreen();
 // -------------------- UNIFIED HTTP/HTTPS TRANSPORT ----------
 // One transport wrapper for LAN HTTP and Internet HTTPS.
 // HTTPClient creates Host, Content-Length/Transfer-Encoding and Connection.
+// HTTPClient's connect/read timeouts do not include DNS in Arduino-ESP32 3.3.11.
+// Resolve on a low-priority worker, then connect to that resolved IP directly
+// while preserving the original hostname for HTTP Host and TLS verification.
+// Redirect hosts use the same worker/deadline path; HTTPClient never performs
+// a synchronous hostname lookup on the foreground loop.
+static constexpr uint32_t DNS_RESOLVE_TIMEOUT_MS = 1200;
+static constexpr uint32_t NETWORK_PHASE_MAGIC = 0x4D46504EU; // "MFPN"
+enum class NetworkRequestKind : uint8_t { UNKNOWN=0, CATALOG=1, TELEMETRY=2, JSON_GET=3, JSON_POST=4, HEARTBEAT=5, OTA_DOWNLOAD=6 };
+enum class NetworkPhase : uint8_t {
+  IDLE = 0,
+  DNS_WAIT = 1,
+  DNS_TIMEOUT = 2,
+  DNS_READY = 3,
+  HTTP_REQUEST = 4,
+  HTTP_RESPONSE = 5
+};
+static const char* networkRequestName(uint8_t request) {
+  switch (static_cast<NetworkRequestKind>(request)) {
+    case NetworkRequestKind::CATALOG: return "CATALOG";
+    case NetworkRequestKind::TELEMETRY: return "TELEMETRY";
+    case NetworkRequestKind::JSON_GET: return "JSON_GET";
+    case NetworkRequestKind::JSON_POST: return "JSON_POST";
+    case NetworkRequestKind::HEARTBEAT: return "HEARTBEAT";
+    case NetworkRequestKind::OTA_DOWNLOAD: return "OTA_DOWNLOAD";
+    default: return "UNKNOWN";
+  }
+}
+static const char* networkPhaseName(uint8_t phase) {
+  switch (static_cast<NetworkPhase>(phase)) {
+    case NetworkPhase::IDLE: return "IDLE";
+    case NetworkPhase::DNS_WAIT: return "DNS_WAIT";
+    case NetworkPhase::DNS_TIMEOUT: return "DNS_TIMEOUT";
+    case NetworkPhase::DNS_READY: return "DNS_READY";
+    case NetworkPhase::HTTP_REQUEST: return "HTTP_REQUEST";
+    case NetworkPhase::HTTP_RESPONSE: return "HTTP_RESPONSE";
+    default: return "UNKNOWN";
+  }
+}
+struct NetworkPhaseRecord {
+  uint32_t magic;
+  uint32_t sequence;
+  uint32_t atMs;
+  uint8_t phase;
+  uint8_t request;
+  uint8_t checksum;
+};
+RTC_NOINIT_ATTR static NetworkPhaseRecord lastNetworkPhase;
+static NetworkPhaseRecord previousBootNetworkPhase{};
+static bool previousBootNetworkPhaseValid = false;
+static portMUX_TYPE networkPhaseMux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE httpMetricsMux = portMUX_INITIALIZER_UNLOCKED;
+
+static uint8_t networkPhaseChecksum(uint32_t sequence, uint32_t atMs, uint8_t phase, uint8_t request) {
+  return static_cast<uint8_t>(0xA7u ^ sequence ^ (sequence >> 8) ^ (sequence >> 16) ^ (sequence >> 24) ^
+                              atMs ^ (atMs >> 8) ^ (atMs >> 16) ^ (atMs >> 24) ^ phase ^ request);
+}
+static void setNetworkPhase(NetworkPhase phase, NetworkRequestKind request) {
+  portENTER_CRITICAL(&networkPhaseMux);
+  uint32_t sequence = lastNetworkPhase.magic == NETWORK_PHASE_MAGIC ? lastNetworkPhase.sequence + 1 : 1;
+  lastNetworkPhase.magic = NETWORK_PHASE_MAGIC;
+  lastNetworkPhase.sequence = sequence;
+  lastNetworkPhase.atMs = millis();
+  lastNetworkPhase.phase = static_cast<uint8_t>(phase);
+  lastNetworkPhase.request = static_cast<uint8_t>(request);
+  lastNetworkPhase.checksum = networkPhaseChecksum(sequence, lastNetworkPhase.atMs, lastNetworkPhase.phase,
+                                                    lastNetworkPhase.request);
+  portEXIT_CRITICAL(&networkPhaseMux);
+}
+static bool readNetworkPhase(NetworkPhaseRecord& record) {
+  portENTER_CRITICAL(&networkPhaseMux);
+  record = lastNetworkPhase;
+  const bool valid = record.magic == NETWORK_PHASE_MAGIC &&
+         record.checksum == networkPhaseChecksum(record.sequence, record.atMs, record.phase, record.request);
+  portEXIT_CRITICAL(&networkPhaseMux);
+  return valid;
+}
+
+static constexpr size_t DNS_HOST_CAPACITY = 128;
+struct DnsResolveRequest { uint32_t sequence; char host[DNS_HOST_CAPACITY]; };
+struct DnsResolveResult { uint32_t sequence; bool ok; uint8_t ipType; uint8_t address[16]; };
+static QueueHandle_t dnsRequestQueue = nullptr;
+static QueueHandle_t dnsResultQueue = nullptr;
+static SemaphoreHandle_t dnsRequestMutex = nullptr;
+static TaskHandle_t dnsWorkerTask = nullptr;
+static portMUX_TYPE dnsWorkerMux = portMUX_INITIALIZER_UNLOCKED;
+static bool dnsWorkerBusy = false;
+static uint32_t dnsRequestSequence = 0;
+static uint32_t dnsLastResolveDurationMs = 0;
+static uint32_t httpLastRequestDurationMs = 0;
+static uint32_t httpMaxRequestDurationMs = 0;
+
+static bool dnsWorkerIsBusy() {
+  bool busy;
+  portENTER_CRITICAL(&dnsWorkerMux); busy = dnsWorkerBusy; portEXIT_CRITICAL(&dnsWorkerMux);
+  return busy;
+}
+static uint32_t beginHttpPhase(NetworkRequestKind request) {
+  const uint32_t startedAt = millis();
+  setNetworkPhase(NetworkPhase::HTTP_REQUEST, request);
+  return startedAt;
+}
+static void finishHttpPhase(uint32_t startedAt, NetworkRequestKind request) {
+  const uint32_t elapsed = millis() - startedAt;
+  portENTER_CRITICAL(&httpMetricsMux);
+  httpLastRequestDurationMs = elapsed;
+  if (elapsed > httpMaxRequestDurationMs) httpMaxRequestDurationMs = elapsed;
+  portEXIT_CRITICAL(&httpMetricsMux);
+  setNetworkPhase(NetworkPhase::HTTP_RESPONSE, request);
+}
+
+static void dnsResolverWorker(void*) {
+  DnsResolveRequest request;
+  for (;;) {
+    if (xQueueReceive(dnsRequestQueue, &request, portMAX_DELAY) != pdTRUE) continue;
+    portENTER_CRITICAL(&dnsWorkerMux); dnsWorkerBusy = true; portEXIT_CRITICAL(&dnsWorkerMux);
+    DnsResolveResult result{};
+    result.sequence = request.sequence;
+    IPAddress resolvedAddress;
+    result.ok = WiFi.hostByName(request.host, resolvedAddress) == 1;
+    if (result.ok) {
+      result.ipType = static_cast<uint8_t>(resolvedAddress.type());
+      const size_t addressBytes = resolvedAddress.type() == IPv4 ? 4 : 16;
+      for (size_t i = 0; i < addressBytes; ++i) result.address[i] = resolvedAddress[i];
+    }
+    xQueueOverwrite(dnsResultQueue, &result);
+    portENTER_CRITICAL(&dnsWorkerMux); dnsWorkerBusy = false; portEXIT_CRITICAL(&dnsWorkerMux);
+  }
+}
+
+static bool ensureDnsResolver() {
+  if (dnsWorkerTask) return true;
+  if (!dnsRequestQueue) dnsRequestQueue = xQueueCreate(1, sizeof(DnsResolveRequest));
+  if (!dnsResultQueue) dnsResultQueue = xQueueCreate(1, sizeof(DnsResolveResult));
+  if (!dnsRequestMutex) dnsRequestMutex = xSemaphoreCreateMutex();
+  if (!dnsRequestQueue || !dnsResultQueue || !dnsRequestMutex) return false;
+  if (xTaskCreatePinnedToCore(dnsResolverWorker, "mesflow-dns", 4096, nullptr, 1, &dnsWorkerTask, 0) != pdPASS) {
+    dnsWorkerTask = nullptr;
+    return false;
+  }
+  return true;
+}
+
+struct FreeRtosDnsDriver {
+  using Result = DnsResolveResult;
+  static constexpr size_t kHostCapacity = DNS_HOST_CAPACITY;
+  NetworkRequestKind requestKind;
+
+  size_t hostCapacity() const { return kHostCapacity; }
+  bool parseLiteral(const char* host, IPAddress& address) const { return address.fromString(host); }
+  bool workerReady() const {
+    return dnsWorkerTask && dnsRequestQueue && dnsResultQueue && dnsRequestMutex;
+  }
+  bool tryAcquire() const { return xSemaphoreTake(dnsRequestMutex, 0) == pdTRUE; }
+  void release() const { xSemaphoreGive(dnsRequestMutex); }
+  bool workerBusy() const { return dnsWorkerIsBusy(); }
+  void drainResults() const {
+    DnsResolveResult stale{};
+    while (xQueueReceive(dnsResultQueue, &stale, 0) == pdTRUE) {}
+  }
+  uint32_t nextSequence() const {
+    ++dnsRequestSequence;
+    if (!dnsRequestSequence) ++dnsRequestSequence;
+    return dnsRequestSequence;
+  }
+  bool sendRequest(uint32_t sequence, const char* host) const {
+    DnsResolveRequest request{};
+    request.sequence = sequence;
+    const size_t hostLength = strlen(host);
+    memcpy(request.host, host, hostLength + 1);
+    return xQueueSend(dnsRequestQueue, &request, 0) == pdTRUE;
+  }
+  uint32_t nowMs() const { return millis(); }
+  bool receiveResult(Result& result, uint32_t waitMs) const {
+    return xQueueReceive(dnsResultQueue, &result, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+  }
+  uint32_t resultSequence(const Result& result) const { return result.sequence; }
+  bool resultSucceeded(const Result& result) const { return result.ok; }
+  IPAddress resultAddress(const Result& result) const {
+    return IPAddress(static_cast<IPType>(result.ipType), result.address);
+  }
+  void markWait() const { setNetworkPhase(NetworkPhase::DNS_WAIT, requestKind); }
+  void markFailure() const { setNetworkPhase(NetworkPhase::DNS_TIMEOUT, requestKind); }
+  void markReady() const { setNetworkPhase(NetworkPhase::DNS_READY, requestKind); }
+  void recordDuration(uint32_t elapsed) const {
+    portENTER_CRITICAL(&httpMetricsMux);
+    dnsLastResolveDurationMs = elapsed;
+    portEXIT_CRITICAL(&httpMetricsMux);
+  }
+};
+
+static bool resolveHostAddressWithDeadline(const char* host, NetworkRequestKind requestKind, IPAddress& address) {
+  FreeRtosDnsDriver driver{requestKind};
+  return mfdns::resolveHostWithDeadline(host, DNS_RESOLVE_TIMEOUT_MS, driver, address);
+}
+
+static bool resolveHostWithDeadline(const String& url, NetworkRequestKind requestKind,
+                                    char* hostOut, size_t hostOutSize, IPAddress& address) {
+  const char* scheme = strstr(url.c_str(), "://");
+  if (!scheme || !hostOut || hostOutSize == 0) return false;
+  const char* hostStart = scheme + 3;
+  const char* hostEnd = hostStart;
+  if (*hostStart == '[') {
+    ++hostStart;
+    hostEnd = strchr(hostStart, ']');
+    if (!hostEnd) return false;
+  } else {
+    while (*hostEnd && *hostEnd != '/' && *hostEnd != '?' && *hostEnd != '#' && *hostEnd != ':') ++hostEnd;
+  }
+  const size_t hostLength = static_cast<size_t>(hostEnd - hostStart);
+  if (hostLength == 0 || hostLength >= hostOutSize) return false;
+  memcpy(hostOut, hostStart, hostLength); hostOut[hostLength] = '\0';
+  return resolveHostAddressWithDeadline(hostOut, requestKind, address);
+}
+
+class MesResolvedPlainClient : public NetworkClient {
+public:
+  void setResolvedEndpoint(const char* host, const IPAddress& address, NetworkRequestKind kind) {
+    const size_t length = host ? strlen(host) : 0;
+    if (length >= sizeof(_resolvedHost)) { _resolvedHost[0] = '\0'; return; }
+    if (length) memcpy(_resolvedHost, host, length + 1); else _resolvedHost[0] = '\0';
+    _resolvedAddress = address;
+    requestKind_ = kind;
+  }
+  int connect(const char* host, uint16_t port, int32_t timeout) override {
+    return mfdns::connectResolvedEndpoint(
+        host, port, timeout, _resolvedHost, _resolvedAddress,
+        [this](const char* redirectHost, IPAddress& address) {
+          return resolveHostAddressWithDeadline(redirectHost, requestKind_, address);
+        },
+        [this](const IPAddress& address, uint16_t targetPort, int32_t targetTimeout, const char*) {
+          return NetworkClient::connect(address, targetPort, targetTimeout);
+        });
+  }
+private:
+  char _resolvedHost[128] = {};
+  IPAddress _resolvedAddress;
+  NetworkRequestKind requestKind_ = NetworkRequestKind::UNKNOWN;
+};
+
+class MesResolvedSecureClient : public NetworkClientSecure {
+public:
+  void setResolvedEndpoint(const char* host, const IPAddress& address, NetworkRequestKind kind) {
+    const size_t length = host ? strlen(host) : 0;
+    if (length >= sizeof(_resolvedHost)) { _resolvedHost[0] = '\0'; return; }
+    if (length) memcpy(_resolvedHost, host, length + 1); else _resolvedHost[0] = '\0';
+    _resolvedAddress = address;
+    requestKind_ = kind;
+  }
+  int connect(const char* host, uint16_t port, int32_t timeout) override {
+    return mfdns::connectResolvedEndpoint(
+        host, port, timeout, _resolvedHost, _resolvedAddress,
+        [this](const char* redirectHost, IPAddress& address) {
+          return resolveHostAddressWithDeadline(redirectHost, requestKind_, address);
+        },
+        [this](const IPAddress& address, uint16_t targetPort, int32_t targetTimeout, const char* hostname) {
+          _timeout = targetTimeout;
+          // The resolved IP selects the socket destination; URL hostname remains TLS SNI/CA identity.
+          return NetworkClientSecure::connect(address, targetPort, hostname, _CA_cert, _cert, _private_key);
+        });
+  }
+private:
+  char _resolvedHost[128] = {};
+  IPAddress _resolvedAddress;
+  NetworkRequestKind requestKind_ = NetworkRequestKind::UNKNOWN;
+};
+
 class MesHttpSession {
 public:
   bool begin(const String& url,
@@ -654,28 +926,38 @@ public:
              uint16_t requestTimeoutMs,
              uint16_t clientTimeoutSeconds,
              bool useHttp10 = true,
-             bool followRedirects = false) {
+             bool followRedirects = false,
+             NetworkRequestKind requestKind = NetworkRequestKind::UNKNOWN) {
     end();
     secure_ = url.startsWith("https://");
+    requestKind_ = requestKind;
+
+    char resolvedHost[128] = {};
+    IPAddress resolvedAddress;
+    if (!resolveHostWithDeadline(url, requestKind_, resolvedHost, sizeof(resolvedHost), resolvedAddress)) {
+      Serial.println("[NETWORK] DNS timeout or resolver busy; request skipped before HTTP");
+      return false;
+    }
+    plainClient_.setResolvedEndpoint(resolvedHost, resolvedAddress, requestKind_);
+    secureClient_.setResolvedEndpoint(resolvedHost, resolvedAddress, requestKind_);
 
     plainClient_.setTimeout(clientTimeoutSeconds);
     // Public Internet HTTPS uses the ESP-IDF certificate bundle. Never fall
     // back to setInsecure(): an untrusted OTA endpoint must fail closed.
-    if (secure_ && strlen(MESFLOW_ROOT_CA_PEM) == 0) return false;
-    if (secure_) secureClient_.setCACert(MESFLOW_ROOT_CA_PEM);
+    if (secure_) {
+      if (!mfdns::configureVerifiedTls(secureClient_, MESFLOW_ROOT_CA_PEM, requestTimeoutMs)) return false;
+    }
     secureClient_.setTimeout(clientTimeoutSeconds);
 
     http_.setConnectTimeout(connectTimeoutMs);
     http_.setTimeout(requestTimeoutMs);
     http_.setReuse(false);
     http_.useHTTP10(useHttp10);
-    if (followRedirects) {
-      http_.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    }
+    mfdns::configureRedirects(http_, followRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS);
 
     begun_ = secure_
-        ? http_.begin(secureClient_, url)
-        : http_.begin(plainClient_, url);
+        ? mfdns::beginAtOriginalUrl(http_, secureClient_, url)
+        : mfdns::beginAtOriginalUrl(http_, plainClient_, url);
     return begun_;
   }
 
@@ -692,11 +974,12 @@ public:
   ~MesHttpSession() { end(); }
 
 private:
-  WiFiClient plainClient_;
-  WiFiClientSecure secureClient_;
+  MesResolvedPlainClient plainClient_;
+  MesResolvedSecureClient secureClient_;
   HTTPClient http_;
   bool secure_ = false;
   bool begun_ = false;
+  NetworkRequestKind requestKind_ = NetworkRequestKind::UNKNOWN;
 };
 
 static void addJsonHeaders(HTTPClient& http) {
@@ -1147,7 +1430,7 @@ uint16_t wifiDropCount = 0;          // confirmed outages since boot (post grace
 uint32_t lastWifiDropAt = 0;         // millis() of the most recent confirmed outage
 uint32_t lastWifiRecoveredAt = 0;    // millis() when it came back
 uint32_t longestWifiOutageMs = 0;    // worst confirmed outage this boot
-enum class ServerLinkState : uint8_t { UNKNOWN, WIFI_DOWN, UNREACHABLE, AVAILABLE };
+using ServerLinkState = mflink::ServerLinkState;
 ServerLinkState serverLinkState = ServerLinkState::UNKNOWN;
 uint8_t serverSuccessStreak = 0, serverFailureStreak = 0;
 bool suppressNetworkUiErrors = false;
@@ -1172,8 +1455,11 @@ static bool readyNetworkRedrawNeeded = false;
 void recordServerResult(bool success,bool wifiDown=false,int status=0,const char* source=nullptr){
   const bool wasOnline = rt.online;
   if(success){serverFailureStreak=0;if(serverSuccessStreak<2)serverSuccessStreak++;if(serverSuccessStreak>=2)serverLinkState=ServerLinkState::AVAILABLE;}
-  else{serverSuccessStreak=0;if(wifiDown){serverFailureStreak=2;serverLinkState=ServerLinkState::WIFI_DOWN;}
-    else{if(serverFailureStreak<2)serverFailureStreak++;if(serverFailureStreak>=2)serverLinkState=ServerLinkState::UNREACHABLE;}
+  else{serverSuccessStreak=0;
+    const mflink::LinkFailureState failure = mflink::applyServerFailure(
+        {serverLinkState, serverFailureStreak}, !wifiDown);
+    serverFailureStreak = failure.failureStreak;
+    serverLinkState = failure.state;
     lastLinkFailureStatus=status;
     if(source) safeCopy(lastLinkFailureSource,sizeof(lastLinkFailureSource),source);
   }
@@ -3600,6 +3886,27 @@ static void handleDeviceHealthApi() {
   network["server_url"] = SERVER_BASE;
   network["server_online"] = rt.online;
   network["last_http_status"] = rt.lastHttpStatus;
+  NetworkPhaseRecord phaseRecord{};
+  const bool phaseValid = readNetworkPhase(phaseRecord);
+  network["last_network_phase"] = phaseValid ? networkPhaseName(phaseRecord.phase) : "UNAVAILABLE";
+  network["last_network_request"] = phaseValid ? networkRequestName(phaseRecord.request) : "UNAVAILABLE";
+  network["network_phase_age_ms"] = phaseValid ? now - phaseRecord.atMs : 0;
+  network["previous_boot_network_phase"] = previousBootNetworkPhaseValid
+      ? networkPhaseName(previousBootNetworkPhase.phase) : "UNAVAILABLE";
+  network["previous_boot_network_request"] = previousBootNetworkPhaseValid
+      ? networkRequestName(previousBootNetworkPhase.request) : "UNAVAILABLE";
+  network["dns_worker_ready"] = dnsWorkerTask != nullptr;
+  network["dns_worker_busy"] = dnsWorkerIsBusy();
+  uint32_t dnsLastMs = 0;
+  portENTER_CRITICAL(&httpMetricsMux); dnsLastMs = dnsLastResolveDurationMs; portEXIT_CRITICAL(&httpMetricsMux);
+  network["dns_last_resolve_ms"] = dnsLastMs;
+  network["dns_worker_stack_high_water_bytes"] = dnsWorkerTask ? uxTaskGetStackHighWaterMark(dnsWorkerTask) : 0;
+  uint32_t httpLastMs = 0, httpMaxMs = 0;
+  portENTER_CRITICAL(&httpMetricsMux);
+  httpLastMs = httpLastRequestDurationMs; httpMaxMs = httpMaxRequestDurationMs;
+  portEXIT_CRITICAL(&httpMetricsMux);
+  network["http_last_request_ms"] = httpLastMs;
+  network["http_max_request_ms"] = httpMaxMs;
   const bool businessSyncPending = hasPendingTransaction() || countPendingOfflineEvents() > 0;
   const bool heartbeatFresh = lastHeartbeatTransportOk && lastHeartbeatSuccessAt &&
       now - lastHeartbeatSuccessAt <= 2UL * HEARTBEAT_MS;
@@ -3662,6 +3969,7 @@ static void handleDeviceHealthApi() {
   hardware["free_heap"] = heapFree;
   hardware["min_free_heap"] = ESP.getMinFreeHeap();
   hardware["largest_free_block"] = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  hardware["main_task_stack_high_water_bytes"] = uxTaskGetStackHighWaterMark(nullptr);
   hardware["psram_total"] = psramTotal;
   hardware["psram_free"] = psramFree;
   hardware["littlefs_total_bytes"] = fsTotal;
@@ -3872,7 +4180,7 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   MesHttpSession net;
   // Flask/nginx may return a chunked HTTP/1.1 body. HTTP/1.0 makes the
   // response easier and more reliable to persist before JSON parsing.
-  if (!net.begin(url, 15000, 35000, 35, true, true)) {
+  if (!net.begin(url, 15000, 35000, 35, true, true, NetworkRequestKind::CATALOG)) {
     message = "http.begin that bai: " + url;
     remoteLogf("CATALOG BEGIN FAIL url=%s", url.c_str());
     return false;
@@ -3885,7 +4193,9 @@ static bool refreshCatalogFromMes(String& message, uint16_t& workersLoaded, uint
   http.addHeader("Cache-Control", "no-cache");
 
   const uint32_t started = millis();
+  const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::CATALOG);
   int status = http.GET();
+  finishHttpPhase(httpStartedAt, NetworkRequestKind::CATALOG);
   const int declaredLength = http.getSize();
   const String contentType = http.header("Content-Type");
   catalogDebug.httpStatus = status;
@@ -5202,11 +5512,13 @@ bool postActionPayload(const String& payload, int* responseStatus = nullptr) {
   MesHttpSession net;
   char url[320];
   snprintf(url, sizeof(url), "%s/api/kiosk/events", SERVER_BASE);
-  if (!net.begin(url, 1200, 2500, 3)) return false;
+  if (!net.begin(url, 1200, 2500, 3, true, false, NetworkRequestKind::TELEMETRY)) return false;
   HTTPClient& http = net.http();
   addJsonHeaders(http);
   addAuthHeaders(http);
+  const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::TELEMETRY);
   int status = http.POST(payload);
+  finishHttpPhase(httpStartedAt, NetworkRequestKind::TELEMETRY);
   net.end();
   if (responseStatus) *responseStatus = status;
   // Deliberately do not call setError(): telemetry must never change kiosk UI.
@@ -5986,14 +6298,16 @@ bool httpGetJson(const char* path, DynamicJsonDocument& response, bool auth = tr
     // real (not just the transient "HTTP 0" case above) even on strong WiFi.
     // Match httpPostJson()'s non-quick budget -- this GET gates the live
     // scan UX just as much as those POSTs do.
-    if (!net.begin(url, 4000, 6000, 15)) {
+    if (!net.begin(url, 4000, 6000, 15, true, false, NetworkRequestKind::JSON_GET)) {
       lastStatus = -2;
       lastMessage = "http.begin that bai";
     } else {
       HTTPClient& http = net.http();
       if (auth) addAuthHeaders(http);
 
+      const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::JSON_GET);
       int status = http.GET();
+      finishHttpPhase(httpStartedAt, NetworkRequestKind::JSON_GET);
       lastStatus = status;
       rt.lastHttpStatus = status;
 
@@ -6087,7 +6401,8 @@ bool httpPostJson(const char* path,
   for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
     MesHttpSession net;
 
-    if (!net.begin(url, connectTimeoutMs, requestTimeoutMs, quick ? 4 : 15)) {
+    if (!net.begin(url, connectTimeoutMs, requestTimeoutMs, quick ? 4 : 15,
+                   true, false, NetworkRequestKind::JSON_POST)) {
       lastStatus = -2;
       lastMessage = "http.begin that bai";
     } else {
@@ -6095,7 +6410,9 @@ bool httpPostJson(const char* path,
       addJsonHeaders(http);
       if (auth) addAuthHeaders(http);
 
+      const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::JSON_POST);
       int status = http.POST(reinterpret_cast<uint8_t*>(body), bodyLen);
+      finishHttpPhase(httpStartedAt, NetworkRequestKind::JSON_POST);
       lastStatus = status;
       rt.lastHttpStatus = status;
 
@@ -6712,7 +7029,7 @@ bool sendHeartbeat() {
   }
 
   MesHttpSession net;
-  if (!net.begin(url, 1500, 2500, 3)) {
+  if (!net.begin(url, 1500, 2500, 3, true, false, NetworkRequestKind::HEARTBEAT)) {
     lastHeartbeatHttpStatus = -2;
     heartbeatFailCount++;
     // BUG (found 2026-08-22): heartbeat used to write rt.online directly with
@@ -6725,7 +7042,7 @@ bool sendHeartbeat() {
     // false) and the scan gate could disagree with reality even with an
     // empty sync queue and a perfectly good connection. Route heartbeat
     // through the same single source of truth as every other call.
-    recordServerResult(false, true, -2, "HB-begin");
+    recordServerResult(false, WiFi.status() != WL_CONNECTED, -2, "HB-begin");
     Serial.println("[heartbeat] http.begin that bai");
     return false;
   }
@@ -6742,7 +7059,9 @@ bool sendHeartbeat() {
     return false;
   }
 
+  const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::HEARTBEAT);
   int status = http.POST(reinterpret_cast<uint8_t*>(body), len);
+  finishHttpPhase(httpStartedAt, NetworkRequestKind::HEARTBEAT);
   lastHeartbeatHttpStatus = status;
   lastHeartbeatTransportOk = status >= 200 && status < 300;
   String responseBody;
@@ -6913,10 +7232,12 @@ static bool performOtaUpdate() {
     return otaFailNow("OTA_FAILED", "OTA_NO_SPACE", "Firmware exceeds inactive OTA partition");
   otaEvent("OTA_DOWNLOAD_START");
   MesHttpSession net;
-  if (!net.begin(String(otaDownloadUrl), 8000, 30000, 35, false, true))
+  if (!net.begin(String(otaDownloadUrl), 8000, 30000, 35, false, true, NetworkRequestKind::OTA_DOWNLOAD))
     return otaFailNow("OTA_FAILED", "OTA_NETWORK_ERROR", "http.begin failed");
   HTTPClient& http = net.http(); addAuthHeaders(http);
+  const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::OTA_DOWNLOAD);
   int code = http.GET();
+  finishHttpPhase(httpStartedAt, NetworkRequestKind::OTA_DOWNLOAD);
   if (code != HTTP_CODE_OK) { net.end(); return otaFailNow("OTA_FAILED", "OTA_HTTP_ERROR", String(code).c_str()); }
   int declared = http.getSize();
   if (declared <= 0 || static_cast<size_t>(declared) != otaExpectedSize) { net.end(); return otaFailNow("OTA_FAILED", "OTA_SIZE_MISMATCH", "Content-Length mismatch"); }
@@ -9659,22 +9980,21 @@ void setup() {
   bootAtMs = millis();
   otaBootPrepare();
   Serial.begin(115200);
+  NetworkPhaseRecord priorNetworkPhase{};
+  previousBootNetworkPhaseValid = readNetworkPhase(priorNetworkPhase);
+  if (previousBootNetworkPhaseValid) {
+    previousBootNetworkPhase = priorNetworkPhase;
+    Serial.printf("[NETWORK PHASE PREVIOUS] phase=%s request=%s reset=%s\n",
+                  networkPhaseName(priorNetworkPhase.phase), networkRequestName(priorNetworkPhase.request),
+                  resetReasonName(bootResetReason));
+  }
+  setNetworkPhase(NetworkPhase::IDLE, NetworkRequestKind::UNKNOWN);
 
-  // SAFETY NET (found 2026-08-22, round 5): DNS resolution inside
-  // NetworkClient::connect() -> Network.hostByName() -> lwip_getaddrinfo()
-  // is NOT bounded by httpGetJson()/httpPostJson()'s connectTimeoutMs /
-  // requestTimeoutMs at all -- those only start counting after DNS already
-  // resolved. lwIP retries DNS against up to CONFIG_LWIP_DNS_MAX_SERVERS(3)
-  // servers with its own internal backoff, which on a degraded/flaky WiFi
-  // DNS path can genuinely block the single-threaded main loop task for a
-  // long time with zero recovery -- exactly the "quet OP treo >30s, khong
-  // bao gio bao loi" symptom, on the kiosk's real WiFi where this sandbox's
-  // curl tests can't reproduce it (different network path/DNS server).
-  // A full async-DNS-with-hard-deadline rewrite is high-risk to ship
-  // without any way to test it live here, so this is a bounded, standard
-  // ESP-IDF safety net instead: if the main loop stops feeding the task
-  // watchdog for this long (only possible while genuinely stuck inside one
-  // blocking call), the device force-reboots instead of freezing forever.
+  // DNS requests are pre-resolved by the low-priority worker before HTTPClient
+  // is allowed to connect. The main task has a 1.2s wait deadline; a stalled
+  // resolver fails closed for that request and remains visible in the health
+  // phase fields. HTTP/TLS and catalog body reads are still synchronous and
+  // are measured separately; this does not prove the cause of an earlier WDT.
   esp_task_wdt_config_t wdtConfig;
   wdtConfig.timeout_ms = 40000;
   wdtConfig.idle_core_mask = 0;
@@ -9696,6 +10016,9 @@ void setup() {
   Serial.printf("[BOOT] count=%lu abnormal_streak=%u safe_mode=%s task_wdt=%s\n",
                 (unsigned long)kioskBootCount,(unsigned)abnormalBootStreak,
                 safeDegradedMode?"YES":"NO",mainTaskWdtReady?"READY":"UNAVAILABLE");
+  Serial.printf("[DNS] resolver_worker=%s deadline_ms=%lu\n",
+                ensureDnsResolver() ? "READY" : "UNAVAILABLE",
+                static_cast<unsigned long>(DNS_RESOLVE_TIMEOUT_MS));
   loadKioskSleep();
   recordTimerWake();
   Serial.printf("[KIOSK SLEEP] wake_cause=%d schedule=%s\n",int(esp_sleep_get_wakeup_cause()),kioskSleep.enabled ? "ON" : "OFF");

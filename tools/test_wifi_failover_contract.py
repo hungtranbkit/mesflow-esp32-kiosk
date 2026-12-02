@@ -57,3 +57,9 @@ def test_ready_network_indicator_repaints_only_on_idle_link_transition():
     assert 'uiState == UiState::READY' in redraw
     assert '!hasPendingTransaction()' in redraw
     assert 'drawReady(0)' in redraw
+
+
+def test_heartbeat_dns_begin_failure_uses_live_wifi_association_not_dns_result():
+    source = SOURCE.read_text()
+    heartbeat = source[source.index("bool sendHeartbeat() {"):source.index("static bool otaEvent(")]
+    assert 'recordServerResult(false, WiFi.status() != WL_CONNECTED, -2, "HB-begin");' in heartbeat
