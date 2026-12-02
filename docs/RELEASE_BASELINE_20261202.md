@@ -45,11 +45,31 @@ The Dell hardware/device-release lane deployed it. This lane did not run the OTA
 
 Reboot series (owner): boots 59→62 were three intentional USB-console reboots, all `reset_reason=SW`. They are expected, not abnormal resets.
 
-**Superseded as candidate by PR #49 (P0, open).** The reboot series found that with USB enumerated but unread, every `Serial.print` blocks 2.0 s (HWCDC 20 × 100 ms). Catalog refresh measured 31.0 s with no reader vs 20.4 s with a reader, and post-reboot loop gaps reached 83–119 s. QA review [#49 comment](https://github.com/hungtranbkit/mesflow-esp32-kiosk/pull/49#issuecomment-7347301471) found that `setTxTimeoutMs(1)` also makes `flush()` drop queued output; the `USB_CONFIG_APPLIED` ack the M910 provisioner waits for is the case at risk. When #49 is deployed, record its build here and restart the 24 h soak on it.
+**Superseded as candidate by PR #49 (P0, open).** The reboot series found that with USB enumerated but unread, every `Serial.print` blocks 2.0 s (HWCDC 20 × 100 ms). Catalog refresh measured 31.0 s with no reader vs 20.4 s with a reader, and post-reboot loop gaps reached 83–119 s. QA review [#49 comment](https://github.com/hungtranbkit/mesflow-esp32-kiosk/pull/49#issuecomment-7347301471) found that `setTxTimeoutMs(1)` also makes `flush()` drop queued output; the `USB_CONFIG_APPLIED` ack the M910 provisioner waits for is the case at risk. Deployed as §2b.
 
 Installed and healthy, but **not yet the accepted baseline**: the reboot series and the 24 h soak (no TASK-WDT recurrence) are still open.
 
 Risk to watch: `main_loop_gap_max_ms` was **24,362 ms** at 136 s uptime; the owner reports that it includes two manual catalog refreshes run back to back. That is under the 40 s WDT, but `loop()` still blocks about 20 s per catalog refresh, so scans, UI and heartbeat wait during it. The owner is tracking the gap in the 24 h read-only soak started 20:19 ICT (`task-artifacts/esp-catalog-wdt-20261202/soak-20261202-201918.tsv`, receipt on #46/#36); moving the catalog off the loop task is a follow-up, not a blocker.
+
+### 2b. Current DEV candidate after #49 (installed; reboot series running, soak to restart)
+
+Deployed by the Dell hardware/device-release lane; this lane did not run the OTA.
+
+| Item | Value |
+| --- | --- |
+| Source | main `6724e1e357225cc30850d90827b362b57424a3a3` (PR #49 merge; exact head `ed5d24c` ancestry verified; 10/10 CI per owner). Includes #47. |
+| Release id | `esp-kiosk-5.6.17+20261128.0007.g6724e1e357` |
+| Artifact | `e612ec0c-1e36-405e-8651-5f7324411769`, profile `es3c28p-n16r8-m910-gm65uart1`, 1,514,464 B |
+| App SHA256 | `549fe1fd534a96b0b1ea5187ea1e5f65cdb0630c74373004a72255b458633760` |
+| OTA ZIP SHA256 | `b21928800ae3cfcd20640e2b95a0aff382dd458f7b16c3b12682d1d13fbd09ec` |
+| OTA batch | `e642f7be-e42f-44b9-b043-073e5593a2f1` |
+| Immediate rollback | `esp-kiosk-5.6.17+20261128.0007.geaa90418e2` (ZIP `c6fd50912e0ebf98b2b07618f985e43fc059e9240178054fa3181957e96287d3`) |
+| Owner post-OTA | boot 63, `SW`, READY, HB 200. USB A/B with no reader: print gaps 0–13 ms (were 2,000 ms). Catalog OK: body download 17–45 s (fed) plus about 12 s compute. |
+| Independent health (read-only, during reboot series) | build `20261128.0007.g6724e1e357`, boot 64, uptime 64 s, `SW`, streak 0, safe mode off, READY, HB 200, offline queue 0, telemetry queue 1, no pending transaction |
+
+The first 24 h soak on `geaa90418e2` is superseded after 45 samples with no non-SW reset. The 24 h soak restarts on this build after the 3-cycle reboot series. **Not yet the accepted baseline.**
+
+Watch item: `main_loop_gap_max_ms` was **39,481 ms at 64 s uptime** (likely the boot catalog refresh: up to 45 s of fed body download). The WDT is fed on progress, so this is not a reset by itself. But `loop()` (scanner, UI, heartbeat) was unavailable for about 40 s after boot, and the gap metric now sits at the WDT period. The soak receipt should report the worst *unfed* window separately from the loop gap. Moving the catalog download off `loop()` is the structural follow-up.
 
 ## 3. Rollback chain (all preserved, none used by this lane)
 
