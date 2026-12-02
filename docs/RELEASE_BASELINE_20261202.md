@@ -45,7 +45,7 @@ The Dell hardware/device-release lane deployed it. This lane did not run the OTA
 
 Installed and healthy, but **not yet the accepted baseline**: the reboot series and the 24 h soak (no TASK-WDT recurrence) are still open.
 
-Risk to watch: `main_loop_gap_max_ms` was already **24,362 ms** at 136 s uptime. That is under the 40 s WDT, but `loop()` still blocks about 20 s per catalog refresh, so scans, UI and heartbeat wait during it. Track the gap in the soak; moving the catalog off the loop task is a follow-up, not a blocker.
+Risk to watch: `main_loop_gap_max_ms` was **24,362 ms** at 136 s uptime; the owner reports that it includes two manual catalog refreshes run back to back. That is under the 40 s WDT, but `loop()` still blocks about 20 s per catalog refresh, so scans, UI and heartbeat wait during it. The owner is tracking the gap in the 24 h read-only soak started 20:19 ICT (`task-artifacts/esp-catalog-wdt-20261202/soak-20261202-201918.tsv`, receipt on #46/#36); moving the catalog off the loop task is a follow-up, not a blocker.
 
 ## 3. Rollback chain (all preserved, none used by this lane)
 
