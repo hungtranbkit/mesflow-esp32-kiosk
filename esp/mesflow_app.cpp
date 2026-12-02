@@ -40,6 +40,7 @@
 #include "mesflow_keypad_policy.h"
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_qr_policy.h"
+#include "mesflow_scanner_uart_policy.h"
 #include "mesflow_wifi_failover_policy.h"
 #include "mesflow_kiosk_sleep_policy.h"
 #include "mesflow_sleep_ota_gate.h"
@@ -260,8 +261,8 @@ constexpr uint32_t FINISH_SUCCESS_HOLD_MS = 20000; // Confirm worker, operation,
 // zero bytes on real hardware.
 constexpr uint32_t SCANNER_BAUD = 115200;   // compile-time default only
 // The GM65/GM865 baud lives in the MODULE's own EEPROM and differs per unit
-// (one bench unit 115200, another factory 9600). A wrong baud is total
-// silence, not an error. Per-device override in NVS mesflow_cfg/scan_baud,
+// (one bench unit 115200, another factory 9600). Silence alone cannot identify
+// the baud or prove a receive fault. Per-device override in NVS mesflow_cfg/scan_baud,
 // set live with the console command `scanner-baud <baud>` (2026-10-07: the
 // reference board's module is at 9600 -- v2 ran it at 9600 -- and v1's fixed
 // 115200 made the scanner look dead).
@@ -270,45 +271,82 @@ static bool validScannerBaud(uint32_t b){return b==1200||b==2400||b==4800||b==96
 constexpr uint32_t SCANNER_FRAME_TIMEOUT_MS = 50;
 constexpr size_t SCANNER_FRAME_MAX = 256;
 HardwareSerial ScannerSerial(1);
-// Auto-detect: the module's baud is unknown per unit and a wrong one only shows
-// as garbage. Until a valid MESFlow frame has been read at the current baud,
-// each garbage frame moves to the next candidate; the first valid frame
-// stores that baud in NVS (mesflow_cfg/scan_baud).
-static const uint32_t SCANNER_BAUD_CANDIDATES[] = {115200, 9600, 57600, 38400, 19200};
-static bool scannerBaudConfirmed = false;
-static void reattachScanner(uint32_t b){
+// UART event task only publishes scalar evidence. Recovery and NVS remain
+// owned by loop(), never by the callback (Arduino core 3.3.11).
+static mfuart::Policy scannerUartPolicy;
+static mfuart::ErrorBatch scannerUartMailbox;
+static portMUX_TYPE scannerUartMux = portMUX_INITIALIZER_UNLOCKED;
+static void observeScannerUartErrors();
+static bool scannerBaudChangeAllowed();
+static void clearScannerFrame();
+
+static void onScannerReceiveError(hardwareSerial_error_t error) {
+  mfuart::Error kind;
+  switch (error) {
+    case UART_FRAME_ERROR:
+    case UART_PARITY_ERROR:
+    case UART_BREAK_ERROR: kind = mfuart::Error::LINE; break;
+    case UART_FIFO_OVF_ERROR:
+    case UART_BUFFER_FULL_ERROR: kind = mfuart::Error::OVERFLOW; break;
+    default: return;
+  }
+  const uint32_t now = millis();
+  portENTER_CRITICAL(&scannerUartMux);
+  scannerUartMailbox.record(kind, now);
+  portEXIT_CRITICAL(&scannerUartMux);
+}
+
+static void reattachScanner(uint32_t baud) {
 #if MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
-  scannerBaud=b;ScannerSerial.end();ScannerSerial.begin(scannerBaud,SERIAL_8N1,SCANNER_RX_PIN,-1);while(ScannerSerial.available()>0)ScannerSerial.read();
+  ScannerSerial.end(); // stops the old event task and clears its callback
+  observeScannerUartErrors();
+  scannerUartPolicy.clearEvidence();
+  clearScannerFrame();
+  scannerBaud = baud;
+  ScannerSerial.begin(scannerBaud, SERIAL_8N1, SCANNER_RX_PIN, -1);
+  ScannerSerial.onReceiveError(onScannerReceiveError);
+  // Bound discard work even if a noisy sender never stops transmitting.
+  for (unsigned i = 0; i < 1024 && ScannerSerial.available() > 0; ++i) ScannerSerial.read();
 #else
-  (void)b;
+  (void)baud;
 #endif
 }
-void noteScannerFrameGarbage(){
-  if(scannerBaudConfirmed)return;
-  const size_t n=sizeof(SCANNER_BAUD_CANDIDATES)/sizeof(SCANNER_BAUD_CANDIDATES[0]);
-  size_t i=0;while(i<n&&SCANNER_BAUD_CANDIDATES[i]!=scannerBaud)i++;
-  const uint32_t next=SCANNER_BAUD_CANDIDATES[(i+1)%n];
-  Serial.printf("[SCANNER] khung rac o baud=%lu -> thu baud=%lu (quet lai)\n",(unsigned long)scannerBaud,(unsigned long)next);
-  reattachScanner(next);
-}
-void noteScannerFrameValid(){
-  if(scannerBaudConfirmed)return;
-  scannerBaudConfirmed=true;
-  Preferences p;p.begin("mesflow_cfg",false);
-  if(p.getUInt("scan_baud",0)!=scannerBaud){p.putUInt("scan_baud",scannerBaud);Serial.printf("[SCANNER] baud=%lu hop le -> luu NVS\n",(unsigned long)scannerBaud);}
+
+void noteScannerFrameValid() {
+  observeScannerUartErrors(); // account for queued errors before cancelling them
+  const bool alreadyConfirmed = scannerUartPolicy.confirmed;
+  scannerUartPolicy.validFrame();
+  if (alreadyConfirmed || scannerUartPolicy.manual) return;
+  Preferences p;
+  if (!p.begin("mesflow_cfg", false)) return;
+  if (p.getUInt("scan_baud", 0) != scannerBaud) p.putUInt("scan_baud", scannerBaud);
   p.end();
 }
-String applyScannerBaudCommand(const String& arg){
+
+String applyScannerBaudCommand(const String& arg) {
 #if !MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
   (void)arg;
   return "scanner-baud: DISABLED; scanner wiring is unverified in compile-only profile\n";
 #else
-  const uint32_t b=(uint32_t)arg.toInt();
-  if(!validScannerBaud(b))return "scanner-baud: gia tri khong hop le (1200/2400/4800/9600/19200/38400/57600/115200)\n";
-  Preferences p;p.begin("mesflow_cfg",false);p.putUInt("scan_baud",b);p.end();
-  reattachScanner(b);scannerBaudConfirmed=false;
-  Serial.printf("[SCANNER] baud=%lu (luu NVS)\n",(unsigned long)scannerBaud);
-  return String("scanner-baud => ")+String(scannerBaud)+" (da luu, ap dung ngay)\n";
+  String value = arg; value.trim();
+  const bool automatic = value == "auto";
+  const uint32_t baud = automatic ? scannerBaud : static_cast<uint32_t>(value.toInt());
+  if (!automatic && (!validScannerBaud(baud) || value != String(baud)))
+    return "scanner-baud: use auto or 1200/2400/4800/9600/19200/38400/57600/115200\n";
+  if (!scannerBaudChangeAllowed())
+    return "scanner-baud: refused; require verified profile, idle READY, no pending work or input\n";
+  Preferences p;
+  if (!p.begin("mesflow_cfg", false)) return "scanner-baud: NVS unavailable\n";
+  const bool saved = p.putBool("scan_manual", !automatic) == 1 &&
+                     (automatic || p.putUInt("scan_baud", baud) == sizeof(uint32_t));
+  p.end();
+  if (!saved) return "scanner-baud: NVS write failed; receiver unchanged\n";
+  reattachScanner(baud);
+  scannerUartPolicy.configure(!automatic, !automatic);
+  Serial.printf("[SCANNER] baud=%lu mode=%s saved=1\n", static_cast<unsigned long>(scannerBaud),
+                automatic ? "AUTO" : "MANUAL_FIXED");
+  return String("scanner-baud => ") + String(scannerBaud) +
+         (automatic ? " AUTO (error-gated; silence does not rotate)\n" : " MANUAL_FIXED (saved)\n");
 #endif
 }
 static uint8_t scannerFrame[SCANNER_FRAME_MAX] = {0};
@@ -3955,6 +3993,15 @@ static void handleDeviceHealthApi() {
   hardware["scanner_last_byte_age_ms"] = scannerLastByteAt ? now - scannerLastByteAt : 0;
   hardware["scanner_frame_count"] = scannerFrameCount;
   hardware["scanner_suppressed_byte_count"] = scannerSuppressedByteCount;
+  hardware["scanner_baud_mode"] = scannerUartPolicy.manual ? "MANUAL_FIXED" : "AUTO";
+  hardware["scanner_baud_confirmed"] = scannerUartPolicy.confirmed;
+  hardware["scanner_uart_error_events"] = scannerUartPolicy.errorEvents;
+  hardware["scanner_uart_line_error_events"] = scannerUartPolicy.lineEvents;
+  hardware["scanner_uart_overflow_events"] = scannerUartPolicy.overflowEvents;
+  hardware["scanner_uart_zero_byte_error_events"] = scannerUartPolicy.zeroByteErrorEvents;
+  hardware["scanner_uart_error_observations"] = scannerUartPolicy.observations;
+  hardware["scanner_uart_error_streak"] = scannerUartPolicy.streak;
+  hardware["scanner_uart_recoveries"] = scannerUartPolicy.recoveries;
   hardware["last_scan_kind"] = mfls::kindName(lastScan.summary.kind);
   hardware["last_scan_source"] = lastScan.count ? mfls::sourceName(lastScan.source) : "NONE";
   hardware["last_scan_result"] = scannerSuppressed ? "REST_SUPPRESSED" : mfls::resultName(lastScan.result);
@@ -7756,6 +7803,7 @@ static void consolePrintHelp() {
   Serial.println("keypad-calibrate          : hieu chinh lai keypad ngay, khong reboot");
   Serial.println("maintenance confirm       : vao bao tri (chi USB; READY, khong giao dich cho)");
   Serial.println("maintenance exit          : thoat bao tri (tu thoat sau 10 phut khong thao tac)");
+  Serial.println("scanner-baud <baud>|auto  : saved fixed manual baud, or error-gated auto mode");
   Serial.println("scanner-probe             : do edge GPIO44 10 giay (USB maintenance/profile da xac minh)");
   Serial.println("restart | reboot          : khoi dong lai ESP32");
   Serial.println("bind                      : bind kiosk lai");
@@ -8528,6 +8576,51 @@ void readSerialCommands() {
   }
 }
 
+static mfuart::Conditions scannerRecoveryConditions() {
+  // Use cached business-queue state: never scan a journal in this bounded path.
+  // Unknown/damaged queue state is not an idle recovery point.
+  return {
+      MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS && scannerProbeProfileSupported(),
+      scannerSuppressed,
+      maintenanceMode || setupPortalActive || keypadTestActive ||
+          keypadCalibrationRequested || keypadCalibrationInProgress || recoveryMenuActive,
+      safeDegradedMode,
+      uiState != UiState::READY || hasPendingTransaction() || rt.hasWorker || rt.hasOperation ||
+          rt.activeSessionId != 0 || openOpCount > 0 || !offlineJournalHealthy ||
+          !pendingOfflineCountCacheValid || pendingOfflineCountCache > 0 ||
+          otaInstallInProgress || otaCheckTaskRunning || scannerDispatchInProgress,
+      scannerFrameObservedBytes > 0 || ScannerSerial.available() > 0,
+  };
+}
+
+static bool scannerBaudChangeAllowed() {
+  const mfuart::Conditions in = scannerRecoveryConditions();
+  return in.permitted() && !in.inputBusy;
+}
+
+static void observeScannerUartErrors() {
+  mfuart::ErrorBatch batch;
+  portENTER_CRITICAL(&scannerUartMux);
+  batch = scannerUartMailbox;
+  scannerUartMailbox = {};
+  portEXIT_CRITICAL(&scannerUartMux);
+  const mfuart::Conditions in = scannerRecoveryConditions();
+  scannerUartPolicy.observe(batch, in.inputBusy, in);
+}
+
+static void recoverScannerUartIfNeeded() {
+  // Called only after the foreground reader has dispatched/discarded frames.
+  observeScannerUartErrors();
+  const mfuart::Action action = scannerUartPolicy.poll(millis(), scannerRecoveryConditions());
+  if (action == mfuart::Action::NONE) return;
+  const uint32_t previous = scannerBaud;
+  const uint32_t next = action == mfuart::Action::NEXT_BAUD ? mfuart::nextBaud(previous) : previous;
+  reattachScanner(next);
+  Serial.printf("[SCANNER UART] recovery=%s baud=%lu->%lu evidence=REPEATED_ERRORS cause=UNPROVEN\n",
+                action == mfuart::Action::NEXT_BAUD ? "AUTO_NEXT" : "RESTART_SAME",
+                static_cast<unsigned long>(previous), static_cast<unsigned long>(next));
+}
+
 static void clearScannerFrame() {
   scannerFrameLength = 0;
   scannerFrameObservedBytes = 0;
@@ -8571,10 +8664,9 @@ void dispatchScannerFrame(const char* reason) {
   }
 
   char decoded[SCANNER_FRAME_MAX + 1] = {0};
-  size_t decodedLength = 0, asciiPrintableCount = 0;
+  size_t decodedLength = 0;
   for (size_t i = 0; i < scannerFrameLength; ++i) {
     const uint8_t value = scannerFrame[i];
-    if (mfqr::isAsciiPrintable(value)) ++asciiPrintableCount;
     if (mfqr::isDataByte(value) && decodedLength < SCANNER_FRAME_MAX)
       decoded[decodedLength++] = static_cast<char>(value);
   }
@@ -8582,6 +8674,8 @@ void dispatchScannerFrame(const char* reason) {
   String scannerText(decoded);
   scannerText.trim();
   const uint32_t nowMs = millis();
+  const bool mesflowQr = mfqr::isMesflowQr(scannerText.c_str());
+  if (mesflowQr) noteScannerFrameValid();
 
   // Keep only a bounded fingerprint for duplicate suppression; never retain a
   // full worker/operation payload in a global String.
@@ -8593,7 +8687,7 @@ void dispatchScannerFrame(const char* reason) {
   static uint64_t lastFingerprint = 0;
   static uint32_t lastDispatchedScanAt = 0;
   static bool hasFingerprint = false;
-  if (mfqr::isMesflowQr(scannerText.c_str()) && hasFingerprint && lastFingerprint == fingerprint &&
+  if (mesflowQr && hasFingerprint && lastFingerprint == fingerprint &&
       nowMs - lastDispatchedScanAt <= 3000UL) {
     lastScan.result = mfls::Result::DUPLICATE;
     Serial.printf("[SCANNER FRAME] source=UART result=DUPLICATE bytes=%u\n",
@@ -8602,7 +8696,7 @@ void dispatchScannerFrame(const char* reason) {
     clearScannerFrame();
     return;
   }
-  if (mfqr::isMesflowQr(scannerText.c_str())) {
+  if (mesflowQr) {
     lastFingerprint = fingerprint;
     lastDispatchedScanAt = nowMs;
     hasFingerprint = true;
@@ -8612,11 +8706,9 @@ void dispatchScannerFrame(const char* reason) {
   const bool operation = isOperationQr(scannerText.c_str());
   const bool acceptedFormat = employee || operation;
   if (otaInstallInProgress && acceptedFormat) {
-    noteScannerFrameValid();
     lastScan.result = mfls::Result::REJECTED;
     otaScanRefusedAt = millis();
   } else if (acceptedFormat) {
-    noteScannerFrameValid();
     lastInputWasVirtual = false;
     lastInputWasKeypad = false;
     scannerDispatchInProgress = true;
@@ -8628,8 +8720,6 @@ void dispatchScannerFrame(const char* reason) {
     scannerDispatchInProgress = false;
   } else {
     lastScan.result = mfls::Result::UNKNOWN;
-    if (asciiPrintableCount < 4 || asciiPrintableCount * 10 < scannerFrameLength * 8)
-      noteScannerFrameGarbage();
   }
 
   Serial.printf("[SCANNER FRAME] source=UART type=%s result=%s bytes=%lu reason=%s\n",
@@ -8641,6 +8731,7 @@ void dispatchScannerFrame(const char* reason) {
 
 void readScannerCommands() {
   updateScannerRest();
+  observeScannerUartErrors();
   while (ScannerSerial.available() > 0) {
     const int raw = ScannerSerial.read();
     if (raw < 0) continue;
@@ -8666,6 +8757,7 @@ void readScannerCommands() {
     if (scannerSuppressed) finishSuppressedScannerFrame("TIMEOUT");
     else dispatchScannerFrame("TIMEOUT");
   }
+  recoverScannerUartIfNeeded();
 }
 
 static bool keypadWriteRead(uint8_t outputValue, uint8_t& inputValue) {
@@ -10028,10 +10120,14 @@ void setup() {
   ScannerSerial.setRxBufferSize(1024);
   {
     Preferences p; p.begin("mesflow_cfg", true);
-    const uint32_t stored = p.getUInt("scan_baud", 0); p.end();
-    if (validScannerBaud(stored)) scannerBaud = stored;
+    const uint32_t stored = p.getUInt("scan_baud", 0);
+    const bool saved = validScannerBaud(stored);
+    scannerUartPolicy.configure(saved && p.getBool("scan_manual", false), saved);
+    p.end();
+    if (saved) scannerBaud = stored;
   }
   ScannerSerial.begin(scannerBaud, SERIAL_8N1, SCANNER_RX_PIN, -1);
+  ScannerSerial.onReceiveError(onScannerReceiveError);
   delay(100);
   while (ScannerSerial.available() > 0) ScannerSerial.read();
   delay(800);
@@ -10225,6 +10321,7 @@ void setup() {
 }
 
 void loop() {
+  observeScannerUartErrors();
   backgroundTurn.beginLoop();
   otaLocalSelfCheck();
   otaUiTick();
