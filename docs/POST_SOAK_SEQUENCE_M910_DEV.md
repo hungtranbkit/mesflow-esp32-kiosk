@@ -56,6 +56,40 @@ Build-release run 46991841331, artifact `esp-ota-release`. I reviewed it indepen
 - **Not a diagnostic build:** there is no `.dev-scanner-ab` suffix. The `scanner-ab` console strings are also present in normal builds, where the capture is compiled out.
 - **Serial artifact** (`esp-serial-app`, huge_app, not OTA-capable): app sha256 `c9123a154a26cae2…`, for recovery only.
 
+### ⚠ Deployed binaries are local builds with different libraries than CI (found 2026-12-03 07:10)
+
+Every DEV binary is built by the hardware lane on Dell with `~/Arduino/libraries`. Its library versions do **not** match the versions pinned in the CI `build-release` job:
+
+| Library | Dell local (used for DEV) | CI pin (`esp-ota-ci.yml`) |
+| --- | --- | --- |
+| **ArduinoJson** | **7.4.3** | **6.21.5** |
+| Adafruit GFX | 1.12.6 | 1.13.0 |
+| Adafruit ILI9341 | 1.6.3 | 1.7.0 |
+| Adafruit BusIO | 1.17.4 | 1.17.4 |
+
+| Build | CI artifact (pinned) | Hardware-lane local build (deployed or staged) |
+| --- | --- | --- |
+| `g6724e1e357` (soaking now) | app `b34d4861…`, 1,502,416 B (run 46898458345) | app `549fe1fd…`, 1,514,464 B: **this is what is soaking** |
+| `gfd1ca0575b` (next) | app `80ec4bf0…`, 1,507,152 B, zip `a34baef3…` | app `31b2dc6a77801913637f84547f0fe34690a46f9999f7526a59c5993b4661eb2a`, 1,519,488 B, zip `a143cf954ef73deda49878587cb34a0f2e0552399366d9250da76970f5c31ca2` |
+
+Both pairs come from the same commit and `build_id`, both pass `RELEASE_VERIFY`, and they have identical profiles and partition tables. They are still **different programs**.
+
+Under ArduinoJson 7, `DynamicJsonDocument` and `BasicJsonDocument` are deprecated shims (`compatibility.hpp`):
+- `capacity()` returns the requested size, so the firmware's `doc.capacity() == 0` allocation-failure guard (`fail-json-alloc`) is dead code. It is absent from both local binaries and present in both CI binaries.
+- Documents grow on demand from the heap instead of being preallocated at a fixed size.
+
+The JSON memory behaviour on the device therefore differs from what the source assumes and from what CI compiles. ArduinoJson is not part of the host tests.
+
+**Consequences:**
+1. Soak and acceptance evidence applies to the **exact app sha256 that ran**. The candidate being soaked is `549fe1fd…`, not the CI artifact of the same build id. Manifest §0 already pins `549fe1fd`, so promoting means promoting *that binary*.
+2. **Before step 3, the device lane and the owner must choose one** and record the app sha256 and the library set in the manifest:
+   - **(a)** install the reviewed CI artifact `a34baef3…`/`80ec4bf0…`, which uses the pinned toolchain but means a library change on the device in the same step; or
+   - **(b)** install the local `a143cf95…`/`31b2dc6a…`, which keeps the same library set as the soaked rollback target `549fe1fd` and is the smaller change, and record "ArduinoJson 7.4.3 local" as a known deviation; or
+   - **(c)** align `~/Arduino/libraries` with the CI pins and rebuild. This affects every lane on Dell, so it needs owner approval.
+
+   QA recommends **(b) for this DEV step**, because it changes one variable at a time against a soaked rollback partner. In parallel, open an issue to make the deployed and CI library sets identical before any production release.
+3. Builds are not byte-reproducible anyway: `__DATE__` and the build-host paths are embedded. Identify every binary by its **app sha256**, never only by `build_id`.
+
 ## 2. Sequence after the soak
 
 | # | When | Who | Step | Go / no-go |
@@ -63,7 +97,7 @@ Build-release run 46991841331, artifact `esp-ota-release`. I reviewed it indepen
 | 0 | **Today, 06:00–21:00 ICT, during the soak, only if the device lane agrees** | owner at the kiosk; QA runs the harness | Phases **A and A2** of the checklist on the **candidate** `g6724e1e357`. Both are transaction-free. Scans show up as `scan_frames` in the soak log, which is expected and must be annotated. | Phase A/A2 PASS by the harness criteria, which gives the candidate its physical evidence. If it is not run, the candidate cannot be accepted, but the sequence can continue with `fd1ca05` as the next candidate. |
 | 1 | 21:27:40 ICT soak end (no earlier) | QA | Freeze the soak evidence: final TSV and its sha256, and a summary against §3. | §3 soak criteria |
 | 2 | after step 1 | QA → owner | **Decide on the candidate.** Soak PASS + (step 0 PASS) → `g6724e1e357` = **accepted baseline** in manifest §0. Soak FAIL → it is not accepted, and §4 rollback applies to whatever is installed. | Promote only on a full PASS. A partial result is recorded as partial. |
-| 3 | 06:00–22:00 ICT, owner approval | device lane | OTA DEV `:39:6C` → `20261128.0007.gfd1ca0575b`, with the exact zip sha256 above. | Boot +1, reset `SW`, streak 0, build string exact, READY within 2 min |
+| 3 | 06:00–22:00 ICT, owner approval | device lane | OTA DEV `:39:6C` → `20261128.0007.gfd1ca0575b`, using the **binary chosen in the library-set decision above**. Record its app sha256 and library set in the manifest first. | Boot +1, reset `SW`, streak 0, build string exact, READY within 2 min |
 | 4 | +5 min after the boot | device lane, QA read-only | **#50 hardware proof:** `main_loop_gap_max_ms` after the first auto catalog refresh; `/api/device/catalog-debug` `job_state` sequence `RUNNING → READY → IDLE` and `job_applied` +1; `heap_min_free` during the job; checklist step **C3** (physical E1 scan while the job is `RUNNING`). | Loop gap **< 1,000 ms** (it was 24,943 ms); job applied; heap_min ≥ 60,000 B; C3 has no MISS and gives a SUCCESS lookup (a DNS-busy API_ERROR is logged separately and is not a MISS) |
 | 5 | same day, after step 4 | owner, QA harness | Re-run phase **A** on `fd1ca05`, and phase A2. With owner approval, run **B** (DEV START/FINISH; resolve DEV-00002 / op 3950 first) and **C** (offline; network method chosen by the device lane). | Checklist criteria |
 | 6 | 24 h from step 3 | QA read-only logger | New soak on `fd1ca05` with the same logger (one sample per minute). | §3 soak criteria, and the loop gap stays < 1,000 ms throughout |
