@@ -53,7 +53,7 @@ def test_actual_bounded_resolver_and_transport_policy_executes_on_host():
         (
             "unbounded-busy-wait",
             "if (static_cast<uint32_t>(driver.nowMs() - admissionStartedAt) >= admissionWaitMs) {",
-            "if (false) {",
+            "if (static_cast<uint32_t>(driver.nowMs() - admissionStartedAt) >= admissionWaitMs + 100000U) {",
         ),
         (
             "background-never-waits-for-busy-worker",
