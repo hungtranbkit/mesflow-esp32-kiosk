@@ -1,5 +1,13 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-02, Release & QA baseline — branch qa/release-baseline-20261202)
+
+- Dell Release & QA lane (took over the expired MacBook release-baseline lane) recorded the canonical baseline, rollback chain and PR reconciliation in `docs/RELEASE_BASELINE_20261202.md`. Code/docs only; no flash/OTA/serial/production change.
+- Canonical main `34f9931`; M910 `:39:6C` runs the **diagnostic** build `20261128.0007.g34f9931da3.dev-scanner-ab` (app `64111616…b012`), reset_reason TASK-WDT during CATALOG (#46 / PR #47). Release baseline is fixed only after #47 lands and a non-diagnostic build is deployed and soaked.
+- PR #16 and #25 are fully superseded by #38 (line-level check). PR #41 merges cleanly onto main and with #47; its tests pass on the local merge. Recommended order #47 then #41.
+- New `tools/test_qr_lookup_url_encoding.py` (in CI) runs the real `urlEncode()` for PO6391 UTF-8 / OPID / EMP lookups; a strict expectedFailure records the latent `encoded[256]` vs `qr[96]` limit (DEV max QR 74 B / 110 encoded, not live).
+- MacBook commits `d0d16b87…` and `232c7159…` are unpublished and inaccessible from Dell; do not reconstruct them.
+
 ## Latest handoff (2026-12-02, post-PR42 scan-display flicker fix)
 
 - Current task branch `agent/codex/last-scan-flicker-20261202` is based on canonical main `279c3a37e4af62cf855c5c9d2516dbb38d4ee3cc`. No QR parser, UART/baud, backend, workflow, queue, or device configuration changes are in scope.
