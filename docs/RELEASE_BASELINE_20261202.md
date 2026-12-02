@@ -43,6 +43,10 @@ The Dell hardware/device-release lane deployed it. This lane did not run the OTA
 | Independent post-OTA health (read-only, ~13:20Z) | build `20261128.0007.geaa90418e2`, boot 59, uptime 136 s, reset_reason `SW` (OTA reboot), abnormal streak 0, safe mode off, READY, HB 200, `dev.mesflow.net`, RSSI -49, offline/telemetry queues 0/0, no pending transaction |
 | Catalog refresh (owner receipt) | 3/3 OK at 20.2 / 20.9 / 20.1 s, copy `OK`, parse from PSRAM, no reset |
 
+Reboot series (owner): boots 59→62 were three intentional USB-console reboots, all `reset_reason=SW`. They are expected, not abnormal resets.
+
+**Superseded as candidate by PR #49 (P0, open).** The reboot series found that with USB enumerated but unread, every `Serial.print` blocks 2.0 s (HWCDC 20 × 100 ms). Catalog refresh measured 31.0 s with no reader vs 20.4 s with a reader, and post-reboot loop gaps reached 83–119 s. QA review [#49 comment](https://github.com/hungtranbkit/mesflow-esp32-kiosk/pull/49#issuecomment-7347301471) found that `setTxTimeoutMs(1)` also makes `flush()` drop queued output; the `USB_CONFIG_APPLIED` ack the M910 provisioner waits for is the case at risk. When #49 is deployed, record its build here and restart the 24 h soak on it.
+
 Installed and healthy, but **not yet the accepted baseline**: the reboot series and the 24 h soak (no TASK-WDT recurrence) are still open.
 
 Risk to watch: `main_loop_gap_max_ms` was **24,362 ms** at 136 s uptime; the owner reports that it includes two manual catalog refreshes run back to back. That is under the 40 s WDT, but `loop()` still blocks about 20 s per catalog refresh, so scans, UI and heartbeat wait during it. The owner is tracking the gap in the 24 h read-only soak started 20:19 ICT (`task-artifacts/esp-catalog-wdt-20261202/soak-20261202-201918.tsv`, receipt on #46/#36); moving the catalog off the loop task is a follow-up, not a blocker.
