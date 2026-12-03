@@ -85,7 +85,7 @@ jobs:
       - name: Python tools tests (OTA phase1, offline queue, release verifier)
         run: |
           python3 -m pip install pytest==9.2.0
-          python3 -m pytest -v -p no:cacheprovider tools/test_ota_phase1.py tools/test_offline_queue.py tools/test_offline_queue_firmware_contract.py tools/test_verify_ota_release.py tools/test_keypad_boot_regression.py tools/test_keypad_diagnostic_contract.py tools/test_maintenance_usb_only.py tools/test_scanner_safety_contract.py tools/test_server_credential_switch.py tools/test_legacy_agent_ota.py tools/test_enrollment_display.py tools/test_identity_header.py tools/test_serial_release.py tools/test_display_number.py tools/test_setup_portal.py tools/test_wifi_failover_contract.py tools/test_canonical_lineage_contract.py tools/test_maintenance_usb_only.py tools/test_usb_provision_rollback_contract.py tools/test_jc4827_display_profile.py tools/test_jc4827_full_app_compile_contract.py tools/test_loop_task_stack_contract.py tools/test_link_state_heartbeat_contract.py tools/test_action_queue_diagnostics_contract.py tools/test_background_dispatch.py tools/test_last_scan_display_contract.py tools/test_operation_online_lookup_contract.py tools/test_bounded_dns_contract.py tools/test_bounded_dns_executable.py tools/test_catalog_wdt_contract.py tools/test_usb_console_tx_contract.py tools/test_catalog_background_job.py tools/test_ota_agent_origin_contract.py
+          python3 -m pytest -v -p no:cacheprovider tools/test_ota_phase1.py tools/test_offline_queue.py tools/test_offline_queue_firmware_contract.py tools/test_verify_ota_release.py tools/test_keypad_boot_regression.py tools/test_keypad_diagnostic_contract.py tools/test_maintenance_usb_only.py tools/test_scanner_safety_contract.py tools/test_server_credential_switch.py tools/test_legacy_agent_ota.py tools/test_enrollment_display.py tools/test_identity_header.py tools/test_serial_release.py tools/test_display_number.py tools/test_setup_portal.py tools/test_wifi_failover_contract.py tools/test_canonical_lineage_contract.py tools/test_maintenance_usb_only.py tools/test_usb_provision_rollback_contract.py tools/test_jc4827_display_profile.py tools/test_jc4827_full_app_compile_contract.py tools/test_loop_task_stack_contract.py tools/test_link_state_heartbeat_contract.py tools/test_action_queue_diagnostics_contract.py tools/test_background_dispatch.py tools/test_last_scan_display_contract.py tools/test_operation_online_lookup_contract.py tools/test_bounded_dns_contract.py tools/test_bounded_dns_executable.py tools/test_catalog_wdt_contract.py tools/test_usb_console_tx_contract.py tools/test_catalog_background_job.py tools/test_ota_agent_origin_contract.py tools/test_arduino_toolchain.py
 
   build-release:
     runs-on: ubuntu-latest
@@ -97,19 +97,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.5.1"   # = toolchain/arduino-toolchain.lock.json arduino_cli
       - uses: actions/cache@v4
         with:
           path: |
             ~/.arduino15
-            ~/Arduino/libraries
-          key: arduino-esp32-3.3.11-libs-v1
-      - name: Install pinned toolchain (same versions as the verified local build)
+            ~/.cache/mesflow-esp-kiosk
+          key: arduino-toolchain-${{ hashFiles('toolchain/arduino-toolchain.lock.json') }}
+      - name: Install locked toolchain (toolchain/arduino-toolchain.lock.json; same as Dell release builds)
         run: |
           arduino-cli config init --overwrite --additional-urls "$ESP32_INDEX"
-          arduino-cli core update-index
-          arduino-cli core install "$ARDUINO_CORE"
-          arduino-cli lib install "Adafruit GFX Library@1.13.0" "Adafruit ILI9341@1.7.0" "Adafruit BusIO@1.17.4" "ArduinoJson@6.21.5"
-          arduino-cli core list; arduino-cli lib list
+          python3 tools/arduino_toolchain.py install
+          eval "$(python3 tools/arduino_toolchain.py env)"; arduino-cli core list; arduino-cli lib list
       - name: Build per-profile OTA release (VERIFIED profiles only)
         run: ./scripts/build-ota-release.sh
       - name: Verify release zip (manifest SHA256, app image, identity, profile set)
@@ -137,6 +137,7 @@ jobs:
           path: |
             dist/release/*.ota.zip
             dist/release/stage/*/manifest.json
+            dist/release/toolchain.json
           if-no-files-found: error
 
   jc4827-display-proof:
@@ -149,15 +150,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.5.1"   # = toolchain/arduino-toolchain.lock.json arduino_cli
       - name: Install pinned core and display proof dependency
         run: |
           arduino-cli config init --overwrite --additional-urls "$ESP32_INDEX"
-          arduino-cli core update-index
-          arduino-cli core install "$ARDUINO_CORE"
-          arduino-cli lib install "GFX Library for Arduino@1.7.0"
+          python3 tools/arduino_toolchain.py install
       - name: Compile isolated JC4827W543 NV3041A QSPI proof (not a release image)
         run: |
           set -o pipefail
+          source scripts/toolchain-env.sh; mf_toolchain_enter "$PWD"
           arduino-cli compile \
             --fqbn 'esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=huge_app,PSRAM=opi,CDCOnBoot=cdc' \
             --warnings all \
@@ -176,17 +178,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.5.1"   # = toolchain/arduino-toolchain.lock.json arduino_cli
       - uses: actions/cache@v4
         with:
           path: |
             ~/.arduino15
-            ~/Arduino/libraries
-          key: arduino-esp32-3.3.11-jc-full-app-v1
+            ~/.cache/mesflow-esp-kiosk
+          key: arduino-toolchain-${{ hashFiles('toolchain/arduino-toolchain.lock.json') }}
       - name: Install pinned full-app toolchain and both display adapters
         run: |
           arduino-cli config init --overwrite --additional-urls "$ESP32_INDEX"
-          arduino-cli core update-index
-          arduino-cli core install "$ARDUINO_CORE"
-          arduino-cli lib install "Adafruit GFX Library@1.13.0" "Adafruit ILI9341@1.7.0" "Adafruit BusIO@1.17.4" "ArduinoJson@6.21.5" "GFX Library for Arduino@1.7.0"
+          python3 tools/arduino_toolchain.py install
       - name: Compile full application for JC test profile only; do not package or upload
         run: ./scripts/compile-jc4827-fullapp-test.sh

@@ -16,6 +16,8 @@ assert profile["layout_status"] == "UNACCEPTED_COMPILE_ONLY"
 PY
 
 command -v arduino-cli >/dev/null || { echo "arduino-cli is required" >&2; exit 1; }
+source "$ROOT/scripts/toolchain-env.sh"
+mf_toolchain_enter "$ROOT" || exit 3
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jc4827-fullapp-compile.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 

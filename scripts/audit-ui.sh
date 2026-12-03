@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/toolchain-env.sh"
+mf_toolchain_enter "$ROOT" || exit 3  # locked toolchain only (#54/#55)
 cd "$ROOT"
 [[ -f .mesflow-arduino.env ]] && source .mesflow-arduino.env
 OUT="${ESP_UI_AUDIT_DIR:-$ROOT/../artifacts/esp-kiosk/ui-audit}"

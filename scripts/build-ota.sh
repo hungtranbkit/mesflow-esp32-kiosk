@@ -2,6 +2,8 @@
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/toolchain-env.sh"
+mf_toolchain_enter "$ROOT" || exit 3  # locked toolchain only (#54/#55)
 cd "$ROOT"
 [[ -f .mesflow-arduino.env ]] && source .mesflow-arduino.env
 CONFIG="${MESFLOW_OTA_ENV_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/mesflow/esp-kiosk/ota.env}"
