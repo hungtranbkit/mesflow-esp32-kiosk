@@ -138,6 +138,50 @@ A soak **passes** only if all of the following hold for 24 h:
 
 After any rollback, verify the build string, boot +1, `SW`, READY and queues at 0 before any further action. Then record the batch id and the reason in manifest §0.
 
-## 5. What QA did not do
+## 5. Final QR acceptance checklist (go/no-go, verified 2026-12-03 08:10 ICT)
 
-There was no flash, OTA, reboot, reset, USB, network or config change, no transaction, and no forced catalog refresh. The soak logger (PID 3645179, started 21:27:40) was left untouched. I made one extra read-only health GET at 06:15 to collect watchdog, stack and heap fields that the logger does not record.
+Tick every box in order. A box that cannot be ticked is a **no-go** for the step after it.
+
+### 5.1 Kit (verified by QA, read-only)
+- [x] Labels: `docs/acceptance/DEV_TEST_LABELS.html` on `main`. Print it at 100 % scale with each code ≥ 35 mm.
+  - It regenerates **byte-identically** from `tools/acceptance/dev_test_labels.json` (`render_labels.py`, `qrcode`).
+  - All **11 QR codes decode** (zxing-cpp, from the committed SVGs) to exactly their spec payloads: E1/E3/N1 16 B, L1/L2 70 B, O1/O2/N5 12 B, N2 17 B, N3 65 B, N4 19 B; ECC M.
+  - The only payloads are synthetic `DEV-` badges and the public-repo PO6391 regression fixtures. There is no personal data.
+- [x] Harness: `tools/acceptance/{scan_session.py,acceptance_plan.json}`; `tools/test_acceptance_harness.py` **16/16 pass** at `main` `fd1ca05`.
+- [ ] **Printed sheet physically at the kiosk.** Owner: confirm that the N3 card shows the dashed "must never resolve" border.
+
+### 5.2 Before any scan
+- [ ] Soak §3 judged at 21:27:40. Run `soak_criteria_check.py <final tsv>` → `VERDICT PASS` (`~/workspace/task-artifacts/dt7d4c-verify-20261203/soak_criteria_check.py` on Dell).
+  - It checks every §3 item the log can prove, including **missing samples**, unreachable runs and heartbeat runs, which the device lane's `acceptance_post51.py` soak gate does not check.
+  - Stack high-water is not a logger column, so read it directly from `/api/device/health` (≥ 1,024 B; 2,296 B at 06:15).
+  - Interim at 07:56 (10.47 h, 620/620 samples): **PASS_SO_FAR**. The heap step-down item is PENDING; it clears at 10:14 if heap_min stays at 79,156 B.
+- [ ] Installed app sha256 = the one recorded in the manifest (31b2dc6a… for the `fd1ca05` step, the local ArduinoJson 7 build). The sha is pinned by `acceptance_post51.py`.
+- [ ] READY, offline queue 0, telemetry queue 0, no pending transaction, USB console free.
+
+### 5.3 Phase gates (detail in `docs/PHYSICAL_ACCEPTANCE_M910_DEV.md` §4–5)
+- [ ] **A** (no transactions):
+  - L1/L2 ×5 arrive as 70 B LEGACY_OP;
+  - O1/O2 12 B OPID;
+  - N3 65 B **never resolves**;
+  - N4/N5 give UNKNOWN_QR;
+  - N1 gives NOT_FOUND;
+  - E1 ×10 / E3 ×5 SUCCESS;
+  - E1 twice within 2 s → DUPLICATE, not dispatched.
+- [ ] **A2:** a negative operation lookup after a badge.
+- [ ] **B** (owner approval; resolve DEV-00002 / op 3950 first): DEV START/FINISH **exactly once**. No DOUBLE_DISPATCH; the server row count matches the scans.
+- [ ] **C** (device lane's network method, owner approval): offline queue drains once after reconnect, with no duplicate.
+- [ ] **D:** the rollback path to `g6724e1e357` (`549fe1fd…`) is proven or rehearsed.
+- [ ] LCD evidence photos (#31).
+- [ ] During the catalog jobs in A–C: count heartbeat/telemetry **DNS-busy `API_ERROR`s** (the #52 P2-b baseline before #52 changes admission).
+
+### 5.4 Stop immediately (→ §4 rollback)
+Any MISS, DOUBLE_DISPATCH or REBOOT; N3 resolving; a non-`SW` reset or streak ≥ 1; `safe_mode`; `heap_min_free` < 40,000 B; stack < 512 B.
+
+### 5.5 Kept separate
+- **#52** (`bb66af5`) is **not** part of this acceptance. It goes on DEV only after the `fd1ca05` verdict, as its own one-variable step with its own soak.
+- Before #52's hardware step, fix the #52 review's **P2-a**: `catalog_job_loop_gap_max_ms` does not include the loop-side apply, so the harness's ≤ 100 ms direct verdict would miss an apply stall.
+- The CI artifact for #52 is `d6946449…` (ArduinoJson 6); the Dell build is ArduinoJson 7. Deploy and judge by the app sha256 only.
+
+## 6. What QA did not do
+
+There was no flash, OTA, reboot, reset, USB, network or config change, no transaction, and no forced catalog refresh. The soak logger (PID 3645179, started 21:27:40) was left untouched. I made one extra read-only health GET at 06:15 to collect watchdog, stack and heap fields that the logger does not record. At 08:10 QA only read the logger TSV (a copy and its sha256 are in the evidence directory). Nothing was printed, scanned or deployed.
