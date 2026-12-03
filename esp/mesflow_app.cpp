@@ -3388,10 +3388,15 @@ static const char* otaAgentBase() {
 }
 
 // Instance-scoped Agent URL advertised by this kiosk's own MESFlow in the
-// authenticated heartbeat response. HTTPS only; empty = keep current value.
+// heartbeat response. Adopted only when the heartbeat itself used verified TLS
+// (mfota::mayAdoptAdvertisedAgent); empty = keep current value.
 static void adoptAdvertisedOtaAgent(const char* advertised) {
   if (!advertised || !advertised[0] || otaCheckTaskRunning || otaInstallInProgress) return;
-  if (strncmp(advertised, "https://", 8) != 0 || strlen(advertised) >= sizeof(OTA_AGENT_BASE)) return;
+  if (!mfota::mayAdoptAdvertisedAgent(SERVER_BASE, advertised, sizeof(OTA_AGENT_BASE))) {
+    if (strcmp(advertised, OTA_AGENT_BASE) != 0)
+      Serial.println("[OTA] Ignored advertised Agent URL: heartbeat was not HTTPS");
+    return;
+  }
   if (strcmp(advertised, OTA_AGENT_BASE) == 0 && otaAgentSource == mfota::AgentSource::MESFLOW) return;
   if (otaAgentSource == mfota::AgentSource::MANUAL && OTA_AGENT_BASE[0]) return;  // explicit maintenance choice wins
   safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), advertised);
