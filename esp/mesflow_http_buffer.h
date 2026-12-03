@@ -8,7 +8,9 @@ namespace mfhttp {
 constexpr size_t kPostUrlCapacity = 384;
 constexpr size_t kPostBodyCapacity = 2048;
 constexpr size_t kHeartbeatUrlCapacity = 256;
-constexpr size_t kHeartbeatBodyCapacity = 1536;
+// Worst case with every string field at its buffer cap: base heartbeat ~1.92 KB
+// + device details v1 ~0.46 KB (tools/test_heartbeat_device_details.py).
+constexpr size_t kHeartbeatBodyCapacity = 2560;
 
 // Bounded internal-RAM scratch for serialized HTTP calls. The caller owns one
 // instance for the request lifetime; failure is explicit and never drops a

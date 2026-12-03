@@ -25,7 +25,7 @@ def test_http_payload_scratch_uses_bounded_checked_internal_heap():
     assert "constexpr size_t kPostUrlCapacity = 384;" in BUFFER
     assert "constexpr size_t kPostBodyCapacity = 2048;" in BUFFER
     assert "constexpr size_t kHeartbeatUrlCapacity = 256;" in BUFFER
-    assert "constexpr size_t kHeartbeatBodyCapacity = 1536;" in BUFFER
+    assert "constexpr size_t kHeartbeatBodyCapacity = 2560;" in BUFFER
     assert "MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT" in BUFFER
     assert "char body[2048]" not in APP
     assert "char body[1536]" not in APP

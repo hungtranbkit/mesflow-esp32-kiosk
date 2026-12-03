@@ -55,6 +55,7 @@
 #include "mesflow_maintenance_policy.h"
 #include "mesflow_server_credential_policy.h"
 #include "mesflow_server_switch.h"
+#include "mesflow_device_details.h"
 #include "mesflow_device_identity.h"
 #include "mesflow_offline_journal_policy.h"
 #include "mesflow_action_queue_diagnostics.h"
@@ -7749,13 +7750,38 @@ bool canSendHeartbeat() {
          uiState != UiState::BINDING && uiState != UiState::WIFI;
 }
 
+// Kiosk-management device details, contract v1 (mesflow_device_details.h).
+// Local driver reads only (no network call, no scan); sent solely inside the
+// authenticated heartbeat to SERVER_BASE. Never the Wi-Fi password or token.
+static void addHeartbeatDeviceDetails(JsonDocument& request) {
+  request["device_details_version"] = mfdetails::kVersion;
+  if (WiFi.status() == WL_CONNECTED) {
+    const String ssid = WiFi.SSID();
+    char clean[mfdetails::kSsidCap];
+    if (mfdetails::sanitizeSsid(ssid.c_str(), ssid.length(), clean, sizeof(clean)) > 0) request["wifi_ssid"] = clean;
+  }
+  char mac[18];
+  const String rawMac = WiFi.macAddress();
+  if (mfusb::canonicalMac(rawMac.c_str(), mac)) request["mac_address"] = mac;
+  if (DEVICE_UUID[0]) request["device_uuid"] = DEVICE_UUID;
+  char origin[mfdetails::kOriginCap];
+  if (mfdetails::serverOrigin(SERVER_BASE, origin, sizeof(origin))) request["server_origin"] = origin;
+  request["boot_count"] = kioskBootCount;
+  request["reset_reason"] = resetReasonName(bootResetReason);
+  request["abnormal_boot_streak"] = abnormalBootStreak;
+}
+
+static void removeHeartbeatDeviceDetails(JsonDocument& request) {
+  for (size_t i = 0; i < mfdetails::kAddedKeyCount; ++i) request.remove(mfdetails::kAddedKeys[i]);
+}
+
 bool sendHeartbeat() {
   if (!rt.bound || WiFi.status() != WL_CONNECTED) return false;
   if (!canSendHeartbeat()) return false;
   lastHeartbeatAt = millis();
   lastHeartbeatTransportOk = false;
 
-  DynamicJsonDocument request(2048);
+  DynamicJsonDocument request(3072);  // base + device details worst case
   DynamicJsonDocument response(1024);
 
   request["station_code"] = STATION_CODE;
@@ -7818,6 +7844,9 @@ bool sendHeartbeat() {
   request["recovery_count"] = stateRecoveryCount;
   request["last_recovery_seconds"] = lastRecoveryAt ? (millis() - lastRecoveryAt) / 1000UL : 0;
   request["last_recovery_reason"] = lastRecoveryReason;
+  addHeartbeatDeviceDetails(request);
+  // Optional fields must never cost the base heartbeat (document pool full).
+  if (request.overflowed()) removeHeartbeatDeviceDetails(request);
 
   mfhttp::InternalBuffer requestBuffer(mfhttp::kHeartbeatUrlCapacity + mfhttp::kHeartbeatBodyCapacity);
   if (!requestBuffer) {
@@ -7864,6 +7893,11 @@ bool sendHeartbeat() {
   addAuthHeaders(http);
 
   size_t len = serializeJson(request, body, mfhttp::kHeartbeatBodyCapacity);
+  if (len == 0 || len >= mfhttp::kHeartbeatBodyCapacity) {
+    // Optional device details never cost a heartbeat: retry without them.
+    removeHeartbeatDeviceDetails(request);
+    len = serializeJson(request, body, mfhttp::kHeartbeatBodyCapacity);
+  }
   if (len == 0 || len >= mfhttp::kHeartbeatBodyCapacity) {
     net.end();
     Serial.println("[heartbeat] JSON qua lon");
