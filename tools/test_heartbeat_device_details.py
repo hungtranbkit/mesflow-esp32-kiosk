@@ -45,7 +45,7 @@ struct String {
 };
 enum { WL_CONNECTED = 3, WL_DISCONNECTED = 6 };
 struct WiFiStub {
-  int st = WL_CONNECTED; std::string ssid = "KIMEXVN-OFFICE", mac = "84:c7:bb:79:39:6c";
+  int st = WL_CONNECTED; std::string ssid = "PLANT-WIFI-1", mac = "02:00:00:aa:bb:01";
   int status() { return st; }
   String SSID() { return String(ssid); }
   String macAddress() { return String(mac); }
@@ -87,7 +87,7 @@ static const char* resetReasonName(esp_reset_reason_t r) { return r == ESP_RST_S
 esp_reset_reason_t bootResetReason = ESP_RST_SW;
 uint32_t kioskBootCount = 1234;
 uint8_t abnormalBootStreak = 2;
-char DEVICE_UUID[64] = "fc0c33a9-0000-4000-8000-000000000000";
+char DEVICE_UUID[64] = "00000000-0000-4000-8000-000000000001";
 char SERVER_BASE[192] = "https://mesflow.net:443";
 // Secrets that must never appear in the payload:
 char WIFI_PASSWORD[64] = "SENTINEL-WIFI-PASSWORD";
@@ -142,10 +142,10 @@ class HeartbeatDeviceDetails(unittest.TestCase):
     def test_contract_payload(self):
         added, removed, raw = run(SOURCE, "base")
         self.assertEqual(added["device_details_version"], 1)
-        self.assertEqual(added["wifi_ssid"], "KIMEXVN-OFFICE")
-        self.assertEqual(added["mac_address"], "84:C7:BB:79:39:6C")       # canonical upper case
-        self.assertEqual(added["device_uuid"], "fc0c33a9-0000-4000-8000-000000000000")
-        self.assertEqual(added["server_origin"], "https://mesflow.net:443")
+        self.assertEqual(added["wifi_ssid"], "PLANT-WIFI-1")
+        self.assertEqual(added["mac_address"], "02:00:00:AA:BB:01")       # canonical upper case
+        self.assertEqual(added["device_uuid"], "00000000-0000-4000-8000-000000000001")
+        self.assertEqual(added["server_origin"], "https://mesflow.net")   # canonical: default port dropped (#63)
         self.assertEqual((added["boot_count"], added["reset_reason"], added["abnormal_boot_streak"]), (1234, "SW", 2))
         self.assertEqual(set(added) - BASE_KEYS, {
             "device_details_version", "wifi_ssid", "mac_address", "device_uuid", "server_origin",
@@ -250,6 +250,22 @@ def _run_with(test, source):
         test()
     finally:
         SOURCE = saved
+
+
+class SharedContractFixture(unittest.TestCase):
+    """tests/fixtures/heartbeat_device_details_v1.json is what the backend lane
+    tests against: it must stay byte-for-byte what the firmware emits."""
+    FIXTURE = json.loads((ROOT / "tests/fixtures/heartbeat_device_details_v1.json").read_text(encoding="utf-8"))
+
+    def test_fixture_equals_the_real_function_output(self):
+        added, _, _ = run(SOURCE, "base")
+        emitted = {k: v for k, v in added.items() if k not in BASE_KEYS}
+        self.assertEqual(emitted, self.FIXTURE["device_details_version_1"])
+
+    def test_fixture_reset_reasons_equal_the_firmware_names(self):
+        import re
+        fn = body(SOURCE, "static const char* resetReasonName(esp_reset_reason_t reason) {")
+        self.assertEqual(sorted(set(re.findall(r'return "([A-Z-]+)";', fn))), sorted(self.FIXTURE["reset_reason_values"]))
 
 
 class SendHeartbeatContract(unittest.TestCase):

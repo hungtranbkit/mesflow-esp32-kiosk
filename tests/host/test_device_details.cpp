@@ -27,8 +27,8 @@ static bool validUtf8Printable(const std::string& s) {
 }
 
 static void ssids() {
-  CHECK(ssid("KIMEXVN-OFFICE") == "KIMEXVN-OFFICE");
-  CHECK(ssid("KIMEX VN 5G") == "KIMEX VN 5G");
+  CHECK(ssid("PLANT-WIFI-1") == "PLANT-WIFI-1");
+  CHECK(ssid("Plant WiFi 5G") == "Plant WiFi 5G");
   CHECK(ssid("") == "");
   CHECK(ssid("a\nb\tc\x7f" "d") == "a?b?c?d");                  // control bytes
   CHECK(ssid("Xưởng 1") == "Xưởng 1");                           // valid Vietnamese UTF-8 kept
@@ -62,7 +62,9 @@ static void ssids() {
 static void origins() {
   char o[kOriginCap];
   CHECK(serverOrigin("https://mesflow.net", o, sizeof o) && std::string(o) == "https://mesflow.net");
-  CHECK(serverOrigin("https://MesFlow.NET:443/api/x?y=1", o, sizeof o) && std::string(o) == "https://mesflow.net:443");
+  CHECK(serverOrigin("https://MesFlow.NET:443/api/x?y=1", o, sizeof o) && std::string(o) == "https://mesflow.net");   // canonical
+  CHECK(serverOrigin("https://dev.mesflow.net:8443/", o, sizeof o) && std::string(o) == "https://dev.mesflow.net:8443");
+  CHECK(!serverOrigin("https://mesflow.net?@evil.example/", o, sizeof o));                                 // strict authority (#63)
   CHECK(serverOrigin("http://192.168.1.10:8000/", o, sizeof o) && std::string(o) == "http://192.168.1.10:8000");
   CHECK(!serverOrigin("https://user:pass@mesflow.net", o, sizeof o) && o[0] == '\0');   // never leak userinfo
   CHECK(!serverOrigin("", o, sizeof o) && o[0] == '\0');
