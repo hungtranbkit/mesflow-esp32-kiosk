@@ -1,0 +1,16 @@
+# Interactive/default Wokwi project for the MESFlow ESP32-S3 kiosk (SIMULATOR ONLY).
+# Build first:  wokwi/build-sim-image.sh   (writes ../dist/wokwi/, gitignored)
+# Automated runs use wokwi/run-wokwi-qa.py, which writes a per-scenario copy of
+# this file and diagram.json; this one boots the 'offline' synthetic NVS image.
+[wokwi]
+version = 1
+firmware = '../dist/wokwi/flash-offline.bin'
+elf = '../dist/wokwi/esp.ino.elf'
+
+[[chip]]
+name = 'gm65-scanner'
+binary = 'chips/gm65-scanner.chip.wasm'
+
+[[chip]]
+name = 'pcf8574-keypad'
+binary = 'chips/pcf8574-keypad.chip.wasm'

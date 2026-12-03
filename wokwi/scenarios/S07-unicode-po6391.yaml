@@ -1,0 +1,9 @@
+name: "S07-unicode-po6391: Printed PO6391 OP01 label: Vietnamese UTF-8 bytes preserved end to end (regression #16)"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "[SCAN OP] source=UART bytes=70"
+  - delay: 1500ms
+  - take-screenshot:
+      part-id: lcd
+      save-to: "screenshots/lcd-after-po6391.png"

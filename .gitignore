@@ -15,3 +15,5 @@ playwright-report/
 __pycache__/
 *.pyc
 esp/mesflow_build_profile.h
+wokwi/chips/*.wasm
+wokwi/chips/wokwi-api.h

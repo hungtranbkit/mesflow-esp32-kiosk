@@ -1,0 +1,12 @@
+key,type,encoding,value
+mf_keypad,namespace,,
+magic,data,u32,1263547188
+pairs,data,hex2bin,040506141516242526343536
+mesflow_cfg,namespace,,
+scan_baud,data,u32,9600
+device_id,data,string,SIM-WOKWI-01
+device_name,data,string,Wokwi Sim Kiosk
+station,data,string,SIM-ST-01
+wifi_ssid,data,string,SIM-NO-AP-0000
+wifi_pass,data,string,sim-not-a-secret
+server,data,string,https://kiosk-sim.invalid

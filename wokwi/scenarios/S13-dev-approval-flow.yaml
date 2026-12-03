@@ -1,0 +1,8 @@
+name: "S13-dev-approval-flow: OPT-IN: enrolment against isolated dev.mesflow.net with a synthetic kiosk, pending admin approval"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "WiFi OK. IP="
+  - delay: 60000ms
+  - write-serial: "status\n"
+  - wait-serial: "Token    :"

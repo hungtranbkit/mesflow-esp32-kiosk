@@ -1,0 +1,259 @@
+{
+  "schema": "mesflow-esp-wokwi-catalog/1",
+  "notes": [
+    "Single source for every simulator scenario. run-wokwi-qa.py renders wokwi/scenarios/<id>.yaml from 'steps' (committed copies are checked by tools/test_wokwi_qa.py).",
+    "All payloads are synthetic. 'expect' regexes must appear IN ORDER in the serial log; 'forbid' regexes must not appear at all; 'count' bounds occurrences.",
+    "startMs values are simulated milliseconds and must clear boot (offline boot includes one 20 s Wi-Fi attempt). Re-calibrate from the first real run's serial log if a scenario fails on timing only.",
+    "A simulator PASS proves firmware logic against these mocks only. It is never evidence for real GM65 optics/EEPROM baud, I2C wiring, LCD panel, power, RF or flash wear."
+  ],
+  "defaults": {
+    "forbid": ["Guru Meditation", "Backtrace:", "abort\\(\\) was called", "task_wdt: Task watchdog got triggered", "\\[SAFE MODE\\]", "Stack canary", "LoadProhibited", "StoreProhibited"],
+    "heap_min_free_bytes": 30000
+  },
+  "scenarios": [
+    {
+      "id": "S01-boot-offline",
+      "title": "Cold boot with synthetic NVS, no reachable AP: scanner/LCD/keypad init, OFFLINE, console status",
+      "covers": ["boot", "nvs-preload", "lcd", "keypad-detect", "offline", "watchdog-subscribed"],
+      "nvs": "offline", "gm65": {"program": 0}, "keypad": {"program": 0},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "[SCANNER READY] UART1 RX=GPIO44 TX=DISABLED baud=9600"},
+        {"wait-serial": "[DISPLAY] ILI9341 240x320"},
+        {"wait-serial": "[CONFIG] SSID=SIM-NO-AP-0000"},
+        {"delay": "30000ms"},
+        {"write-serial": "status\n"},
+        {"wait-serial": "WiFi     : DISCONNECTED"},
+        {"delay": "1000ms"},
+        {"take-screenshot": "lcd-offline"}
+      ],
+      "expect": [
+        "\\[BOOT\\] count=\\d+ abnormal_streak=\\d+ safe_mode=NO task_wdt=READY",
+        "\\[SCANNER READY\\] UART1 RX=GPIO44 TX=DISABLED baud=9600 8N1",
+        "\\[DISPLAY\\] ILI9341 240x320",
+        "\\[KEYPAD READY\\] 3x4 PCF8574T=0x20",
+        "\\[CONFIG\\] SSID=SIM-NO-AP-0000 server=https://kiosk-sim\\.invalid device=SIM-WOKWI-01 station=SIM-ST-01",
+        "\\[MEM\\] Internal heap free=\\d+; PSRAM found=YES",
+        "WiFi     : DISCONNECTED",
+        "Token    : EMPTY"
+      ]
+    },
+    {
+      "id": "S02-scan-employee",
+      "title": "Employee QR over real UART1 framing while offline (no cache -> refused, no crash)",
+      "covers": ["employee-qr", "uart-framing", "offline"],
+      "nvs": "offline", "gm65": {"program": 1, "startMs": 40000}, "keypad": {"program": 0},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "[SCAN EMP] source=UART bytes=14"},
+        {"delay": "1500ms"},
+        {"take-screenshot": "lcd-after-employee"}
+      ],
+      "expect": [
+        "\\[SCAN EMP\\] source=UART bytes=14",
+        "\\[SCANNER FRAME\\] source=UART type=EMP result=\\w+ bytes=15 reason=CR_LF"
+      ]
+    },
+    {
+      "id": "S03-operation-before-employee",
+      "title": "Operation QR before employee is refused; employee then operation are both framed",
+      "covers": ["operation-qr", "worker-required-guard"],
+      "nvs": "offline", "gm65": {"program": 2, "startMs": 40000}, "keypad": {"program": 0},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "[SCAN EMP] source=UART bytes=14"},
+        {"wait-serial": "[SCAN OP] source=UART bytes=13"},
+        {"delay": "1500ms"},
+        {"take-screenshot": "lcd-after-operation"}
+      ],
+      "expect": [
+        "\\[SCAN OP\\] source=UART bytes=13",
+        "\\[SCANNER FRAME\\] source=UART type=OPID result=\\w+ bytes=14 reason=CR_LF",
+        "\\[SCAN EMP\\] source=UART bytes=14",
+        "\\[SCAN OP\\] source=UART bytes=13"
+      ]
+    },
+    {
+      "id": "S04-fragmented-frame",
+      "title": "30 ms intra-frame gap stays ONE frame; 120 ms gap splits at the 50 ms timeout",
+      "covers": ["fragmented-scan", "frame-timeout-boundary", "scanner-regression"],
+      "nvs": "offline", "gm65": {"program": 3, "startMs": 40000}, "keypad": {"program": 0},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "bytes=5 reason=CR_LF"},
+        {"delay": "500ms"}
+      ],
+      "expect": [
+        "\\[SCANNER FRAME\\] source=UART type=EMP result=\\w+ bytes=15 reason=CR_LF",
+        "\\[SCANNER FRAME\\] source=UART type=EMP result=\\w+ bytes=10 reason=TIMEOUT",
+        "\\[SCANNER FRAME\\] source=UART type=OTHER result=UNKNOWN_QR bytes=5 reason=CR_LF"
+      ],
+      "count": [{"re": "\\[SCANNER FRAME\\] source=UART", "min": 3, "max": 3}]
+    },
+    {
+      "id": "S05-back-to-back-duplicate",
+      "title": "Back-to-back employee+operation in one burst, then exact repeat inside 3 s is DUPLICATE",
+      "covers": ["back-to-back-scan", "duplicate-suppression", "no-double-count"],
+      "nvs": "offline", "gm65": {"program": 4, "startMs": 40000}, "keypad": {"program": 0},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "result=DUPLICATE bytes=14"},
+        {"delay": "500ms"}
+      ],
+      "expect": [
+        "\\[SCANNER FRAME\\] source=UART type=EMP result=\\w+ bytes=15 reason=CR_LF",
+        "\\[SCANNER FRAME\\] source=UART type=OPID result=\\w+ bytes=14 reason=CR_LF",
+        "\\[SCANNER FRAME\\] source=UART result=DUPLICATE bytes=14"
+      ],
+      "count": [{"re": "\\[SCAN OP\\] source=UART", "min": 1, "max": 1}]
+    },
+    {
+      "id": "S06-malformed-overflow",
+      "title": "Binary/control bytes -> UNKNOWN_QR; 300-byte burst -> FRAME_ERROR (never dispatched); then recovery",
+      "covers": ["malformed-scan", "overflow", "recovery"],
+      "nvs": "offline", "gm65": {"program": 5, "startMs": 40000}, "keypad": {"program": 0},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "[SCAN EMP] source=UART bytes=14"},
+        {"delay": "500ms"}
+      ],
+      "expect": [
+        "\\[SCANNER FRAME\\] source=UART type=OTHER result=UNKNOWN_QR bytes=8 reason=CR_LF",
+        "\\[SCANNER FRAME\\] source=UART result=FRAME_ERROR bytes=300 reason=TIMEOUT",
+        "\\[SCAN EMP\\] source=UART bytes=14"
+      ]
+    },
+    {
+      "id": "S07-unicode-po6391",
+      "title": "Printed PO6391 OP01 label: Vietnamese UTF-8 bytes preserved end to end (regression #16)",
+      "covers": ["unicode-qr", "scanner-regression"],
+      "nvs": "offline", "gm65": {"program": 6, "startMs": 40000}, "keypad": {"program": 0},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "[SCAN OP] source=UART bytes=70"},
+        {"delay": "1500ms"},
+        {"take-screenshot": "lcd-after-po6391"}
+      ],
+      "expect": [
+        "\\[SCAN EMP\\] source=UART bytes=14",
+        "\\[SCAN OP\\] source=UART bytes=70",
+        "\\[SCANNER FRAME\\] source=UART type=LEGACY_OP result=\\w+ bytes=71 reason=CR_LF"
+      ]
+    },
+    {
+      "id": "S08-wrong-baud",
+      "title": "Module at 115200 vs kiosk 9600: garbage is never accepted as a MESFlow QR, no crash",
+      "covers": ["wrong-baud", "scanner-regression"],
+      "nvs": "offline", "gm65": {"program": 4, "baud": 115200, "startMs": 40000}, "keypad": {"program": 0},
+      "timeout_ms": 50000,
+      "steps": [
+        {"delay": "48000ms"}
+      ],
+      "expect": [
+        "\\[SCANNER READY\\] UART1 RX=GPIO44 TX=DISABLED baud=9600"
+      ],
+      "count": [
+        {"re": "\\[SCAN EMP\\]", "min": 0, "max": 0},
+        {"re": "\\[SCAN OP\\]", "min": 0, "max": 0}
+      ]
+    },
+    {
+      "id": "S09-keypad",
+      "title": "PCF8574 keypad: synthetic NVS mapping decodes 1, 2, # (state-gated handling observed)",
+      "covers": ["keypad", "pcf8574"],
+      "nvs": "offline", "gm65": {"program": 0}, "keypad": {"program": 1, "startMs": 40000},
+      "timeout_ms": 60000,
+      "steps": [
+        {"wait-serial": "[KEYPAD] phim='#'"},
+        {"delay": "500ms"}
+      ],
+      "expect": [
+        "\\[KEYPAD READY\\] 3x4 PCF8574T=0x20",
+        "\\[KEYPAD\\] phim='1'",
+        "\\[KEYPAD\\] phim='2'",
+        "\\[KEYPAD\\] phim='#'"
+      ]
+    },
+    {
+      "id": "S10-console-restart",
+      "title": "Console restart: clean software reset, second boot keeps NVS (station/scanner baud)",
+      "covers": ["reset", "reboot-recovery"],
+      "nvs": "offline", "gm65": {"program": 0}, "keypad": {"program": 0},
+      "timeout_ms": 90000,
+      "steps": [
+        {"wait-serial": "[CONFIG] SSID=SIM-NO-AP-0000"},
+        {"delay": "25000ms"},
+        {"write-serial": "restart\n"},
+        {"wait-serial": "[CONSOLE] Reboot"},
+        {"wait-serial": "[SCANNER READY] UART1 RX=GPIO44 TX=DISABLED baud=9600"},
+        {"wait-serial": "[CONFIG] SSID=SIM-NO-AP-0000"}
+      ],
+      "expect": [
+        "\\[CONSOLE\\] Reboot",
+        "\\[BOOT\\] reset_reason=\\w+",
+        "\\[CONFIG\\] SSID=SIM-NO-AP-0000 .* station=SIM-ST-01"
+      ],
+      "count": [{"re": "\\[SERIAL READY\\]", "min": 2, "max": 2}]
+    },
+    {
+      "id": "S11-heap-idle-soak",
+      "title": "Offline idle with periodic scans: ESP-IDF heap trend sampled by the simulator",
+      "covers": ["heap-trend"],
+      "nvs": "offline", "gm65": {"program": 4, "startMs": 40000}, "keypad": {"program": 2, "startMs": 60000},
+      "timeout_ms": 150000,
+      "heap": {"interval_ms": 1000, "max_drop_bytes": 8192},
+      "steps": [
+        {"delay": "145000ms"}
+      ],
+      "expect": ["\\[SCANNER READY\\]"]
+    },
+    {
+      "id": "S12-server-unreachable",
+      "title": "Wi-Fi up (Wokwi-GUEST) but synthetic .invalid server: scan path stays local, no crash",
+      "covers": ["timeout", "server-unreachable", "offline-fallback"],
+      "nvs": "unreachable", "gm65": {"program": 1, "startMs": 60000}, "keypad": {"program": 0},
+      "timeout_ms": 90000,
+      "network": "wokwi-public-gateway-dns-only",
+      "steps": [
+        {"wait-serial": "WiFi OK. IP="},
+        {"wait-serial": "[SCAN EMP] source=UART bytes=14"},
+        {"delay": "5000ms"},
+        {"write-serial": "status\n"},
+        {"wait-serial": "Token    : EMPTY"}
+      ],
+      "expect": [
+        "WiFi OK\\. IP=",
+        "\\[SCAN EMP\\] source=UART bytes=14",
+        "Bound    : NO"
+      ]
+    },
+    {
+      "id": "S13-dev-approval-flow",
+      "title": "OPT-IN: enrolment against isolated dev.mesflow.net with a synthetic kiosk, pending admin approval",
+      "covers": ["approval-flow", "online"],
+      "opt_in": "dev-network",
+      "nvs": "online-dev", "gm65": {"program": 0}, "keypad": {"program": 0},
+      "timeout_ms": 120000,
+      "network": "wokwi-public-gateway -> dev.mesflow.net (synthetic data only)",
+      "steps": [
+        {"wait-serial": "WiFi OK. IP="},
+        {"delay": "60000ms"},
+        {"write-serial": "status\n"},
+        {"wait-serial": "Token    :"}
+      ],
+      "expect": [
+        "WiFi OK\\. IP=",
+        "(Enroll   : PENDING code=|Bound    : YES)"
+      ]
+    }
+  ],
+  "not_simulated": [
+    {"id": "N01-wifi-reconnect", "status": "SKIP", "reason": "Free/Hobby Wokwi has only the fixed Wokwi-GUEST AP; toggling an AP needs wokwi-wifi-ap (Hobby+/Pro). Logic covered by HOST tests test_link_state_policy / test_wifi_failover_policy; real reconnect is HIL."},
+    {"id": "N02-watchdog-trigger", "status": "SKIP", "reason": "No fault-injection hook exists in product firmware and none is added for simulation. S01 proves task_wdt=READY; a forced WDT reset and safe-mode streak stay HIL."},
+    {"id": "N03-touch-ft6336g", "status": "SKIP", "reason": "No FT6336G part in Wokwi; touch bus probe is observed absent. HIL only."},
+    {"id": "N04-gm65-optics-eeprom", "status": "SKIP", "reason": "The mock replays frames; module EEPROM baud, decode quality, 5 V supply and cable noise are HIL only."},
+    {"id": "N05-power-cut-flash", "status": "SKIP", "reason": "Power loss during NVS/LittleFS writes, brown-out and flash wear are not modelled. HIL power-cut proof remains the gate."},
+    {"id": "N06-ota", "status": "SKIP", "reason": "OTA needs the Agent/HTTPS path and partitions swap on real flash; out of scope for this rig."},
+    {"id": "N07-lcd-panel", "status": "SKIP", "reason": "wokwi-ili9341 renders the framebuffer only; panel inversion/backlight/timing on ES3C28P are HIL. Screenshots are evidence of drawn content only."}
+  ]
+}

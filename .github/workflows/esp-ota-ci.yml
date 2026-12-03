@@ -39,6 +39,8 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_uart_policy.cpp -o /tmp/test_scanner_uart_policy
           /tmp/test_scanner_uart_policy
           python3 -m unittest tools.test_scanner_uart_firmware tools.test_scanner_ab_firmware -v
+          python3 -m unittest tools.test_wokwi_qa -v   # Wokwi rig: offline only, never contacts Wokwi
+          for c in GM65 KEYPAD; do cc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -I wokwi/tests -DCHIP_$c wokwi/tests/test_chip_mocks.c -o /tmp/test_chip_$c && /tmp/test_chip_$c; done
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_ab.cpp -o /tmp/test_scanner_ab
           /tmp/test_scanner_ab
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_kiosk_sleep_policy.cpp -o /tmp/test_kiosk_sleep_policy

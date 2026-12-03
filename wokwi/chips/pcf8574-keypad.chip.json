@@ -1,0 +1,5 @@
+{
+  "name": "PCF8574T + 3x4 keypad mock",
+  "author": "MESFlow QA",
+  "pins": ["SDA", "SCL", "VCC", "GND"]
+}

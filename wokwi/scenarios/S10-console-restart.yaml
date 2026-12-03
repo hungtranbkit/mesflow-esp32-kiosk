@@ -1,0 +1,10 @@
+name: "S10-console-restart: Console restart: clean software reset, second boot keeps NVS (station/scanner baud)"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "[CONFIG] SSID=SIM-NO-AP-0000"
+  - delay: 25000ms
+  - write-serial: "restart\n"
+  - wait-serial: "[CONSOLE] Reboot"
+  - wait-serial: "[SCANNER READY] UART1 RX=GPIO44 TX=DISABLED baud=9600"
+  - wait-serial: "[CONFIG] SSID=SIM-NO-AP-0000"

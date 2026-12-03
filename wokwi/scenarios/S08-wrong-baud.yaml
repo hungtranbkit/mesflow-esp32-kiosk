@@ -1,0 +1,5 @@
+name: "S08-wrong-baud: Module at 115200 vs kiosk 9600: garbage is never accepted as a MESFlow QR, no crash"
+version: 1
+author: MESFlow QA
+steps:
+  - delay: 48000ms

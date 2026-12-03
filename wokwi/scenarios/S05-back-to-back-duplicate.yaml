@@ -1,0 +1,6 @@
+name: "S05-back-to-back-duplicate: Back-to-back employee+operation in one burst, then exact repeat inside 3 s is DUPLICATE"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "result=DUPLICATE bytes=14"
+  - delay: 500ms

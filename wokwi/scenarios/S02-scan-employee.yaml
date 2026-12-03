@@ -1,0 +1,9 @@
+name: "S02-scan-employee: Employee QR over real UART1 framing while offline (no cache -> refused, no crash)"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "[SCAN EMP] source=UART bytes=14"
+  - delay: 1500ms
+  - take-screenshot:
+      part-id: lcd
+      save-to: "screenshots/lcd-after-employee.png"

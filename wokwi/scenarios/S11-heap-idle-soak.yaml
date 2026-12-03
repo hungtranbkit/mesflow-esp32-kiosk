@@ -1,0 +1,5 @@
+name: "S11-heap-idle-soak: Offline idle with periodic scans: ESP-IDF heap trend sampled by the simulator"
+version: 1
+author: MESFlow QA
+steps:
+  - delay: 145000ms

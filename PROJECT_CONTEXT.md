@@ -1,5 +1,24 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-03, Wokwi virtual QA rig, branch `qa/wokwi-virtual-qa-20261203`)
+
+- **What:** an opt-in, advisory simulator rig in `wokwi/` (see `wokwi/README.md`). It is not a release, flash or OTA gate, and not hardware evidence.
+  - `build-sim-image.sh` builds the VERIFIED m910-gm65uart1 profile, locked toolchain, `--clean`. It writes a merged image plus synthetic NVS (`nvs/*.csv`) to `dist/wokwi/` with `sim-manifest.json`.
+  - `chips/` holds custom-chip mocks: GM65 UART (integer `program` frame scripts) and PCF8574 + 3x4 keypad.
+  - `diagram.json` uses the real pins: ILI9341 10/46/11/12/13/45, scanner → `esp:RX` (GPIO44), I2C 16/15.
+  - `scenarios/catalog.json` is the single source for S01–S13 (YAML rendered from it) and N01–N07 (not simulated, HIL).
+  - `run-wokwi-qa.py` emits STATIC/HOST/MOCK/SIM kinds, PASS/FAIL/SKIP/BLOCKED, `results.json`, and runs a quota ledger.
+  - `.github/workflows/wokwi-virtual-qa.yml` is manual-only, with a per-run cap.
+  - `host-tests` now also runs `tools/test_wokwi_qa.py` and the chip mock tests. These are offline.
+- **Verified on Dell:**
+  - wokwi-cli 0.29.1 installed at `~/.wokwi/bin`; its sha256 equals the GitHub release digest.
+  - Chips compile to wasm; `lint --offline` passes.
+  - The image built from `4c86ea6`: app `64552c1c…`.
+  - STATIC 4/4, HOST 8/8 and MOCK 2/2 PASS.
+  - All 12 non-opt-in SIM scenarios are **BLOCKED: no `WOKWI_CLI_TOKEN` on Dell**. No simulation has ever run, so the `startMs` timings are uncalibrated.
+- **Next:** the admin creates a token at https://wokwi.com/dashboard/ci and stores it in a 0600 env file (README steps). Then run `--only S01`, calibrate the timings from `serial.log`, and run the rest within the quota (50 sim-min/30 d free).
+- **Integrations (separate draft PRs):** mesflow-qa-center `esp-virtual` suite; projectflow-workspace-manager local-CI gate `wokwi-virtual-qa-offline`.
+
 ## Latest handoff (2026-12-03, locked firmware toolchain #54/#55 — hardware/device lane)
 
 - **Toolchain lock:** `toolchain/arduino-toolchain.lock.json` + `tools/arduino_toolchain.py` + `scripts/toolchain-env.sh`. See `docs/TOOLCHAIN.md`.

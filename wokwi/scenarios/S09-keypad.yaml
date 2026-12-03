@@ -1,0 +1,6 @@
+name: "S09-keypad: PCF8574 keypad: synthetic NVS mapping decodes 1, 2, # (state-gated handling observed)"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "[KEYPAD] phim='#'"
+  - delay: 500ms

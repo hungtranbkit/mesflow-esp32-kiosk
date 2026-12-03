@@ -1,0 +1,14 @@
+name: "S01-boot-offline: Cold boot with synthetic NVS, no reachable AP: scanner/LCD/keypad init, OFFLINE, console status"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "[SCANNER READY] UART1 RX=GPIO44 TX=DISABLED baud=9600"
+  - wait-serial: "[DISPLAY] ILI9341 240x320"
+  - wait-serial: "[CONFIG] SSID=SIM-NO-AP-0000"
+  - delay: 30000ms
+  - write-serial: "status\n"
+  - wait-serial: "WiFi     : DISCONNECTED"
+  - delay: 1000ms
+  - take-screenshot:
+      part-id: lcd
+      save-to: "screenshots/lcd-offline.png"
