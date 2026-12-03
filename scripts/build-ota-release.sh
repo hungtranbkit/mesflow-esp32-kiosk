@@ -26,6 +26,8 @@ die(){ echo "ERROR: $*" >&2; exit 1; }
 cleanup(){ rm -f "$PROFILE_HEADER"; [[ "${CA_GENERATED:-0}" == 1 ]] && rm -f "$CA_HEADER"; return 0; }
 trap cleanup EXIT
 command -v arduino-cli >/dev/null || die "ARDUINO_CLI_NOT_FOUND (source esp-kiosk-tools/env.sh or run scripts/setup-arduino.sh)"
+source "$ROOT/scripts/toolchain-env.sh"
+mf_toolchain_enter "$ROOT" || die "TOOLCHAIN_MISMATCH: run python3 tools/arduino_toolchain.py install"
 [[ -z "$(git status --porcelain -- esp profiles scripts)" || "${MESFLOW_ALLOW_DIRTY:-0}" == 1 ]] || die "DIRTY_TREE: commit esp/ profiles/ scripts/ first (release identity = commit)"
 version="$(sed -n 's/^#define FW_VERSION "\([^"]*\)".*/\1/p' "$SKETCH/mesflow_app.cpp" | head -1)"
 fwbuild="$(sed -n 's/^#define FW_BUILD "\([^"]*\)".*/\1/p' "$SKETCH/mesflow_app.cpp" | head -1)"
@@ -53,6 +55,8 @@ else
   echo "CA: built-in trust root (esp/mesflow_gts_root_r4.h); set MESFLOW_OTA_CA_FILE to override"
 fi
 rm -rf "$OUT/stage" && mkdir -p "$OUT/stage" "$OUT/logs"
+# Toolchain receipt next to (not inside) the package: lock hash + versions.
+python3 "$ROOT/tools/arduino_toolchain.py" record --out "$OUT/toolchain.json" >/dev/null
 profiles=()
 for pf in "$ROOT"/profiles/*.json; do
   status="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("status",""))' "$pf")"
@@ -81,7 +85,9 @@ for pf in "${profiles[@]}"; do
   # Keep the core's normal loopTask stack size. Large JSON URL/body scratch is
   # bounded internal-heap storage in the HTTP transport, not a larger task
   # stack that could hide call-chain overflow.
-  arduino-cli compile --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" "$SKETCH" 2>&1 | tee "$log"
+  # --clean: never reuse a cached core.a compiled under another toolchain/epoch.
+  arduino-cli compile --clean --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" "$SKETCH" 2>&1 | tee "$log"
+  python3 "$ROOT/tools/arduino_toolchain.py" check-build --build-path "$bdir/work" | tee -a "$log"
   python3 - "$pf" "$bdir" "$log" "$OUT/stage/$pid" "$version" "$build_id" "$commit" "$MODE" <<'PY'
 import hashlib, json, re, struct, sys
 from pathlib import Path
