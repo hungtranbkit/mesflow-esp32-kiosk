@@ -69,10 +69,18 @@ CI also uploaded the artifacts `esp-ota-release` and `esp-serial-app` for run 47
 The production kiosk is **not** a test bench. G1 runs on a **spare** ES3C28P‑N16R8 that is **only** on DEV servers.
 
 ## 5. Hardware test evidence checklist (spare ES3C28P-N16R8, DEV only)
-**Setup:**
+**Setup** (as adjusted in the hardware-lane review of #67):
 - a spare board on USB serial;
-- a switchable power source (relay or USB hub port power) driven by a script that cuts power **on a serial log marker**;
-- two DEV servers, A and B. B may be a LAN bench server.
+- a switchable power source driven by a script that cuts power **on a serial log marker**, either:
+  - a per-port-power (PPPS) USB hub driven by `uhubctl`, with cut latency of tens to hundreds of ms, so short windows are sampled randomly (row 5); or
+  - a microcontroller-driven relay, for sub-20 ms cuts;
+- **Server A:** DEV (`https`).
+- **Server B:** a Dell-published **RFC1918 `http://` bench instance**. The candidate allows plain http only for private hosts. B also carries the 302 proxy for row 15 and runs the mesflow#73 backend for row 20.
+
+**Owner prerequisites for G1:**
+- the spare ES3C28P‑N16R8;
+- a PPPS hub or relay;
+- DEV approval of the bench kiosk, plus a kiosk credential issued by server B.
 
 **Record for every row:**
 - UTC time;
@@ -100,7 +108,7 @@ Cut at each marker, boot, then read health. **Expected for every row:**
 | # | Cut at | Expected after boot | Pass |
 | --- | --- | --- | --- |
 | 4 | before the journal write (`[CRED] server … ->` logged) | old state, `server_switch_recovery=NONE` | ☐ |
-| 5 | **during** the ~3.1 KB journal blob write (cut 0–20 ms after the `[CRED]` line, repeated ×10) | old OR new, never a mix; never `CORRUPT` unless the flash itself is damaged | ☐ |
+| 5 | **during** the ~3.1 KB journal blob write: cut at a **randomized offset of 0–300 ms** after the `[CRED]` line, **×20**, logging each offset (with a µC relay instead, 0–20 ms ×10) | old OR new, never a mix; never `CORRUPT` unless the flash itself is damaged; the offset distribution must include cuts before and after the `[SWITCH] … gen=` line | ☐ |
 | 6 | after the journal and before the purge | new state, `server_switch_recovery=COMPLETED` | ☐ |
 | 7 | during the purge (LittleFS renames/removes) | new state; files only in their old or quarantined place (`*.prev_origin.*`), never truncated | ☐ |
 | 8 | during the key apply (cut between `[SWITCH]` progress lines) | new state, `COMPLETED` | ☐ |
@@ -122,10 +130,12 @@ Cut at each marker, boot, then read health. **Expected for every row:**
 | 16 | A stale manual Agent (another host) while the server advertises its own over HTTPS | the advertised Agent is adopted; `ota_agent_origin` = server | ☐ |
 | 17 | Power cut during Agent adoption (4 NVS writes) | after boot the old Agent is never effective for the new origin; the new one is effective only with its origin | ☐ |
 
+Rows 16–17 need DEV to **advertise an Agent over HTTPS** with a certificate chained to the compiled root (GTS). That is a DEV configuration change for the owner/backend. Without it, rows 16–17 are marked **host-test only** and covered by `tools/test_ota_agent_adoption_firmware.py`, which cuts power at every write for 5 stored states. Record which applies.
+
 ### 5e. Resources and heartbeat details
 | # | Step | Expected | Pass |
 | --- | --- | --- | --- |
-| 18 | NVS free entries before/after 20 switches | margin stays ≥ 25 % (record the numbers) | ☐ |
+| 18 | NVS free space before and after 20 switches. The firmware has no NVS statistics output, so read the **NVS partition with `esptool read_flash`** on the spare board, then count free entries offline (e.g. ESP-IDF `nvs_partition_tool` / `nvs_tool.py`). Never run this on the production kiosk; the dump contains credentials, so delete it after counting. | margin stays ≥ 25 % (record the numbers only) | ☐ |
 | 19 | Heartbeat during a long worker/operation session (longest names) | no `JSON qua lon`; `min_free_heap` and `largest_free_block` recorded; no low-memory deferral spike vs the 5.6.17 baseline | ☐ |
 | 20 | Backend kiosk management (mesflow#73) | SSID, RSSI, IP, MAC (vs USB-proven), UUID, firmware/build, server origin, uptime, boot count, reset reason and last heartbeat shown, labelled device-reported | ☐ |
 
