@@ -85,8 +85,31 @@ static void safePoint() {
   CHECK(std::string(safePointReason(SafePoint::BLOCKED_TRANSACTION)) == "BLOCKED_TRANSACTION");
 }
 
+// 2026-12-03 incident: server switched DEV -> production while the request
+// carried the DEV Agent; the production token was then sent to the DEV Agent.
+static void manualAgentPairing() {
+  CHECK(manualAgentAllowedForServer("", "https://mesflow.net:443"));
+  CHECK(manualAgentAllowedForServer(nullptr, "https://mesflow.net"));
+  CHECK(manualAgentAllowedForServer("https://dev.mesflow.net/agent", "https://dev.mesflow.net"));
+  CHECK(manualAgentAllowedForServer("https://Dev.Mesflow.net:443/agent", "https://dev.mesflow.net"));
+  CHECK(manualAgentAllowedForServer("https://mesflow.net/agent", "https://mesflow.net:443"));
+  CHECK(!manualAgentAllowedForServer("https://dev.mesflow.net/agent", "https://mesflow.net:443"));  // the incident
+  CHECK(!manualAgentAllowedForServer("https://mesflow.net/agent", "https://dev.mesflow.net"));      // the reverse
+  CHECK(!manualAgentAllowedForServer("https://deploy.mesflow.net/agent", "https://mesflow.net"));   // other host: advertise it
+  CHECK(!manualAgentAllowedForServer("http://dev.mesflow.net/agent", "http://dev.mesflow.net"));    // token over plain HTTP
+  CHECK(!manualAgentAllowedForServer("https://evil@dev.mesflow.net/agent", "https://dev.mesflow.net"));
+  CHECK(!manualAgentAllowedForServer("https://dev.mesflow.net.evil.com/agent", "https://dev.mesflow.net"));
+  CHECK(!manualAgentAllowedForServer("https:///agent", "https://dev.mesflow.net"));
+  CHECK(!manualAgentAllowedForServer("https://dev.mesflow.net/agent", "not a url"));
+  // Already-mismatched stored state (older firmware kept it across a switch):
+  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://mesflow.net:443")) == "");
+  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://dev.mesflow.net")) == "https://dev.mesflow.net/agent");
+  // Advertised Agents may live on another host: the server vouched for them.
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net")) == "https://deploy.mesflow.net/agent");
+}
+
 int main() {
-  versions(); origins(); agentBase(); image(); safePoint();
+  versions(); origins(); agentBase(); image(); safePoint(); manualAgentPairing();
   CHECK(!eventAcknowledged(false, true, true, true, true));
   CHECK(!eventAcknowledged(true, true, false, true, true));
   CHECK(!eventAcknowledged(true, true, true, true, false));

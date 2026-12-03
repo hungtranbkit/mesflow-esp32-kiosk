@@ -1128,6 +1128,9 @@ static uint32_t otaRetryIntervalMs() {
   return ms < 30UL * 60UL * 1000UL ? ms : 30UL * 60UL * 1000UL;
 }
 uint32_t lastOtaCheckAt = 0;
+// Bumped on every accepted MESFlow server switch (loopTask only). Work that
+// captured the previous server (a background catalog job) must not be applied.
+uint32_t serverChangeGeneration = 0;
 bool otaAvailableWaitingIdle = false;
 bool otaCheckSucceeded = false;
 volatile bool otaCheckTaskRunning = false;
@@ -2911,6 +2914,22 @@ static void saveOtaAgentSource() {
   om.putUChar("agent_src", static_cast<uint8_t>(otaAgentSource)); om.putUInt("cfg_ver", 2); om.end();
 }
 
+// The OTA Agent belongs to the MESFlow server it was learned from or configured
+// with: checkForOta() sends that server's X-Kiosk-Token to it. A credential
+// switch to another server must therefore never keep the old Agent, or the new
+// server's token is sent to the previous server's Agent (2026-12-03: a
+// production token reached the DEV Agent after a DEV->production switch). The
+// new server advertises its own Agent, or the same maintenance request sets one.
+static void dropOtaAgentForServerChange() {
+  if (OTA_AGENT_BASE[0]) Serial.printf("[OTA] Agent %s dropped: server changed\n", OTA_AGENT_BASE);
+  OTA_AGENT_BASE[0] = '\0';
+  otaAgentSource = mfota::AgentSource::NONE;
+  Preferences cfg;
+  if (cfg.begin("mesflow_cfg", false)) { cfg.remove("ota_agent"); cfg.end(); }
+  saveOtaAgentSource();
+  lastOtaCheckAt = 0; otaCheckSucceeded = false; otaAvailableWaitingIdle = false;
+}
+
 static mfidentity::DisplayNumberRecord displayNumberRecord;
 
 static uint32_t effectiveDisplayNumber() {
@@ -3379,6 +3398,8 @@ static bool applyServerChange(const String& newServer, String& error) {
     }
   }
   prefs.end();
+  dropOtaAgentForServerChange();  // any accepted switch: the Agent is the old server's
+  ++serverChangeGeneration;       // and any in-flight catalog job is the old server's
   return true;
 }
 
@@ -4604,6 +4625,7 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
 
 static mfcatjob::Owner catalogJobOwner;
 static CatalogJobInput catalogJobInput;     // owned per mfcatjob::Owner state
+static uint32_t catalogJobServerGeneration = 0;  // serverChangeGeneration when the job was prepared
 static CatalogJobOutput catalogJobOutput;   // owned per mfcatjob::Owner state
 static uint32_t catalogJobAppliedCount = 0, catalogJobDiscardedCount = 0;
 
@@ -4633,6 +4655,7 @@ static bool prepareCatalogJob(CatalogJobInput& in, CatalogJobOutput& out, void (
   in.allocCaps = usePsram ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   in.kick = kick;
   in.owner = &catalogJobOwner;
+  catalogJobServerGeneration = serverChangeGeneration;  // same moment as the url/token snapshot
   return true;
 }
 
@@ -4745,11 +4768,15 @@ static bool startCatalogRefreshAsync(String& message) {
 static void serviceCatalogJob() {
   const mfcatjob::State state = catalogJobOwner.state();
   if (state == mfcatjob::State::IDLE || state == mfcatjob::State::RUNNING) {
-    if (state == mfcatjob::State::RUNNING && otaInstallInProgress) catalogJobOwner.requestCancel();
+    if (state == mfcatjob::State::RUNNING &&
+        (otaInstallInProgress || catalogJobServerGeneration != serverChangeGeneration))
+      catalogJobOwner.requestCancel();
     return;
   }
   const uint32_t now = millis();
-  const bool discard = catalogJobOwner.readyExpired(now);
+  // A result fetched from the previous server is never published for the new one.
+  const bool serverChanged = catalogJobServerGeneration != serverChangeGeneration;
+  const bool discard = catalogJobOwner.readyExpired(now) || serverChanged;
   if (state == mfcatjob::State::READY && !discard) {
     mfcatjob::ApplyInputs in;
     in.uiReady = uiState == UiState::READY;
@@ -5571,6 +5598,14 @@ static void handleMaintenanceApiUrl() {
   String otaUrl = doc["ota_agent_url"] | ""; otaUrl.trim();
   if (!validServerBase(url)) {
     maintenanceWeb.send(400, "application/json", "{\"ok\":false,\"message\":\"API URL khong hop le\"}"); return;
+  }
+  // Checked BEFORE any credential switch: the kiosk sends this server's token
+  // to the Agent, so a manual Agent must be HTTPS on the server's own host.
+  if (!mfota::manualAgentAllowedForServer(otaUrl.c_str(), url.c_str())) {
+    Serial.printf("[OTA] Agent %s refused for server %s\n", otaUrl.c_str(), url.c_str());
+    maintenanceWeb.send(409, "application/json",
+        "{\"ok\":false,\"message\":\"OTA Agent phai la HTTPS cung host voi API URL (de trong neu server tu cong bo Agent)\"}");
+    return;
   }
   {
     String credError;

@@ -77,6 +77,28 @@ inline bool hostEndsWith(const char* url, const char* suffix) {
   return hl == sl || h[hl - sl - 1] == '.';
 }
 
+// Lower-case host of url (no scheme, userinfo, port or path). False if malformed.
+inline bool hostOf(const char* url, char* out, size_t cap) {
+  char o[200];
+  if (!originOf(url, o, sizeof(o))) return false;
+  const char* host = strstr(o, "://") + 3;
+  size_t i = 0;
+  while (host[i] && host[i] != ':' && i + 1 < cap) { out[i] = host[i]; i++; }
+  if (i == 0 || (host[i] && host[i] != ':')) return false;  // empty or over-long host
+  out[i] = '\0';
+  return true;
+}
+// A MANUALLY configured Agent is paired with one server in the same request,
+// and the kiosk sends that server's X-Kiosk-Token to it. It must be HTTPS on
+// the server's own host; an Agent on any other host is accepted only when the
+// server itself advertises it (adoptAdvertisedOtaAgent). Empty = no Agent.
+inline bool manualAgentAllowedForServer(const char* agent, const char* server) {
+  if (!agent || !agent[0]) return true;
+  if (strncmp(agent, "https://", 8) != 0) return false;
+  char a[160], s[160];
+  if (!hostOf(agent, a, sizeof(a)) || !hostOf(server, s, sizeof(s))) return false;
+  return strcmp(a, s) == 0;
+}
 enum class AgentSource : uint8_t { NONE = 0, LEGACY = 1, MESFLOW = 2, MANUAL = 3 };
 
 // Effective OTA Agent: there is no compiled fallback, and SERVER_BASE is never
@@ -87,6 +109,9 @@ enum class AgentSource : uint8_t { NONE = 0, LEGACY = 1, MESFLOW = 2, MANUAL = 3
 inline const char* effectiveAgentBase(const char* agent, AgentSource src, const char* serverBase) {
   if (!agent || strncmp(agent, "https://", 8) != 0 || strlen(agent) < 12) return "";
   if (src == AgentSource::LEGACY && strcmp(agent, LEGACY_DEFAULT_AGENT) == 0 && !hostEndsWith(serverBase, "mesflow.net")) return "";
+  // A stored manual Agent from another server's host (e.g. kept across a
+  // server switch by older firmware) never receives this server's token.
+  if (src == AgentSource::MANUAL && !manualAgentAllowedForServer(agent, serverBase)) return "";
   return agent;
 }
 
