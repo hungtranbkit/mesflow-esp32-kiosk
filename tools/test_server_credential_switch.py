@@ -20,51 +20,38 @@ def body(signature: str) -> str:
 
 def test_both_config_paths_go_through_server_switch_before_replacing_url():
     api = body("static void handleMaintenanceApiUrl() {")
-    assert api.index("applyServerChange(url, credError)") < api.index("safeCopy(SERVER_BASE")
-    assert "409" in api
+    assert "commitServerSwitch(url, true, otaUrl, error)" in api and "409" in api
+    assert "safeCopy(SERVER_BASE" not in api  # RAM follows NVS inside the switch only
     cfg = body("static bool applyConfigJson(JsonDocument& doc, bool allowWifi, String& error) {")
-    assert cfg.index("applyServerChange(server, error)") < cfg.index("copyConfigValue(SERVER_BASE")
+    assert cfg.index("commitServerSwitch(server, false,") < cfg.index("copyConfigValue(SERVER_BASE")
+    assert "if (switched != SwitchStatus::APPLIED) return false;" in cfg
     # server change no longer counts as an identity change that wipes the token
     ident = cfg[cfg.index("bool identityChanged"):cfg.index(";", cfg.index("bool identityChanged"))]
     assert "SERVER_BASE" not in ident
 
 
-def test_switch_stashes_or_restores_never_deletes_spare():
-    sw = body("static bool applyServerChange(const String& newServer, String& error) {")
-    assert "mfcred::decideSwitch(" in sw
-    stash = sw[sw.index("STASH_AND_UNBIND) {"):sw.index("RESTORE_FROM_SPARE) {")]
-    assert 'putString("alt_token", rt.kioskToken)' in stash and "rt.bound = false" in stash
-    restore = sw[sw.index("RESTORE_FROM_SPARE) {"):]
-    assert 'putString("alt_token", curTok)' in restore and "rt.bound = true" in restore
-    assert "hasPendingTransaction()" in sw and "countPendingOfflineEvents()" in sw
-    for bad in ("clearNamespace", "clearPendingTransaction", "LittleFS.remove", "WiFi."):
-        assert bad not in sw, bad
+# The per-server stash/restore decisions moved to the pure mfswitch::plan()
+# (tests/host/test_server_switch.cpp) and every write to one atomic redo
+# journal; tools/test_server_switch_firmware.py runs the real code with an NVS
+# failure or power cut at every single write. These contracts pin the wiring.
+def test_switch_plans_slots_purely_and_writes_them_through_the_journal():
+    sw = body("static SwitchStatus commitServerSwitch(")
+    assert "mfswitch::plan(SERVER_BASE, newServer.c_str(), rt.kioskToken, STATION_CODE," in sw
+    assert "mfswitch::addCredentialEntries(j, plan.target)" in sw
+    assert "unsentBusinessRecords() && !toDataOrigin" in sw
+    unsent = body("static bool unsentBusinessRecords() {")
+    assert "hasPendingTransaction()" in unsent and "countPendingOfflineEvents()" in unsent
+    assert "REFUSE_SPARE_OCCUPIED" in sw and "REFUSE_QUEUE_BUSY" in sw
+    for bad in ('prefs.remove("alt_token")', 'putString("token"', 'prefs.remove("token")'):
+        assert bad not in sw, bad  # no direct credential writes outside the journal
 
 
-def test_nvs_failure_cannot_delete_active_token_before_verified_stash():
-    sw = body("static bool applyServerChange(const String& newServer, String& error) {")
-    stash = sw[sw.index("STASH_AND_UNBIND) {"):sw.index("RESTORE_FROM_SPARE) {")]
-    assert "if (!prefs.begin(\"mesflow\", false))" in sw
-    assert 'prefs.getString("alt_token", "") == rt.kioskToken' in stash
-    assert stash.index("if (!saved)") < stash.index('prefs.remove("token")')
-    assert "credential hiện tại được giữ nguyên" in stash
-
-
-def test_unbound_server_switch_keeps_scoped_nvs_credentials_and_recovery_path():
-    sw = body("static bool applyServerChange(const String& newServer, String& error) {")
-    change = sw[sw.index("} else {  // CHANGE_UNBOUND"):]
-    assert 'prefs.getString("token", "")' in sw
-    assert 'prefs.getString("token_srv", "")' in sw
-    assert "mfcred::sameServer(storedTokenServer.c_str(), newServer.c_str())" in change
-    assert change.index("if (!saved)") < change.index('prefs.remove("token_srv")')
-
-
-def test_restore_verifies_target_before_overwriting_spare_and_rolls_back_on_error():
-    sw = body("static bool applyServerChange(const String& newServer, String& error) {")
-    restore = sw[sw.index("RESTORE_FROM_SPARE) {"):sw.index("CHANGE_UNBOUND:")]
-    assert 'prefs.getString("token_srv", "") == newServer' in restore
-    assert restore.index("if (!restored)") < restore.index('prefs.putString("alt_srv", curSrv)')
-    assert "bool rolledBack" in restore and 'prefs.getString("alt_token", "") == altTok' in restore
+def test_nvs_failure_never_runs_ram_ahead_of_storage():
+    sw = body("static SwitchStatus commitServerSwitch(")
+    commit = sw.index("mfswitch::commit(store, j)")
+    assert sw.index("Outcome::NOT_COMMITTED") > commit and sw.index("Outcome::PENDING_REBOOT") > commit
+    assert sw.index("enterServerSwitchFailClosed(\"PENDING_REBOOT\")") < sw.index("adoptSwitchedRuntime(")
+    assert "KHÔNG có gì thay đổi" in sw  # NOT_COMMITTED says nothing changed
 
 
 def test_token_is_bound_only_for_its_issuing_server():

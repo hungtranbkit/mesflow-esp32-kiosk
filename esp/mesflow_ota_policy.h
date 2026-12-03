@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <ctype.h>
+#include "mesflow_server_credential_policy.h"
 
 namespace mfota {
 
@@ -39,21 +40,14 @@ inline int compareVersions(const char* a, const char* b) {
   return 0;
 }
 
-// Copies "scheme://host[:port]" of url into out (lower-case). False if malformed.
+// Copies "scheme://host[:port]" of url into out (lower-case). False unless the
+// authority passes the strict parser (mfurl::parse), i.e. the host checked here
+// is exactly the host HTTPClient connects to.
 inline bool originOf(const char* url, char* out, size_t cap) {
   if (!url || !out || cap < 2) return false;
-  const char* p = strstr(url, "://");
-  if (!p || p == url) return false;
-  const char* host = p + 3;
-  const char* end = host;
-  while (*end && *end != '/' && *end != '?' && *end != '#') end++;
-  if (end == host) return false;
-  for (const char* q = host; q < end; q++) if (*q == '@') return false;  // no userinfo
-  size_t n = (size_t)(end - url);
-  if (n + 1 > cap) return false;
-  for (size_t i = 0; i < n; i++) out[i] = (char)tolower((unsigned char)url[i]);
-  out[n] = '\0';
-  return true;
+  mfurl::Authority a;
+  if (!mfurl::parse(url, a)) return false;
+  return mfurl::formatOrigin(a, out, cap);
 }
 
 // Download URL must be HTTPS and on the exact origin of the Agent we polled,
@@ -77,6 +71,30 @@ inline bool hostEndsWith(const char* url, const char* suffix) {
   return hl == sl || h[hl - sl - 1] == '.';
 }
 
+// Lower-case host of url (no scheme, userinfo, port or path). False if malformed.
+inline bool hostOf(const char* url, char* out, size_t cap) {
+  char o[200];
+  if (!originOf(url, o, sizeof(o))) return false;
+  const char* host = strstr(o, "://") + 3;
+  size_t i = 0;
+  while (host[i] && host[i] != ':' && i + 1 < cap) { out[i] = host[i]; i++; }
+  if (i == 0 || (host[i] && host[i] != ':')) return false;  // empty or over-long host
+  out[i] = '\0';
+  return true;
+}
+// A MANUALLY configured Agent is paired with one server in the same request,
+// and the kiosk sends that server's X-Kiosk-Token to it. It must be HTTPS on
+// the server's own host; an Agent on any other host is accepted only when the
+// server itself advertises it (adoptAdvertisedOtaAgent). Empty = no Agent.
+// Host AND effective port must match (#61 g: "https://h:8443/agent" is a
+// different service than the server on https://h).
+inline bool manualAgentAllowedForServer(const char* agent, const char* server) {
+  if (!agent || !agent[0]) return true;
+  mfurl::Authority a, s;
+  if (!mfurl::parse(agent, a) || !a.https || !mfurl::parse(server, s)) return false;
+  if (strcmp(a.host, s.host) != 0) return false;
+  return a.port == (s.https ? s.port : 443);
+}
 enum class AgentSource : uint8_t { NONE = 0, LEGACY = 1, MESFLOW = 2, MANUAL = 3 };
 
 // Effective OTA Agent: there is no compiled fallback, and SERVER_BASE is never
@@ -84,10 +102,31 @@ enum class AgentSource : uint8_t { NONE = 0, LEGACY = 1, MESFLOW = 2, MANUAL = 3
 // default is only used while the kiosk's own MESFlow is a mesflow.net host
 // (the original owner); for any other customer it waits until its MESFlow
 // advertises its own Agent, so its device token never leaves its instance.
-inline const char* effectiveAgentBase(const char* agent, AgentSource src, const char* serverBase) {
+// agentOrigin: the server whose authenticated (HTTPS) heartbeat advertised a
+// MESFLOW-sourced Agent. An advertised Agent is only ever used for that same
+// server; an unknown origin (older firmware never stored it) waits for the
+// current server to advertise again.
+inline const char* effectiveAgentBase(const char* agent, AgentSource src, const char* serverBase,
+                                      const char* agentOrigin) {
   if (!agent || strncmp(agent, "https://", 8) != 0 || strlen(agent) < 12) return "";
+  if (src == AgentSource::MESFLOW && !mfcred::sameServer(agentOrigin, serverBase)) return "";
   if (src == AgentSource::LEGACY && strcmp(agent, LEGACY_DEFAULT_AGENT) == 0 && !hostEndsWith(serverBase, "mesflow.net")) return "";
+  // A stored manual Agent from another server's host (e.g. kept across a
+  // server switch by older firmware) never receives this server's token.
+  if (src == AgentSource::MANUAL && !manualAgentAllowedForServer(agent, serverBase)) return "";
   return agent;
+}
+
+// An Agent URL advertised in the heartbeat response is trusted only when that
+// response itself arrived over verified TLS (SERVER_BASE is https://). The
+// Agent supplies the image URL, its expected SHA-256 and allow_downgrade, and
+// images are not signed, so adopting an Agent from a plain-HTTP heartbeat
+// would let anyone on the network path choose the firmware this kiosk boots.
+// Over HTTP the advertised value is ignored and the current Agent is kept.
+inline bool mayAdoptAdvertisedAgent(const char* serverBase, const char* advertised, size_t cap) {
+  if (!serverBase || strncmp(serverBase, "https://", 8) != 0 || strlen(serverBase) < 12) return false;
+  if (!advertised || strncmp(advertised, "https://", 8) != 0 || strlen(advertised) < 12) return false;
+  return strlen(advertised) < cap;
 }
 
 // esp_image_header_t (24 B) + first segment header (8 B) + esp_app_desc_t.
