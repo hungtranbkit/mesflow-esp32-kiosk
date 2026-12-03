@@ -142,7 +142,8 @@ Run `RELEASE_CANDIDATE_4c86ea6.md` §5, rows 1–9 and 11–20, with these Dell 
 - **Install:** only by the approved path named in the go, and only of the image whose sha256 equals §2 (`sha256sum` the file immediately before).
 - **Before the install:** take a **full-flash backup** with `esptool read_flash 0 0x1000000`, which enters the bootloader, i.e. a reset. It is permitted only after the go. Store it `0600` in `$OUT`, never in git; it contains credentials. Confirm the board's partition table equals `1d9cca96…` from the backup *before* any install. On a mismatch, stop: the OTA package is not for this board.
 - **Cut timing:** on a `[CRED]` / `[SWITCH]` line seen by §4.4, the controller script cuts the PPPS port (`uhubctl -a off -p <port>`), waits 3 s, then turns it back on. Log the offset.
-- **After every cut:** record `boot_count`, `reset_reason`, `network.server_switch_recovery`, `server_switch_fail_closed`, `data_origin`, `ota_agent_origin`, `configured`, and both credentials' presence (health shows the labels, never the tokens).
+- **After every cut:** record `boot_count`, `reset_reason`, `server_url`, `bound`, `server_switch_recovery`, `server_switch_fail_closed`, `data_origin`, `data_origin_quarantined`, `ota_agent_origin` (health) and `configured` (`/api/device/info`).
+  - Health does **not** expose the spare credential slot, nor any token. Prove the spare survived by the round trip: switch back to the other server, then expect `bound: true` there with no re-enrollment.
 - **Expected:** exactly the old or exactly the new state. If recovery reports `RECOVERY_REQUIRED`, or `fail_closed=true` persists after one more boot: **stop**. Do not retry the switch or touch NVS. Capture health and the serial log, and report.
 
 ### 4.6 Rollback (bench)
