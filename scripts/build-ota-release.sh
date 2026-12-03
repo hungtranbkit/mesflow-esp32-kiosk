@@ -150,14 +150,19 @@ if [[ "$MODE" == serial ]]; then
 fi
 pkg="$OUT/esp-kiosk-${version}+${build_id}.ota.zip"
 python3 - "$OUT/stage" "$pkg" "$version" "$build_id" "$commit" <<'PY'
-import json, sys, zipfile
+import json, os, sys, time, zipfile
 from pathlib import Path
 stage, pkg, version, build, commit = sys.argv[1:]
 arts = [{"profile_id": d.name, "path": f"{d.name}/app.bin", "manifest": f"{d.name}/manifest.json"} for d in sorted(Path(stage).iterdir())]
+# Deterministic package: fixed entry time (commit time), order and permissions.
+stamp = time.gmtime(max(int(os.environ["SOURCE_DATE_EPOCH"]), 315532800))[:6]
+def put(z, name, data):
+    info = zipfile.ZipInfo(name, date_time=stamp); info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o644 << 16; z.writestr(info, data)
 with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as z:
-    z.writestr("release.json", json.dumps({"schema": "mesflow-esp-ota-release/2", "version": version, "build_id": build, "commit": commit, "artifacts": arts}, indent=2))
+    put(z, "release.json", json.dumps({"schema": "mesflow-esp-ota-release/2", "version": version, "build_id": build, "commit": commit, "artifacts": arts}, indent=2))
     for a in arts:
-        z.write(Path(stage) / a["path"], a["path"]); z.write(Path(stage) / a["manifest"], a["manifest"])
+        put(z, a["path"], (Path(stage) / a["path"]).read_bytes()); put(z, a["manifest"], (Path(stage) / a["manifest"]).read_bytes())
 print("RELEASE", pkg)
 PY
 sha256sum "$pkg"
