@@ -7781,7 +7781,9 @@ bool sendHeartbeat() {
   lastHeartbeatAt = millis();
   lastHeartbeatTransportOk = false;
 
-  DynamicJsonDocument request(3072);  // base + device details worst case
+  // ArduinoJson 7 (locked 7.4.3): the capacity argument is ignored (elastic
+  // heap); request.overflowed() means an allocation failed.
+  DynamicJsonDocument request(3072);
   DynamicJsonDocument response(1024);
 
   request["station_code"] = STATION_CODE;
@@ -7845,7 +7847,7 @@ bool sendHeartbeat() {
   request["last_recovery_seconds"] = lastRecoveryAt ? (millis() - lastRecoveryAt) / 1000UL : 0;
   request["last_recovery_reason"] = lastRecoveryReason;
   addHeartbeatDeviceDetails(request);
-  // Optional fields must never cost the base heartbeat (document pool full).
+  // Optional fields must never cost the base heartbeat (allocation failed).
   if (request.overflowed()) removeHeartbeatDeviceDetails(request);
 
   mfhttp::InternalBuffer requestBuffer(mfhttp::kHeartbeatUrlCapacity + mfhttp::kHeartbeatBodyCapacity);
