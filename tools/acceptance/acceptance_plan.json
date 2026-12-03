@@ -1,6 +1,6 @@
 {
  "schema": "mesflow-esp-acceptance-plan/1",
- "target": "M910 DEV :39:6C (84:C7:BB:79:39:6C), build 20261128.0007.g6724e1e357, dev.mesflow.net",
+ "target": "M910 DEV :39:6C (84:C7:BB:79:39:6C), dev.mesflow.net; build = whatever is installed, recorded from health in the [start] header (candidate g6724e1e357 app 549fe1fd..., or deploy gfd1ca0575b Dell app 31b2dc6a...; never the hosted CI app 80ec4bf0...)",
  "criteria": {
   "max_miss": 0,
   "max_mismatch": 0,

@@ -1,9 +1,22 @@
 # ESP Kiosk project context
 
-## Latest handoff (2026-12-03 06:30 ICT, post-soak plan, Release & QA lane)
+## Latest handoff (2026-12-03 08:40 ICT, deployment prepared, Release & QA lane)
+
+- **DEV deploy of `gfd1ca0575b` is PREPARED, NOT AUTHORIZED:** `docs/DEPLOY_MANIFEST_M910_DEV_FD1CA05.md`.
+- **Deploy binary:** the Dell build, app `31b2dc6a…` (ArduinoJson 7.4.3), zip `a143cf95…`, in `~/workspace/task-artifacts/esp-catalog-wdt-20261202/`. The hosted CI app `80ec4bf0…` (ArduinoJson 6) must NOT be installed.
+- **Rollback:** `549fe1fd…` (`g6724e1e357`). **Fallback:** `7d9ae5e7…` (`geaa90418e2`). All re-hashed and `RELEASE_VERIFY PASS` at 08:2x.
+- **Gates:** soak §3 PASS via `soak_criteria_check.py`, plus `acceptance_post51.py gates`, plus the user's written authorization.
+- **100-scan plan:** phase A ×2 + A2. The DEV DB label targets were verified read-only.
+- **Open owner dependencies:**
+  - stale DEV-00002/op 3950 session (blocks phase B);
+  - no snapshot activation or app restart during the deploy window;
+  - no rebuild of the staged binary.
+- #52 stays separate.
+
+## Earlier handoff (2026-12-03 06:30 ICT, post-soak plan, Release & QA lane)
 
 - PR #51 merged as `fd1ca05` (the squash tree equals the reviewed head `71e4a2a`). Local replay of CI host-tests and cache-tests passes (pytest 182 + 27 subtests).
-- Artifact `20261128.0007.gfd1ca0575b` (run 46991841331): `RELEASE_VERIFY PASS`. Profile, partition table and bootloader are identical to `g6724e1e357`. Zip `a34baef3…`, app `80ec4bf0…`. Not installed anywhere.
+- Artifact `20261128.0007.gfd1ca0575b` (run 46991841331): `RELEASE_VERIFY PASS`. Profile, partition table and bootloader are identical to `g6724e1e357`. Hosted CI zip `a34baef3…`, app `80ec4bf0…` (ArduinoJson 6): reviewed evidence only, never to be installed. The deploy binary is the Dell `31b2dc6a…`.
 - `docs/POST_SOAK_SEQUENCE_M910_DEV.md` covers the order of steps (optional phase A/A2 on the candidate during the soak, then soak end, the candidate decision, OTA `fd1ca05`, the #50 proof with loop gap < 1 s and C3, a new soak), the soak criteria, and the rollback and stop criteria.
 - Soak of `g6724e1e357` at 8.78 h is clean (boot 68 SW, 0 unreachable, heap_min 79,156). It is NOT complete; it ends 2026-12-03 21:27:40 ICT. Watch item: main task stack high-water = 2,296 B.
 
