@@ -55,6 +55,7 @@ else
   echo "CA: built-in trust root (esp/mesflow_gts_root_r4.h); set MESFLOW_OTA_CA_FILE to override"
 fi
 rm -rf "$OUT/stage" && mkdir -p "$OUT/stage" "$OUT/logs"
+PREFIX_MAP="-ffile-prefix-map=$ROOT=/mesflow-esp-kiosk -ffile-prefix-map=$ARDUINO_DIRECTORIES_USER=/arduino-user -ffile-prefix-map=${ARDUINO_DIRECTORIES_DATA:-$HOME/.arduino15}=/arduino15"
 # Toolchain receipt next to (not inside) the package: lock hash + versions.
 python3 "$ROOT/tools/arduino_toolchain.py" record --out "$OUT/toolchain.json" >/dev/null
 profiles=()
@@ -86,7 +87,14 @@ for pf in "${profiles[@]}"; do
   # bounded internal-heap storage in the HTTP transport, not a larger task
   # stack that could hide call-chain overflow.
   # --clean: never reuse a cached core.a compiled under another toolchain/epoch.
-  arduino-cli compile --clean --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" "$SKETCH" 2>&1 | tee "$log"
+  # Path-independent output: the checkout, the locked sketchbook and the core
+  # data dir are remapped in __FILE__ strings and debug info, so Dell, CI and
+  # any worktree produce the same bytes for the same commit + lock.
+  arduino-cli compile --clean --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" \
+    --build-property "compiler.c.extra_flags=$PREFIX_MAP" \
+    --build-property "compiler.cpp.extra_flags=$PREFIX_MAP" \
+    --build-property "compiler.S.extra_flags=$PREFIX_MAP" \
+    "$SKETCH" 2>&1 | tee "$log"
   python3 "$ROOT/tools/arduino_toolchain.py" check-build --build-path "$bdir/work" | tee -a "$log"
   python3 - "$pf" "$bdir" "$log" "$OUT/stage/$pid" "$version" "$build_id" "$commit" "$MODE" <<'PY'
 import hashlib, json, re, struct, sys

@@ -159,6 +159,9 @@ def test_every_compiling_script_enters_the_locked_toolchain():
 def test_release_build_is_clean_and_timestamp_pinned():
     build = (ROOT / "scripts/build-ota-release.sh").read_text()
     assert "arduino-cli compile --clean" in build
+    for flag in ("compiler.c.extra_flags=$PREFIX_MAP", "compiler.cpp.extra_flags=$PREFIX_MAP", "compiler.S.extra_flags=$PREFIX_MAP"):
+        assert flag in build
+    assert "-ffile-prefix-map=$ROOT=" in build and "-ffile-prefix-map=$ARDUINO_DIRECTORIES_USER=" in build
     helper = (ROOT / "scripts/toolchain-env.sh").read_text()
     assert 'SOURCE_DATE_EPOCH="$(git -C "$root" log -1 --format=%ct HEAD)"' in helper
     assert "arduino_toolchain.py\" verify" in helper
