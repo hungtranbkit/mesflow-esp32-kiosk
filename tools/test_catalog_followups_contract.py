@@ -69,7 +69,10 @@ def test_catalog_debug_reports_job_heap_and_body_destination():
 
 def test_loop_gap_during_catalog_job_is_reported():
     loop = _between("void loop() {", "serviceScannerAbCapture();")
-    assert "if(catalogJobBusy()&&gap>catalogJobLoopGapMaxMs)catalogJobLoopGapMaxMs=gap;" in loop
+    assert "if((catalogBusyAtLastLoopStart||catalogJobBusy())&&gap>catalogJobLoopGapMaxMs)catalogJobLoopGapMaxMs=gap;" in loop
+    # the apply iteration's gap is attributed: busy flag sampled at loop start, before serviceCatalogJob()
+    full = _between("void loop() {", "serviceLastScanDisplay();")
+    assert full.index("catalogBusyAtLastLoopStart = catalogJobBusy();") < full.index("serviceCatalogJob();")
     assert "loopGapRecentMaxMs=loopGapWindowMaxMs" in loop
     for key in ('hardware["catalog_job_loop_gap_max_ms"]', 'hardware["main_loop_gap_recent_max_ms"]',
                 'hardware["main_loop_gap_max_ms"]'):

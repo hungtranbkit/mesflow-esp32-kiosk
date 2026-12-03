@@ -1200,6 +1200,10 @@ uint32_t maxMainLoopGapMs = 0;
 // dominated by startup, so also keep the max gap seen while a background
 // catalog job was RUNNING, and the max over the last completed 60 s window.
 uint32_t catalogJobLoopGapMaxMs = 0;
+// Busy at the START of the iteration that just ended: the gap that covers the
+// loop-side apply (renames + logging, after which consume() makes it IDLE)
+// is still attributed to the catalog job.
+bool catalogBusyAtLastLoopStart = false;
 uint32_t loopGapWindowMaxMs = 0, loopGapRecentMaxMs = 0, loopGapWindowStartedAt = 0;
 uint32_t lowMemoryDeferrals = 0;
 mfmem::BackgroundMemoryGuard backgroundMemoryGuard;
@@ -10985,10 +10989,11 @@ void loop() {
   otaUiTick();
   const uint32_t loopNow=millis();
   if(lastLoopAliveAt){const uint32_t gap=loopNow-lastLoopAliveAt;if(gap>maxMainLoopGapMs)maxMainLoopGapMs=gap;
-    if(catalogJobBusy()&&gap>catalogJobLoopGapMaxMs)catalogJobLoopGapMaxMs=gap;
+    if((catalogBusyAtLastLoopStart||catalogJobBusy())&&gap>catalogJobLoopGapMaxMs)catalogJobLoopGapMaxMs=gap;
     if(gap>loopGapWindowMaxMs)loopGapWindowMaxMs=gap;
     if(loopNow-loopGapWindowStartedAt>=60000UL){loopGapRecentMaxMs=loopGapWindowMaxMs;loopGapWindowMaxMs=0;loopGapWindowStartedAt=loopNow;}}
   lastLoopAliveAt = loopNow;
+  catalogBusyAtLastLoopStart = catalogJobBusy();
   if(mainTaskWdtReady)esp_task_wdt_reset();
   serviceScannerAbCapture(); // timeout/abort/drain before every mode early return
   serviceCatalogJob();       // O(1) unless a background catalog result is waiting
