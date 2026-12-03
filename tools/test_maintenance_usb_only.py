@@ -78,8 +78,8 @@ def test_entry_exit_preserve_wifi_ota_scanner_journal():
 
 def test_config_write_still_requires_maintenance_and_validation():
     api = body("static void handleMaintenanceApiUrl() {")
-    assert api.index("if (!maintenanceMode)") < api.index("saveDeviceConfig()")
-    assert "validServerBase(url)" in api and 'otaUrl.startsWith("https://")' in api
+    assert api.index("if (!maintenanceMode)") < api.index("commitServerSwitch(url, true, otaUrl, error)")
+    assert "validServerBase(url)" in api and "mfota::manualAgentAllowedForServer(otaUrl.c_str(), url.c_str())" in api
     assert ".setInsecure(" not in SOURCE
 
 

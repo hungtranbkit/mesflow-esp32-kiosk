@@ -84,7 +84,7 @@ def test_shared_resolver_policy_is_the_firmware_implementation_and_tls_stays_ver
     assert "if (hostEqualsIgnoreCase(host, resolvedHost))" in POLICY
     assert "client.setCACert(rootCaPem);" in POLICY
     assert "NetworkClientSecure::connect(address, targetPort, hostname, _CA_cert, _cert, _private_key)" in APP
-    assert "configureRedirects(http_, followRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS)" in APP
+    assert "configureRedirects(http_, followRedirects && mfswitch::kFollowRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS)" in APP
     assert "beginAtOriginalUrl(http_," in APP
 
 

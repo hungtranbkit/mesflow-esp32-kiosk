@@ -22,14 +22,27 @@ HARNESS = r'''
 #include "mesflow_ota_policy.h"
 
 struct SerialStub { void println(const char*) {} void printf(const char*, ...) {} } Serial;
-struct PrefsStub {
-  int writes = 0;
-  void begin(const char*, bool) {}
-  void putString(const char*, const char*) { writes++; }
+#include <map>
+// NVS model shared by every Preferences instance: the real function opens its
+// own object. failWrites injects an NVS write failure.
+static std::map<std::string, std::string> nvs;
+static int nvsWrites = 0;
+static bool failWrites = false;
+struct Preferences {
+  bool begin(const char*, bool) { return true; }
+  size_t putString(const char* k, const char* v) { if (failWrites) return 0; nvsWrites++; nvs[k] = v; return std::strlen(v); }
+  bool isKey(const char* k) { return nvs.count(k) > 0; }
+  std::string getString(const char* k, const char* d) { return nvs.count(k) ? nvs[k] : std::string(d); }
   void end() {}
-} prefs;
+};
+static bool putVerifiedString(Preferences& p, const char* key, const char* value) {
+  p.putString(key, value);
+  return p.isKey(key) && p.getString(key, "\x01") == value;
+}
+struct { int writes = 0; } prefs;  // legacy counter name used by the checks below
 char SERVER_BASE[192] = "";
 char OTA_AGENT_BASE[192] = "";
+char OTA_AGENT_ORIGIN[192] = "";
 static mfota::AgentSource otaAgentSource = mfota::AgentSource::NONE;
 bool otaCheckTaskRunning = false, otaInstallInProgress = false, otaCheckSucceeded = true;
 uint32_t lastOtaCheckAt = 1;
@@ -41,10 +54,11 @@ void safeCopy(char* dst, size_t size, const char* src) {
 
 #include "adopt_function.h"
 
-static void reset(const char* server, const char* agent, mfota::AgentSource src) {
+static void reset(const char* server, const char* agent, mfota::AgentSource src, const char* origin = "") {
   std::snprintf(SERVER_BASE, sizeof(SERVER_BASE), "%s", server);
   std::snprintf(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), "%s", agent);
-  otaAgentSource = src; prefs.writes = 0; savedSource = 0;
+  std::snprintf(OTA_AGENT_ORIGIN, sizeof(OTA_AGENT_ORIGIN), "%s", origin);
+  otaAgentSource = src; nvs.clear(); nvsWrites = 0; failWrites = false; savedSource = 0;
 }
 
 int main(int argc, char** argv) {
@@ -54,7 +68,7 @@ int main(int argc, char** argv) {
   // 1. plain-HTTP heartbeat must not change, persist or re-arm anything
   reset("http://mesflow.net", good, mfota::AgentSource::MESFLOW);
   adoptAdvertisedOtaAgent(evil);
-  if (std::strcmp(OTA_AGENT_BASE, good) != 0 || prefs.writes || savedSource) { std::puts("FAIL http adopted"); fails++; }
+  if (std::strcmp(OTA_AGENT_BASE, good) != 0 || nvsWrites || savedSource) { std::puts("FAIL http adopted"); fails++; }
   // 2. plain-HTTP heartbeat with no Agent yet: still nothing adopted
   reset("http://192.168.1.10:8000", "", mfota::AgentSource::NONE);
   adoptAdvertisedOtaAgent(evil);
@@ -63,7 +77,35 @@ int main(int argc, char** argv) {
   reset("https://mesflow.net:443", "", mfota::AgentSource::NONE);
   adoptAdvertisedOtaAgent(good);
   if (std::strcmp(OTA_AGENT_BASE, good) != 0 || otaAgentSource != mfota::AgentSource::MESFLOW ||
-      prefs.writes != 1 || savedSource != 1) { std::puts("FAIL https not adopted"); fails++; }
+      savedSource != 1 || nvs["ota_agent"] != good) { std::puts("FAIL https not adopted"); fails++; }
+  // 3b. #60: the advertising server is persisted with the Agent (and RAM)
+  if (nvs["agent_origin"] != "https://mesflow.net:443" || std::strcmp(OTA_AGENT_ORIGIN, "https://mesflow.net:443") != 0) {
+    std::puts("FAIL origin not persisted"); fails++;
+  }
+  if (std::string(mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, SERVER_BASE, OTA_AGENT_ORIGIN)) != good) {
+    std::puts("FAIL adopted agent not effective"); fails++;
+  }
+  // 3c. ...and is never effective for another server (after a switch)
+  if (std::string(mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, "https://dev.mesflow.net", OTA_AGENT_ORIGIN)) != "") {
+    std::puts("FAIL agent effective for another server"); fails++;
+  }
+  // 3d. same Agent already stored but origin unknown (older firmware): re-stamped
+  reset("https://mesflow.net", good, mfota::AgentSource::MESFLOW, "");
+  adoptAdvertisedOtaAgent(good);
+  if (nvs["agent_origin"] != "https://mesflow.net" || std::strcmp(OTA_AGENT_ORIGIN, "https://mesflow.net") != 0) {
+    std::puts("FAIL unknown origin not re-stamped"); fails++;
+  }
+  // 3e. same Agent advertised by a different server than the stored origin: re-stamped to it
+  reset("https://mesflow.net", good, mfota::AgentSource::MESFLOW, "https://dev.mesflow.net");
+  adoptAdvertisedOtaAgent(good);
+  if (std::strcmp(OTA_AGENT_ORIGIN, "https://mesflow.net") != 0) { std::puts("FAIL stale origin kept"); fails++; }
+  // 3f. NVS write failure: nothing adopted in RAM (RAM never runs ahead of NVS)
+  reset("https://mesflow.net", "", mfota::AgentSource::NONE);
+  failWrites = true;
+  adoptAdvertisedOtaAgent(good);
+  if (OTA_AGENT_BASE[0] || OTA_AGENT_ORIGIN[0] || otaAgentSource != mfota::AgentSource::NONE || savedSource) {
+    std::puts("FAIL adopted despite NVS failure"); fails++;
+  }
   // 4. HTTPS heartbeat cannot override an explicit maintenance choice
   reset("https://mesflow.net", good, mfota::AgentSource::MANUAL);
   adoptAdvertisedOtaAgent(evil);
@@ -101,6 +143,23 @@ class OtaAgentAdoptionFirmware(unittest.TestCase):
         result = self.run_harness(mutated)
         self.assertNotEqual(result.returncode, 0, "harness must fail when the HTTPS-heartbeat check is gone")
         self.assertIn("FAIL http adopted", result.stdout)
+
+
+    def test_harness_detects_a_missing_origin_stamp(self):
+        source = (ROOT / "esp/mesflow_app.cpp").read_text()
+        stamp = "safeCopy(OTA_AGENT_ORIGIN, sizeof(OTA_AGENT_ORIGIN), SERVER_BASE);"
+        self.assertEqual(source.count(stamp), 1)
+        result = self.run_harness(source.replace(stamp, ""))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL origin not persisted", result.stdout)
+
+    def test_harness_detects_ram_ahead_of_nvs(self):
+        source = (ROOT / "esp/mesflow_app.cpp").read_text()
+        guard = 'if (!saved) { Serial.println("[OTA] Advertised Agent not adopted: NVS write failed"); return; }'
+        self.assertEqual(source.count(guard), 1)
+        result = self.run_harness(source.replace(guard, "(void)saved;"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL adopted despite NVS failure", result.stdout)
 
 
 if __name__ == "__main__":

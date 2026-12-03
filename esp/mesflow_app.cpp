@@ -54,6 +54,7 @@
 #include <esp_sleep.h>
 #include "mesflow_maintenance_policy.h"
 #include "mesflow_server_credential_policy.h"
+#include "mesflow_server_switch.h"
 #include "mesflow_device_identity.h"
 #include "mesflow_offline_journal_policy.h"
 #include "mesflow_action_queue_diagnostics.h"
@@ -222,8 +223,6 @@ int demoDefectQty = 0;
 
 // true: nếu chưa có token hoặc token hết hiệu lực thì tự bind.
 constexpr bool AUTO_BIND = true;
-// Use plain HTTP for mesflow.net to reduce TLS heap/stack pressure on boards without PSRAM.
-constexpr bool PREFER_PLAIN_HTTP_FOR_MESFLOW = true;
 
 // Tu dong mo phong: quet worker -> quet operation -> start -> nhap SL -> finish.
 constexpr bool AUTO_DEMO_ON_BOOT = false; // Da tat hoan toan
@@ -1045,7 +1044,7 @@ public:
     http_.setTimeout(requestTimeoutMs);
     http_.setReuse(false);
     http_.useHTTP10(useHttp10);
-    mfdns::configureRedirects(http_, followRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS);
+    mfdns::configureRedirects(http_, followRedirects && mfswitch::kFollowRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS);
 
     begun_ = secure_
         ? mfdns::beginAtOriginalUrl(http_, secureClient_, url)
@@ -1131,6 +1130,18 @@ uint32_t lastOtaCheckAt = 0;
 // Bumped on every accepted MESFlow server switch (loopTask only). Work that
 // captured the previous server (a background catalog job) must not be applied.
 uint32_t serverChangeGeneration = 0;
+// Origin binding (#60). OTA_AGENT_ORIGIN = the server whose verified-TLS
+// heartbeat advertised a MESFLOW-sourced Agent; DATA_ORIGIN = the server that
+// owns the LittleFS catalog/session cache, business journal and telemetry.
+char OTA_AGENT_ORIGIN[192] = "";
+char DATA_ORIGIN[192] = "";
+// Local business data belongs to another server (older firmware switched
+// without purging): it is never sent to, nor used offline for, this server.
+bool dataOriginQuarantined = false;
+// An interrupted server switch could not be completed (NVS failure / corrupt
+// redo journal): no kiosk token leaves the device until maintenance re-applies.
+bool serverSwitchFailClosed = false;
+const char* serverSwitchRecoveryState = "NONE";
 bool otaAvailableWaitingIdle = false;
 bool otaCheckSucceeded = false;
 volatile bool otaCheckTaskRunning = false;
@@ -1709,6 +1720,7 @@ void loadOfflineStorage() {
 }
 
 void cacheWorkerNow(const char* qr, const char* code, const char* name) {
+  if (dataOriginQuarantined) return;
   if (!fsReady || !offlineBuffersReady || !qr || !qr[0]) return;
   int idx = -1; for (uint16_t i=0;i<workerCacheCount;i++) if (!strcmp(workerCache[i].qr,qr)) { idx=i; break; }
   if (idx < 0) { if (workerCacheCount >= workerCacheCapacity) idx = 0; else idx = workerCacheCount++; }
@@ -2050,12 +2062,14 @@ void enterAfterWorkerScan(){
 }
 
 bool offlineLookupWorker(const char* qr){
+  if(dataOriginQuarantined){setError(-45,"DU LIEU SERVER KHAC");return false;}
   CachedWorker* w=findCachedWorker(qr);if(!w){setError(-43,"THE CHUA CO CACHE");return false;}
   clearRuntimeSelection();rt.hasWorker=true;safeCopy(rt.workerQr,sizeof(rt.workerQr),qr);safeCopy(rt.workerCode,sizeof(rt.workerCode),w->code);safeCopy(rt.workerName,sizeof(rt.workerName),w->name);
   clearOpenOps();mergeLocalOpenOps(qr,false);enterAfterWorkerScan();
   return true;
 }
 bool offlineLookupOperationAndStart(const char* qr){
+  if(dataOriginQuarantined){setError(-45,"DU LIEU SERVER KHAC");return false;}
   const int index = resolveCachedOperation(qr);
   if (index < 0) { setError(-44, index == mfoc::AMBIGUOUS ? "MA MO HO - IN LAI QR" : "MA CHUA CO CACHE"); return false; }
   CachedOperation* o = &operationCache[index];
@@ -2239,7 +2253,7 @@ static void backgroundError(int status,const char* message){
 }
 
 bool syncOneOfflineEvent(){
-  if(safeDegradedMode||!rt.bound||WiFi.status()!=WL_CONNECTED||scannerFrameLength||ScannerSerial.available()>0||
+  if(dataOriginQuarantined||safeDegradedMode||!rt.bound||WiFi.status()!=WL_CONNECTED||scannerFrameLength||ScannerSerial.available()>0||
      (lastUserActionAt&&millis()-lastUserActionAt<1500UL)||!backgroundMemoryAllowed())return false;
   OfflineLogRecord e;if(!readOldestPendingEvent(e))return true;
   ++offlineSyncAttempts;
@@ -2914,22 +2928,6 @@ static void saveOtaAgentSource() {
   om.putUChar("agent_src", static_cast<uint8_t>(otaAgentSource)); om.putUInt("cfg_ver", 2); om.end();
 }
 
-// The OTA Agent belongs to the MESFlow server it was learned from or configured
-// with: checkForOta() sends that server's X-Kiosk-Token to it. A credential
-// switch to another server must therefore never keep the old Agent, or the new
-// server's token is sent to the previous server's Agent (2026-12-03: a
-// production token reached the DEV Agent after a DEV->production switch). The
-// new server advertises its own Agent, or the same maintenance request sets one.
-static void dropOtaAgentForServerChange() {
-  if (OTA_AGENT_BASE[0]) Serial.printf("[OTA] Agent %s dropped: server changed\n", OTA_AGENT_BASE);
-  OTA_AGENT_BASE[0] = '\0';
-  otaAgentSource = mfota::AgentSource::NONE;
-  Preferences cfg;
-  if (cfg.begin("mesflow_cfg", false)) { cfg.remove("ota_agent"); cfg.end(); }
-  saveOtaAgentSource();
-  lastOtaCheckAt = 0; otaCheckSucceeded = false; otaAvailableWaitingIdle = false;
-}
-
 static mfidentity::DisplayNumberRecord displayNumberRecord;
 
 static uint32_t effectiveDisplayNumber() {
@@ -2955,6 +2953,8 @@ bool loadDeviceConfig() {
   String pass = prefs.getString("wifi_pass", WIFI_PASSWORD);
   String server = prefs.getString("server", "");
   String otaAgent = prefs.getString("ota_agent", "");
+  String agentOrigin = prefs.getString("agent_origin", "");
+  String dataOrigin = prefs.getString("data_origin", "");
   String deviceId = prefs.getString("device_id", DEVICE_ID);
   String deviceName = prefs.getString("device_name", DEVICE_NAME);
   String station = prefs.getString("station", STATION_CODE);
@@ -2973,6 +2973,8 @@ bool loadDeviceConfig() {
   copyConfigValue(SERVER_BASE, sizeof(SERVER_BASE), server);
   migrateOtaConfig(otaAgent);
   copyConfigValue(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), otaAgent);
+  copyConfigValue(OTA_AGENT_ORIGIN, sizeof(OTA_AGENT_ORIGIN), agentOrigin);
+  copyConfigValue(DATA_ORIGIN, sizeof(DATA_ORIGIN), dataOrigin);
   copyConfigValue(DEVICE_ID, sizeof(DEVICE_ID), deviceId);
   copyConfigValue(DEVICE_NAME, sizeof(DEVICE_NAME), deviceName);
   copyConfigValue(STATION_CODE, sizeof(STATION_CODE), station);
@@ -2980,35 +2982,40 @@ bool loadDeviceConfig() {
   return WIFI_SSID[0] != '\0';
 }
 
+// putString() returns the number of characters written, i.e. 0 for an empty
+// string that WAS stored (#57: empty Wi-Fi slots 2/3 made every save "fail").
+// Success is proven by read-back instead.
+static bool putVerifiedString(Preferences& p, const char* key, const char* value) {
+  p.putString(key, value);
+  return p.isKey(key) && p.getString(key, "\x01") == value;
+}
+
 bool saveDeviceConfig() {
-  prefs.begin("mesflow_cfg", false);
+  if (!SERVER_BASE[0]) return false;
+  if (!prefs.begin("mesflow_cfg", false)) return false;
   bool ok = true;
-  ok &= prefs.putString("wifi_ssid", WIFI_SSID) > 0;
-  ok &= prefs.putString("wifi_pass", WIFI_PASSWORD) > 0; // empty password is valid for open Wi-Fi
-  ok &= prefs.putString("wifi_ssid2", WIFI_SSID2) > 0;
-  ok &= prefs.putString("wifi_pass2", WIFI_PASSWORD2) > 0;
-  ok &= prefs.putString("wifi_ssid3", WIFI_SSID3) > 0;
-  ok &= prefs.putString("wifi_pass3", WIFI_PASSWORD3) > 0;
-  ok &= prefs.getString("wifi_ssid2", "") == WIFI_SSID2;
-  ok &= prefs.getString("wifi_pass2", "") == WIFI_PASSWORD2;
-  ok &= prefs.getString("wifi_ssid3", "") == WIFI_SSID3;
-  ok &= prefs.getString("wifi_pass3", "") == WIFI_PASSWORD3;
-  if (!SERVER_BASE[0]) { prefs.end(); return false; }
-  ok &= prefs.putString("server", SERVER_BASE) > 0;
-  // An empty Agent URL is valid (OTA not configured yet); never fail the save on it.
-  if (OTA_AGENT_BASE[0]) prefs.putString("ota_agent", OTA_AGENT_BASE); else prefs.remove("ota_agent");
-  ok &= prefs.putString("device_id", DEVICE_ID) > 0;
+  ok &= putVerifiedString(prefs, "wifi_ssid", WIFI_SSID);
+  ok &= putVerifiedString(prefs, "wifi_pass", WIFI_PASSWORD);  // empty password is valid for open Wi-Fi
+  ok &= putVerifiedString(prefs, "wifi_ssid2", WIFI_SSID2);
+  ok &= putVerifiedString(prefs, "wifi_pass2", WIFI_PASSWORD2);
+  ok &= putVerifiedString(prefs, "wifi_ssid3", WIFI_SSID3);
+  ok &= putVerifiedString(prefs, "wifi_pass3", WIFI_PASSWORD3);
+  // The server, its Agent and the data origin change only through
+  // commitServerSwitch(); this function never moves the kiosk to another server.
+  String stored = prefs.getString("server", "");
+  if (stored.length() && !mfcred::sameServer(stored.c_str(), SERVER_BASE)) { prefs.end(); return false; }
+  if (!stored.length()) ok &= putVerifiedString(prefs, "server", SERVER_BASE);
+  ok &= putVerifiedString(prefs, "device_id", DEVICE_ID);
   if (prefs.getString("device_name", "") != DEVICE_NAME)
-    ok &= prefs.putString("device_name", DEVICE_NAME) > 0;
-  ok &= prefs.putString("station", STATION_CODE) > 0;
+    ok &= putVerifiedString(prefs, "device_name", DEVICE_NAME);
+  ok &= putVerifiedString(prefs, "station", STATION_CODE);
   prefs.putUInt("cfg_ver", 1);
   prefs.end();
   return ok;
 }
 
 static bool validServerBase(const String& value) {
-  return (value.startsWith("http://") || value.startsWith("https://")) &&
-         value.length() >= 10 && value.length() < sizeof(SERVER_BASE);
+  return mfswitch::serverUrlAcceptable(value.c_str(), sizeof(SERVER_BASE));
 }
 
 // ---- Server-scoped kiosk credential (mesflow_server_credential_policy.h) ----
@@ -3252,160 +3259,257 @@ static bool adoptServerDisplayNumber(JsonVariantConst value) {
   return changed;
 }
 
-// Called BEFORE SERVER_BASE is replaced by newServer. Never deletes a
-// credential: it is stashed, restored, or the change is refused.
-static bool applyServerChange(const String& newServer, String& error) {
-  prefs.begin("mesflow", true);
-  const String storedToken = prefs.getString("token", "");
-  const String storedTokenServer = prefs.getString("token_srv", "");
-  const String storedStation = prefs.getString("station", "");
-  const String altSrv = prefs.getString("alt_srv", "");
-  const String altTok = prefs.getString("alt_token", "");
-  const String altSt = prefs.getString("alt_station", "");
-  prefs.end();
-  const bool busy = hasPendingTransaction() || countPendingOfflineEvents() > 0;
-  const mfcred::Switch d = mfcred::decideSwitch(SERVER_BASE, newServer.c_str(), rt.kioskToken[0] != '\0',
-                                                altSrv.c_str(), altTok.length() > 0, busy);
+// ---- Server switch (#60, #57): one journalled, atomic, origin-bound change ----
+// Everything that belongs to a server -- its credential slots, its OTA Agent,
+// the station, the LittleFS catalog/session cache, the telemetry queue -- moves
+// together through mfswitch::commit(): the complete target state is written as
+// ONE NVS blob first (the commit point), then local data of the old server is
+// purged, then every key is applied with read-back, then the journal is
+// removed. setup() replays an interrupted journal before anything reads config.
+static bool purgeOriginBoundLocalData();
+static bool catalogJobBusy();
+static bool hasServerConfig();
+
+struct NvsSwitchStore {
+  static const char* nsName(uint8_t ns) { return ns == 0 ? "mesflow" : ns == 1 ? "mesflow_cfg" : "mf_ota"; }
+  bool writeJournal(const mfswitch::Journal& j) {
+    Preferences p;
+    if (!p.begin("mf_switch", false)) return false;
+    bool ok = p.putBytes("journal", &j, sizeof(j)) == sizeof(j);
+    static mfswitch::Journal back;  // ~3 KB: never on the loop stack
+    ok = ok && p.getBytesLength("journal") == sizeof(back) &&
+         p.getBytes("journal", &back, sizeof(back)) == sizeof(back) && memcmp(&back, &j, sizeof(j)) == 0;
+    p.end();
+    return ok;
+  }
+  bool readJournal(mfswitch::Journal& j, bool& present) {
+    Preferences p;
+    present = false;
+    if (!p.begin("mf_switch", false)) return false;
+    present = p.isKey("journal");
+    if (present) {
+      memset(&j, 0, sizeof(j));
+      if (p.getBytesLength("journal") == sizeof(j)) p.getBytes("journal", &j, sizeof(j));
+    }
+    p.end();
+    return true;
+  }
+  bool removeJournal() {
+    Preferences p;
+    if (!p.begin("mf_switch", false)) return false;
+    p.remove("journal");
+    const bool ok = !p.isKey("journal");
+    p.end();
+    return ok;
+  }
+  bool apply(const mfswitch::Entry& e) {
+    Preferences p;
+    if (!p.begin(nsName(e.ns), false)) return false;
+    bool ok = false;
+    if (e.op == static_cast<uint8_t>(mfswitch::Op::REMOVE)) {
+      p.remove(e.key); ok = !p.isKey(e.key);
+    } else if (e.op == static_cast<uint8_t>(mfswitch::Op::PUT_U8)) {
+      const uint8_t v = static_cast<uint8_t>(atoi(e.value));
+      ok = p.putUChar(e.key, v) == 1 && p.getUChar(e.key, static_cast<uint8_t>(v ^ 0xFF)) == v;
+    } else {
+      ok = putVerifiedString(p, e.key, e.value);
+    }
+    p.end();
+    return ok;
+  }
+  bool purgeLocalData() { return purgeOriginBoundLocalData(); }
+};
+
+static void readStoredCredentials(mfswitch::CredentialSlots& c) {
+  memset(&c, 0, sizeof(c));
+  Preferences p;
+  if (!p.begin("mesflow", true)) return;
+  mfswitch::copyText(c.token, sizeof(c.token), p.getString("token", "").c_str());
+  mfswitch::copyText(c.tokenServer, sizeof(c.tokenServer), p.getString("token_srv", "").c_str());
+  mfswitch::copyText(c.station, sizeof(c.station), p.getString("station", "").c_str());
+  mfswitch::copyText(c.altServer, sizeof(c.altServer), p.getString("alt_srv", "").c_str());
+  mfswitch::copyText(c.altToken, sizeof(c.altToken), p.getString("alt_token", "").c_str());
+  mfswitch::copyText(c.altStation, sizeof(c.altStation), p.getString("alt_station", "").c_str());
+  p.end();
+}
+
+// Unsent business records of the current data origin. Conservative: when the
+// journal cannot be counted (no PSRAM buffers) an existing log counts as unsent.
+static bool unsentBusinessRecords() {
+  return hasPendingTransaction() || countPendingOfflineEvents() > 0 ||
+         (fsReady && !offlineBuffersReady && LittleFS.exists(EVENT_LOG_FILE));
+}
+
+// No token use until a reboot (or a maintenance re-apply) completes the switch.
+static void enterServerSwitchFailClosed(const char* state) {
+  serverSwitchFailClosed = true;
+  serverSwitchRecoveryState = state;
+  rt.kioskToken[0] = '\0'; rt.bound = false;
+  OTA_AGENT_BASE[0] = '\0'; OTA_AGENT_ORIGIN[0] = '\0';
+  otaAgentSource = mfota::AgentSource::NONE;
+  ++serverChangeGeneration;  // any in-flight catalog job is discarded
+  safeCopy(rt.lastError, sizeof(rt.lastError), "SERVER_SWITCH_INCOMPLETE");
+}
+
+// RAM follows NVS only after mfswitch::commit() reported APPLIED.
+static void adoptSwitchedRuntime(const mfswitch::Journal& j, const mfswitch::Plan& plan,
+                                 bool serverChanged, const char* agent) {
+  if (serverChanged) {
+    safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);
+    safeCopy(rt.kioskToken, sizeof(rt.kioskToken), plan.token);
+    rt.bound = plan.bound;
+    safeCopy(STATION_CODE, sizeof(STATION_CODE), plan.station);
+    safeCopy(DATA_ORIGIN, sizeof(DATA_ORIGIN), j.server);
+    dataOriginQuarantined = false;
+    serverChangeGeneration = j.generation;  // a catalog job of the old server is never published
+    identityDisplayChanges.numbered();      // re-evaluate the display cache for the new server
+    enrollmentPending = false; enrollmentCode[0] = '\0';
+    clearRuntimeSelection();
+  }
+  safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), agent);
+  OTA_AGENT_ORIGIN[0] = '\0';
+  otaAgentSource = agent[0] ? mfota::AgentSource::MANUAL : mfota::AgentSource::NONE;
+  lastOtaCheckAt = 0; otaCheckSucceeded = false; otaAvailableWaitingIdle = false;
+  serverSwitchFailClosed = false; serverSwitchRecoveryState = "NONE";
+}
+
+enum class SwitchStatus : uint8_t { APPLIED = 0, REFUSED, NOT_COMMITTED, PENDING_REBOOT };
+
+// setAgent=false (setup/provision paths): the Agent is dropped on a server
+// change and kept otherwise. setAgent=true (maintenance): agentUrl ("" = none)
+// becomes the MANUAL Agent, which must be HTTPS on the server's own host.
+static SwitchStatus commitServerSwitch(const String& newServer, bool setAgent, const String& agentUrl,
+                                       String& error) {
+  if (!mfswitch::serverUrlAcceptable(newServer.c_str(), sizeof(SERVER_BASE))) {
+    error = "API URL phải là https:// (http:// chỉ cho máy chủ LAN nội bộ)";
+    return SwitchStatus::REFUSED;
+  }
+  if (setAgent && !mfota::manualAgentAllowedForServer(agentUrl.c_str(), newServer.c_str())) {
+    error = "OTA Agent phải là HTTPS cùng host với API URL (để trống nếu server tự công bố Agent)";
+    return SwitchStatus::REFUSED;
+  }
+  // In-flight background work captured the old server's URL/token/Agent.
+  if (otaCheckTaskRunning || otaInstallInProgress || catalogJobBusy()) {
+    error = "Kiosk đang tải catalog/OTA của server hiện tại; thử lại sau ít giây";
+    return SwitchStatus::REFUSED;
+  }
+  // Unsent business records belong to DATA_ORIGIN: switching anywhere else is
+  // refused; switching TO their own server keeps them (and ends a quarantine).
+  const bool toDataOrigin = DATA_ORIGIN[0] && mfcred::sameServer(DATA_ORIGIN, newServer.c_str());
+  const bool busy = unsentBusinessRecords() && !toDataOrigin;
+  mfswitch::CredentialSlots stored;
+  readStoredCredentials(stored);
+  static mfswitch::Plan plan;
+  const mfcred::Switch d = mfswitch::plan(SERVER_BASE, newServer.c_str(), rt.kioskToken, STATION_CODE,
+                                          stored, busy, plan);
   Serial.printf("[CRED] server %s -> %s: %s\n", SERVER_BASE, newServer.c_str(), mfcred::switchName(d));
   if (d == mfcred::Switch::REFUSE_QUEUE_BUSY) {
     error = "Còn giao dịch/sự kiện offline chưa gửi cho server hiện tại; đồng bộ xong rồi mới đổi server";
-    return false;
+    return SwitchStatus::REFUSED;
   }
   if (d == mfcred::Switch::REFUSE_SPARE_OCCUPIED) {
-    error = "Kiosk đang giữ quyền dự phòng của server " + altSrv + "; quay lại server đó trước khi chuyển sang server thứ ba";
-    return false;
+    error = String("Kiosk đang giữ quyền dự phòng của server ") + stored.altServer +
+            "; quay lại server đó trước khi chuyển sang server thứ ba";
+    return SwitchStatus::REFUSED;
   }
-  if (d == mfcred::Switch::NO_CHANGE) return true;
-  identityDisplayChanges.numbered();  // Re-evaluate the display cache for the new server.
-  enrollmentPending = false; enrollmentCode[0] = '\0';
-  if (!prefs.begin("mesflow", false)) {
-    error = "Không mở được vùng lưu credential; giữ nguyên cấu hình server";
-    return false;
+  const bool serverChanges = d != mfcred::Switch::NO_CHANGE;
+  const String agent = setAgent ? agentUrl : String("");
+  if (!serverChanges && (!setAgent || (agent == OTA_AGENT_BASE &&
+      otaAgentSource == (agent.length() ? mfota::AgentSource::MANUAL : mfota::AgentSource::NONE))))
+    return SwitchStatus::APPLIED;
+  static mfswitch::Journal j;
+  mfswitch::beginJournal(j, serverChanges ? newServer.c_str() : SERVER_BASE, serverChangeGeneration + 1,
+                         serverChanges && !toDataOrigin);
+  bool built = true;
+  if (serverChanges) {
+    built &= mfswitch::addCredentialEntries(j, plan.target);
+    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "server", newServer.c_str());
+    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "station", plan.station);
+    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "data_origin", newServer.c_str());
   }
-  if (d == mfcred::Switch::STASH_AND_UNBIND) {
-    // Do not remove the active token until its spare copy is durable and
-    // verified. A failed NVS write must leave the original credential usable.
-    bool saved = prefs.putString("alt_srv", SERVER_BASE) > 0 &&
-                 prefs.putString("alt_token", rt.kioskToken) > 0 &&
-                 prefs.putString("alt_station", STATION_CODE) > 0;
-    saved = saved && prefs.getString("alt_srv", "") == SERVER_BASE &&
-                    prefs.getString("alt_token", "") == rt.kioskToken &&
-                    prefs.getString("alt_station", "") == STATION_CODE;
-    if (!saved) {
-      prefs.end();
-      error = "Không lưu được credential dự phòng; credential hiện tại được giữ nguyên";
-      return false;
-    }
-    prefs.remove("token"); prefs.remove("token_srv");
-    rt.kioskToken[0] = '\0'; rt.bound = false;
-  } else if (d == mfcred::Switch::RESTORE_FROM_SPARE) {
-    // Runtime can be unbound while NVS still contains a token scoped to a
-    // different server. Treat that durable credential as the current spare
-    // during the swap so it is not silently discarded.
-    const String curSrv = storedTokenServer.length() ? storedTokenServer : String(SERVER_BASE);
-    const String curTok = rt.kioskToken[0] ? String(rt.kioskToken) : storedToken;
-    const String curSt = storedStation.length() ? storedStation : String(STATION_CODE);
-    const String targetStation = altSt.length() && altSt.length() < sizeof(STATION_CODE) ? altSt : curSt;
-    bool restored = prefs.putString("token", altTok) > 0 &&
-                    prefs.putString("token_srv", newServer) > 0 &&
-                    prefs.putString("station", targetStation) > 0;
-    restored = restored && prefs.getString("token", "") == altTok &&
-                          prefs.getString("token_srv", "") == newServer &&
-                          prefs.getString("station", "") == targetStation;
-    if (!restored) {
-      // Keep the spare untouched and roll the active slot back before refusing
-      // the server change. The caller has not yet replaced SERVER_BASE.
-      bool rolledBack = true;
-      if (curTok.length()) rolledBack &= prefs.putString("token", curTok) > 0;
-      else prefs.remove("token");
-      if (curSrv.length()) rolledBack &= prefs.putString("token_srv", curSrv) > 0;
-      else prefs.remove("token_srv");
-      if (curSt.length()) rolledBack &= prefs.putString("station", curSt) > 0;
-      rolledBack &= prefs.getString("token", "") == curTok &&
-                    prefs.getString("token_srv", "") == curSrv &&
-                    prefs.getString("station", "") == curSt;
-      prefs.end();
-      error = rolledBack ? "Không khôi phục được credential dự phòng; credential cũ vẫn được giữ" :
-                           "Lỗi NVS khi khôi phục credential; dừng đổi server và cần kiểm tra lưu trữ";
-      return false;
-    }
-    if (curTok.length()) {
-      bool savedOld = prefs.putString("alt_srv", curSrv) > 0 &&
-                      prefs.putString("alt_token", curTok) > 0 &&
-                      prefs.putString("alt_station", curSt) > 0;
-      savedOld = savedOld && prefs.getString("alt_srv", "") == curSrv &&
-                              prefs.getString("alt_token", "") == curTok &&
-                              prefs.getString("alt_station", "") == curSt;
-      if (!savedOld) {
-        // The target credential is still available in the spare slot until
-        // all new spare fields are written; restore that slot and active state.
-        bool rolledBack = prefs.putString("alt_srv", altSrv) > 0 &&
-                          prefs.putString("alt_token", altTok) > 0 &&
-                          prefs.putString("alt_station", altSt) > 0;
-        if (curTok.length()) rolledBack &= prefs.putString("token", curTok) > 0;
-        else prefs.remove("token");
-        if (curSrv.length()) rolledBack &= prefs.putString("token_srv", curSrv) > 0;
-        else prefs.remove("token_srv");
-        if (curSt.length()) rolledBack &= prefs.putString("station", curSt) > 0;
-        rolledBack = rolledBack && prefs.getString("alt_srv", "") == altSrv &&
-                                  prefs.getString("alt_token", "") == altTok &&
-                                  prefs.getString("alt_station", "") == altSt &&
-                                  prefs.getString("token", "") == curTok &&
-                                  prefs.getString("token_srv", "") == curSrv &&
-                                  prefs.getString("station", "") == curSt;
-        prefs.end();
-        safeCopy(rt.kioskToken, sizeof(rt.kioskToken), curTok.c_str());
-        safeCopy(STATION_CODE, sizeof(STATION_CODE), curSt.c_str());
-        rt.bound = rolledBack && curTok.length() > 0;
-        error = rolledBack ? "Không lưu được credential dự phòng cũ; thao tác đổi server đã hủy" :
-                             "Lỗi NVS khi khôi phục credential; giữ thiết bị không bound để tránh dùng sai token";
-        return false;
+  built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", agent.c_str());
+  built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "agent_origin", "");
+  built &= mfswitch::addEntry(j, mfswitch::Ns::OTA, mfswitch::Op::PUT_U8, "agent_src",
+                              agent.length() ? "3" : "0");  // MANUAL : NONE
+  if (!built) { error = "Cấu hình server quá dài"; return SwitchStatus::REFUSED; }
+  mfswitch::sealJournal(j);
+  NvsSwitchStore store;
+  const mfswitch::Outcome o = mfswitch::commit(store, j);
+  Serial.printf("[SWITCH] %s gen=%lu purge=%u entries=%u\n", mfswitch::outcomeName(o),
+                static_cast<unsigned long>(j.generation), j.purgeLocalData, j.count);
+  if (o == mfswitch::Outcome::NOT_COMMITTED) {
+    error = "Không ghi được nhật ký đổi server; KHÔNG có gì thay đổi";
+    return SwitchStatus::NOT_COMMITTED;
+  }
+  if (o == mfswitch::Outcome::PENDING_REBOOT) {
+    enterServerSwitchFailClosed("PENDING_REBOOT");
+    error = "Đã ghi nhật ký đổi server nhưng chưa áp dụng xong; kiosk khởi động lại để hoàn tất";
+    return SwitchStatus::PENDING_REBOOT;
+  }
+  adoptSwitchedRuntime(j, plan, serverChanges, agent.c_str());
+  return SwitchStatus::APPLIED;
+}
+
+// Boot, before any config is read: finish an interrupted switch, or fail closed.
+static void recoverServerSwitchAtBoot() {
+  NvsSwitchStore store;
+  static mfswitch::Journal j;
+  const mfswitch::Recovery r = mfswitch::recover(store, j);
+  serverSwitchRecoveryState = mfswitch::recoveryName(r);
+  if (r == mfswitch::Recovery::COMPLETED) {
+    serverChangeGeneration = j.generation;
+    Serial.printf("[SWITCH] interrupted switch to %s completed at boot\n", j.server);
+  } else if (r == mfswitch::Recovery::FAILED || r == mfswitch::Recovery::CORRUPT) {
+    serverSwitchFailClosed = true;
+    Serial.printf("[SWITCH] recovery %s: kiosk token not used until maintenance re-applies the server URL\n",
+                  serverSwitchRecoveryState);
+  }
+}
+
+static bool stampDataOrigin() {
+  Preferences cfg;
+  if (!cfg.begin("mesflow_cfg", false)) return false;
+  const bool ok = putVerifiedString(cfg, "data_origin", SERVER_BASE);
+  cfg.end();
+  if (ok) safeCopy(DATA_ORIGIN, sizeof(DATA_ORIGIN), SERVER_BASE);
+  return ok;
+}
+
+static bool quarantineTelemetryQueue();
+static bool purgeCatalogCacheFiles();
+
+// Boot, after LittleFS/offline storage and the pending transaction are loaded.
+static void applyDataOriginPolicyAtBoot() {
+  if (serverSwitchFailClosed || !hasServerConfig()) return;
+  const bool unsent = unsentBusinessRecords();
+  const mfswitch::OriginAction action = mfswitch::dataOriginAction(DATA_ORIGIN, SERVER_BASE, unsent);
+  switch (action) {
+    case mfswitch::OriginAction::KEEP:
+      return;
+    case mfswitch::OriginAction::STAMP_PURGE_CATALOG:
+      // Origin unknown (first boot of this firmware): the catalog is refetched
+      // from this server; sessions and the business journal are kept.
+      if (purgeCatalogCacheFiles()) stampDataOrigin();
+      Serial.println("[ORIGIN] unknown data origin: catalog cache dropped, refetching from this server");
+      return;
+    case mfswitch::OriginAction::PURGE_ALL:
+      if (purgeOriginBoundLocalData() && stampDataOrigin()) {
+        Serial.printf("[ORIGIN] local data of %s purged for %s\n", DATA_ORIGIN, SERVER_BASE);
+        return;
       }
-    } else {
-      prefs.remove("alt_srv"); prefs.remove("alt_token"); prefs.remove("alt_station");
-    }
-    safeCopy(rt.kioskToken, sizeof(rt.kioskToken), altTok.c_str());
-    safeCopy(STATION_CODE, sizeof(STATION_CODE), targetStation.c_str());
-    rt.bound = true;
-  } else {  // CHANGE_UNBOUND: no current token to keep
-    // Startup may have left an unusable old-server token in NVS while runtime
-    // is unbound. Preserve it in the spare slot before the caller writes the
-    // new server; an empty token_srv would make legacy logic treat it as
-    // portable to the new server.
-    if (storedToken.length()) {
-      if (mfcred::sameServer(storedTokenServer.c_str(), newServer.c_str())) {
-        safeCopy(rt.kioskToken, sizeof(rt.kioskToken), storedToken.c_str());
-        if (storedStation.length() && storedStation.length() < sizeof(STATION_CODE))
-          safeCopy(STATION_CODE, sizeof(STATION_CODE), storedStation.c_str());
-        rt.bound = true;
-      } else {
-        const String previousServer = storedTokenServer.length() ? storedTokenServer : String(SERVER_BASE);
-        const String previousStation = storedStation.length() ? storedStation : String(STATION_CODE);
-        bool saved = prefs.putString("alt_srv", previousServer) > 0 &&
-                     prefs.putString("alt_token", storedToken) > 0 &&
-                     prefs.putString("alt_station", previousStation) > 0;
-        saved = saved && prefs.getString("alt_srv", "") == previousServer &&
-                        prefs.getString("alt_token", "") == storedToken &&
-                        prefs.getString("alt_station", "") == previousStation;
-        if (!saved) {
-          prefs.end();
-          error = "Không lưu được credential cũ vào vùng dự phòng; giữ nguyên server và auth";
-          return false;
-        }
-        prefs.remove("token"); prefs.remove("token_srv");
-        rt.bound = false;
-      }
-    }
+      [[fallthrough]];
+    case mfswitch::OriginAction::QUARANTINE:
+      dataOriginQuarantined = true;
+      workerCacheCount = 0; operationCacheCount = 0;
+      quarantineTelemetryQueue();
+      Serial.printf("[ORIGIN] QUARANTINE: local data belongs to %s; never sent to %s\n", DATA_ORIGIN, SERVER_BASE);
+      return;
   }
-  prefs.end();
-  dropOtaAgentForServerChange();  // any accepted switch: the Agent is the old server's
-  ++serverChangeGeneration;       // and any in-flight catalog job is the old server's
-  return true;
 }
 
 static const char* otaAgentBase() {
   // Never falls back to SERVER_BASE: MESFlow is not assumed to host Agent routes.
-  return mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, SERVER_BASE);
+  return mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, SERVER_BASE, OTA_AGENT_ORIGIN);
 }
 
 // Instance-scoped Agent URL advertised by this kiosk's own MESFlow in the
@@ -3418,11 +3522,20 @@ static void adoptAdvertisedOtaAgent(const char* advertised) {
       Serial.println("[OTA] Ignored advertised Agent URL: heartbeat was not HTTPS");
     return;
   }
-  if (strcmp(advertised, OTA_AGENT_BASE) == 0 && otaAgentSource == mfota::AgentSource::MESFLOW) return;
+  if (strcmp(advertised, OTA_AGENT_BASE) == 0 && otaAgentSource == mfota::AgentSource::MESFLOW &&
+      mfcred::sameServer(OTA_AGENT_ORIGIN, SERVER_BASE)) return;
   if (otaAgentSource == mfota::AgentSource::MANUAL && OTA_AGENT_BASE[0]) return;  // explicit maintenance choice wins
+  // Origin first: whatever a power cut leaves behind, an Agent is only ever
+  // effective for the server whose verified heartbeat named it.
+  Preferences cfg;
+  if (!cfg.begin("mesflow_cfg", false)) return;
+  const bool saved = putVerifiedString(cfg, "agent_origin", SERVER_BASE) &&
+                     putVerifiedString(cfg, "ota_agent", advertised);
+  cfg.end();
+  if (!saved) { Serial.println("[OTA] Advertised Agent not adopted: NVS write failed"); return; }
   safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), advertised);
+  safeCopy(OTA_AGENT_ORIGIN, sizeof(OTA_AGENT_ORIGIN), SERVER_BASE);
   otaAgentSource = mfota::AgentSource::MESFLOW;
-  prefs.begin("mesflow_cfg", false); prefs.putString("ota_agent", OTA_AGENT_BASE); prefs.end();
   saveOtaAgentSource();
   lastOtaCheckAt = 0; otaCheckSucceeded = false;
   Serial.printf("[OTA] Agent URL from MESFlow instance: %s\n", OTA_AGENT_BASE);
@@ -3505,8 +3618,10 @@ static bool applyConfigJson(JsonDocument& doc, bool allowWifi, String& error) {
     copyConfigValue(WIFI_SSID, sizeof(WIFI_SSID), ssid);
     copyConfigValue(WIFI_PASSWORD, sizeof(WIFI_PASSWORD), password);
   }
-  // Server change: stash/restore the credential per server (never delete it).
-  if (!applyServerChange(server, error)) return false;
+  // Server change: one journalled switch (credential slots, Agent, local data).
+  const SwitchStatus switched = commitServerSwitch(server, false, String(""), error);
+  if (switched == SwitchStatus::PENDING_REBOOT) { delay(300); ESP.restart(); }
+  if (switched != SwitchStatus::APPLIED) return false;
   bool identityChanged = strcmp(STATION_CODE, station.c_str()) != 0 ||
                          strcmp(DEVICE_ID, device.c_str()) != 0;
   copyConfigValue(SERVER_BASE, sizeof(SERVER_BASE), server);
@@ -4000,6 +4115,11 @@ static void handleDeviceHealthApi() {
   network["dns"] = wifiOk ? WiFi.dnsIP().toString() : "0.0.0.0";
   network["mac"] = WiFi.macAddress();
   network["server_url"] = SERVER_BASE;
+  network["data_origin"] = DATA_ORIGIN;
+  network["data_origin_quarantined"] = dataOriginQuarantined;
+  network["server_switch_recovery"] = serverSwitchRecoveryState;
+  network["server_switch_fail_closed"] = serverSwitchFailClosed;
+  network["ota_agent_origin"] = OTA_AGENT_ORIGIN;
   network["server_online"] = rt.online;
   network["last_http_status"] = rt.lastHttpStatus;
   NetworkPhaseRecord phaseRecord{};
@@ -4388,7 +4508,7 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   MesHttpSession net;
   // GET() itself cannot feed the watchdog: connect + header wait are bounded
   // to fit inside one WDT period (static_assert in the policy header).
-  if (!net.begin(String(in.url), mfcatalog::kConnectTimeoutMs, mfcatalog::kHeaderTimeoutMs, 35, true, true,
+  if (!net.begin(String(in.url), mfcatalog::kConnectTimeoutMs, mfcatalog::kHeaderTimeoutMs, 35, true, false,
                  NetworkRequestKind::CATALOG)) {
     catalogJobFail(out, "fail-http-begin", "http.begin that bai");
     return;
@@ -4800,6 +4920,63 @@ static void serviceCatalogJob() {
   } else {
     Serial.printf("[OFFLINE] snapshot refresh failed: %s\n", message.c_str());
   }
+}
+
+// ---- Origin-bound local data (#60) ----
+static const char* EVENT_LOG_PREV_ORIGIN_FILE = "/offline_events.prev_origin.log";
+static const char* EVENT_LOG_PREV_ORIGIN_BAK_FILE = "/offline_events.prev_origin.bak";
+static const char* ACTION_QUEUE_QUARANTINE_PATH = "/kiosk_action_queue.prev_origin.jsonl";
+
+static bool removeIfPresent(const char* path) {
+  if (!LittleFS.exists(path)) return true;
+  LittleFS.remove(path);
+  return !LittleFS.exists(path);
+}
+static bool moveAside(const char* from, const char* to) {
+  if (!LittleFS.exists(from)) return true;
+  if (!removeIfPresent(to)) return false;
+  return LittleFS.rename(from, to) && !LittleFS.exists(from);
+}
+
+static bool purgeCatalogCacheFiles() {
+  workerCacheCount = 0; operationCacheCount = 0;   // RAM first: never served again
+  if (!LittleFS.begin(false)) return false;
+  bool ok = removeIfPresent(WORKER_CACHE_FILE) && removeIfPresent(OP_CACHE_FILE);
+  ok &= removeIfPresent(WORKER_CACHE_STAGED_FILE) && removeIfPresent(OP_CACHE_STAGED_FILE);
+  ok &= removeIfPresent(CATALOG_TEMP_PATH);
+  ok &= removeIfPresent((String(WORKER_CACHE_FILE) + ".tmp").c_str());
+  ok &= removeIfPresent((String(OP_CACHE_FILE) + ".tmp").c_str());
+  return ok;
+}
+
+// The old server's diagnostics are never sent to the new one. Kept aside (one
+// generation) for forensics, not deleted.
+static bool quarantineTelemetryQueue() {
+  if (!LittleFS.begin(false)) return false;
+  bool ok = moveAside(ACTION_QUEUE_PATH, ACTION_QUEUE_QUARANTINE_PATH);
+  ok &= removeIfPresent(ACTION_QUEUE_TMP_PATH) && removeIfPresent(ACTION_QUEUE_BAK_PATH);
+  return ok;
+}
+
+// Everything on the kiosk that belongs to one server. Called by the switch
+// journal (commit and boot replay: idempotent) and by the boot origin check.
+static bool purgeOriginBoundLocalData() {
+  offlineSessionCount = 0; clearOpenOps();
+  pendingOfflineCountCacheValid = false;
+  safeCopy(offlineSnapshotRevision, sizeof(offlineSnapshotRevision), "unknown");
+  bool ok = purgeCatalogCacheFiles();
+  if (!ok) return false;
+  ok &= removeIfPresent(SESSION_FILE) && removeIfPresent((String(SESSION_FILE) + ".tmp").c_str());
+  // Business journal: unsent records refuse the switch before the commit, so
+  // only acknowledged history is left. Archived, never deleted, never synced.
+  ok &= moveAside(EVENT_LOG_FILE, EVENT_LOG_PREV_ORIGIN_FILE);
+  ok &= moveAside(EVENT_LOG_BAK_FILE, EVENT_LOG_PREV_ORIGIN_BAK_FILE);
+  ok &= removeIfPresent(EVENT_LOG_TMP_FILE);
+  ok &= quarantineTelemetryQueue();
+  Preferences cred;
+  if (cred.begin("mesflow", false)) { cred.remove("snap_rev"); ok &= !cred.isKey("snap_rev"); cred.end(); }
+  else ok = false;
+  return ok;
 }
 
 static void handleCatalogDebugApi() {
@@ -5595,39 +5772,41 @@ static String maintenancePage() {
 static void handleMaintenanceApiUrl() {
   if (!maintenanceMode) { maintenanceWeb.send(403, "application/json", "{\"ok\":false}"); return; }
   lastMaintenanceActivityAt = millis();
-  DynamicJsonDocument doc(512); String body;
+  DynamicJsonDocument doc(512);
   if (deserializeJson(doc, maintenanceWeb.arg("plain"))) {
     maintenanceWeb.send(400, "application/json", "{\"ok\":false,\"message\":\"JSON khong hop le\"}"); return;
   }
   String url = doc["server_url"] | ""; url.trim();
   String otaUrl = doc["ota_agent_url"] | ""; otaUrl.trim();
   if (!validServerBase(url)) {
-    maintenanceWeb.send(400, "application/json", "{\"ok\":false,\"message\":\"API URL khong hop le\"}"); return;
+    maintenanceWeb.send(400, "application/json",
+        "{\"ok\":false,\"outcome\":\"REFUSED\",\"changed\":false,\"message\":\"API URL phai la https:// (http:// chi cho may chu LAN noi bo)\"}");
+    return;
   }
   // Checked BEFORE any credential switch: the kiosk sends this server's token
   // to the Agent, so a manual Agent must be HTTPS on the server's own host.
   if (!mfota::manualAgentAllowedForServer(otaUrl.c_str(), url.c_str())) {
     Serial.printf("[OTA] Agent %s refused for server %s\n", otaUrl.c_str(), url.c_str());
     maintenanceWeb.send(409, "application/json",
-        "{\"ok\":false,\"message\":\"OTA Agent phai la HTTPS cung host voi API URL (de trong neu server tu cong bo Agent)\"}");
+        "{\"ok\":false,\"outcome\":\"REFUSED\",\"changed\":false,\"message\":\"OTA Agent phai la HTTPS cung host voi API URL (de trong neu server tu cong bo Agent)\"}");
     return;
   }
-  {
-    String credError;
-    if (!applyServerChange(url, credError)) {
-      DynamicJsonDocument out(512); out["ok"] = false; out["message"] = credError; String o; serializeJson(out, o);
-      maintenanceWeb.send(409, "application/json", o); return;
-    }
-  }
-  safeCopy(SERVER_BASE, sizeof(SERVER_BASE), url.c_str());
-  if (otaUrl.length() == 0 || otaUrl.startsWith("https://")) {
-    safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), otaUrl.c_str());
-    otaAgentSource = otaUrl.length() ? mfota::AgentSource::MANUAL : mfota::AgentSource::NONE;
-    saveOtaAgentSource();
-  }
-  const bool saved = saveDeviceConfig();
-  body = saved ? "{\"ok\":true,\"message\":\"Da luu API URL\"}" : "{\"ok\":false,\"message\":\"Khong luu duoc\"}";
-  maintenanceWeb.send(saved ? 200 : 500, "application/json", body);
+  // The HTTP status says exactly what is durable (#57): 200 = applied,
+  // 409 = refused and 500 = not committed (nothing changed), 503 = committed
+  // but unfinished: the kiosk reboots and setup() completes the journal.
+  String error;
+  const SwitchStatus st = commitServerSwitch(url, true, otaUrl, error);
+  DynamicJsonDocument out(512);
+  out["ok"] = st == SwitchStatus::APPLIED;
+  out["outcome"] = st == SwitchStatus::APPLIED ? "APPLIED" : st == SwitchStatus::REFUSED ? "REFUSED" :
+                   st == SwitchStatus::NOT_COMMITTED ? "NOT_COMMITTED" : "PENDING_REBOOT";
+  out["changed"] = st == SwitchStatus::APPLIED || st == SwitchStatus::PENDING_REBOOT;
+  out["message"] = st == SwitchStatus::APPLIED ? String("Da luu API URL") : error;
+  if (st == SwitchStatus::PENDING_REBOOT) out["rebooting"] = true;
+  String o; serializeJson(out, o);
+  maintenanceWeb.send(st == SwitchStatus::APPLIED ? 200 : st == SwitchStatus::REFUSED ? 409 :
+                      st == SwitchStatus::NOT_COMMITTED ? 500 : 503, "application/json", o);
+  if (st == SwitchStatus::PENDING_REBOOT) { delay(800); ESP.restart(); }
 }
 
 static void drawMaintenanceScreen() {
@@ -6678,7 +6857,7 @@ void addAuthHeaders(HTTPClient& http) {
   http.addHeader("X-Station-ID", STATION_CODE);
   http.addHeader("X-Device-ID", DEVICE_ID);
   if (DEVICE_UUID[0]) http.addHeader("X-Device-UUID", DEVICE_UUID);
-  if (rt.kioskToken[0]) http.addHeader("X-Kiosk-Token", rt.kioskToken);
+  if (rt.kioskToken[0] && !serverSwitchFailClosed) http.addHeader("X-Kiosk-Token", rt.kioskToken);
 }
 
 bool decodeResponse(HTTPClient& http, int status, DynamicJsonDocument& response, JsonDocument* filter = nullptr) {
@@ -7045,6 +7224,7 @@ bool connectWifi() {
 }
 
 bool bindKiosk() {
+  if (serverSwitchFailClosed) return false;  // an unfinished switch: no credential is (re)issued
   // Bind is a background network operation. Never leave the kiosk stuck on
   // the temporary BINDING screen after success or failure.
   const UiState previousUi = uiState;
@@ -7274,6 +7454,7 @@ void resetForNextWorker();
 
 bool syncPendingTransaction(bool foreground) {
   if (!hasPendingTransaction()) return true;
+  if (dataOriginQuarantined) return false;  // it belongs to another server: never sent here
 
   if (WiFi.status() != WL_CONNECTED || !rt.bound) {
     if(!convertPendingTransactionToOfflineQueue()) setUi(static_cast<PendingType>(pendingTx.type) == PendingType::FINISH
@@ -7713,7 +7894,7 @@ static bool performOtaUpdate() {
     return otaFailNow("OTA_FAILED", "OTA_NO_SPACE", "Firmware exceeds inactive OTA partition");
   otaEvent("OTA_DOWNLOAD_START");
   MesHttpSession net;
-  if (!net.begin(String(otaDownloadUrl), 8000, 30000, 35, false, true, NetworkRequestKind::OTA_DOWNLOAD))
+  if (!net.begin(String(otaDownloadUrl), 8000, 30000, 35, false, false, NetworkRequestKind::OTA_DOWNLOAD))
     return otaFailNow("OTA_FAILED", "OTA_NETWORK_ERROR", "http.begin failed");
   HTTPClient& http = net.http(); addAuthHeaders(http);
   const uint32_t httpStartedAt = beginHttpPhase(NetworkRequestKind::OTA_DOWNLOAD);
@@ -10791,15 +10972,13 @@ void setup() {
     return;
   }
 
+  recoverServerSwitchAtBoot();  // before ANY config read: finish or fail closed
   loadDeviceConfig();
-  // Downgrade only when this build cannot verify HTTPS at all (no CA compiled
-  // in). With a CA bundle (MESFLOW_OTA_CA_FILE at build time) the kiosk keeps
-  // https:// -- the reference board has 8 MB PSRAM, TLS memory is not the issue.
-  if (PREFER_PLAIN_HTTP_FOR_MESFLOW && strlen(MESFLOW_ROOT_CA_PEM) == 0 &&
-      String(SERVER_BASE).equalsIgnoreCase("https://mesflow.net")) {
-    safeCopy(SERVER_BASE, sizeof(SERVER_BASE), "http://mesflow.net");
-    saveDeviceConfig();
-    Serial.println("[CONFIG] Switched mesflow.net transport HTTPS -> HTTP to reduce TLS memory usage.");
+  // No transport downgrade: a public server is always https:// with the
+  // compiled CA (serverUrlAcceptable); a build without a CA cannot talk to it.
+  if (SERVER_BASE[0] && !hasServerConfig()) {
+    safeCopy(rt.lastError, sizeof(rt.lastError), "SERVER_URL_INSECURE");
+    Serial.printf("[CONFIG ERROR] Server URL %s refused: public servers must use https://\n", SERVER_BASE);
   }
   Serial.printf("[CONFIG] SSID=%s server=%s device=%s station=%s identity=%s\n",
                 WIFI_SSID[0] ? WIFI_SSID : "<NOT SET>",
@@ -10860,11 +11039,12 @@ void setup() {
   else if (!offlineBuffersReady) Serial.println("[OFFLINE] PSRAM buffers unavailable; online mode only.");
   else { loadOfflineStorage(); compactEventLogIfNeeded(); recoverOfflineSessionIntents(); }
   loadPendingTransaction();
+  applyDataOriginPolicyAtBoot();
 
   prefs.begin("mesflow", true);
   const String storedTokenServer = prefs.getString("token_srv", "");
   prefs.end();
-  if (storedToken.length() && storedStation == STATION_CODE &&
+  if (!serverSwitchFailClosed && hasServerConfig() && storedToken.length() && storedStation == STATION_CODE &&
       mfcred::tokenUsableFor(true, storedTokenServer.c_str(), SERVER_BASE)) {
     safeCopy(rt.kioskToken, sizeof(rt.kioskToken), storedToken.c_str());
     rt.bound = true;

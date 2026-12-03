@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <ctype.h>
+#include "mesflow_server_credential_policy.h"
 
 namespace mfota {
 
@@ -106,8 +107,14 @@ enum class AgentSource : uint8_t { NONE = 0, LEGACY = 1, MESFLOW = 2, MANUAL = 3
 // default is only used while the kiosk's own MESFlow is a mesflow.net host
 // (the original owner); for any other customer it waits until its MESFlow
 // advertises its own Agent, so its device token never leaves its instance.
-inline const char* effectiveAgentBase(const char* agent, AgentSource src, const char* serverBase) {
+// agentOrigin: the server whose authenticated (HTTPS) heartbeat advertised a
+// MESFLOW-sourced Agent. An advertised Agent is only ever used for that same
+// server; an unknown origin (older firmware never stored it) waits for the
+// current server to advertise again.
+inline const char* effectiveAgentBase(const char* agent, AgentSource src, const char* serverBase,
+                                      const char* agentOrigin) {
   if (!agent || strncmp(agent, "https://", 8) != 0 || strlen(agent) < 12) return "";
+  if (src == AgentSource::MESFLOW && !mfcred::sameServer(agentOrigin, serverBase)) return "";
   if (src == AgentSource::LEGACY && strcmp(agent, LEGACY_DEFAULT_AGENT) == 0 && !hostEndsWith(serverBase, "mesflow.net")) return "";
   // A stored manual Agent from another server's host (e.g. kept across a
   // server switch by older firmware) never receives this server's token.

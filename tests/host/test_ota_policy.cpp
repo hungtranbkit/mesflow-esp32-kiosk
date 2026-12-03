@@ -31,15 +31,15 @@ static void origins() {
 }
 
 static void agentBase() {
-  CHECK(std::string(effectiveAgentBase("", AgentSource::NONE, "http://mesflow.net")) == "");
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "http://mesflow.net")) == LEGACY_DEFAULT_AGENT);
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://app.mesflow.net")) == LEGACY_DEFAULT_AGENT);
+  CHECK(std::string(effectiveAgentBase("", AgentSource::NONE, "http://mesflow.net", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "http://mesflow.net", nullptr)) == LEGACY_DEFAULT_AGENT);
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://app.mesflow.net", nullptr)) == LEGACY_DEFAULT_AGENT);
   // another customer's kiosk carrying the old compiled default never polls it
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://mes.customer.example")) == "");
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://notmesflow.net")) == "");
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://mes.customer.example", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://notmesflow.net", nullptr)) == "");
   // advertised by the kiosk's own MESFlow over its authenticated channel
-  CHECK(std::string(effectiveAgentBase("https://ota.customer.example/agent", AgentSource::MESFLOW, "https://mes.customer.example")) == "https://ota.customer.example/agent");
-  CHECK(std::string(effectiveAgentBase("http://ota.customer.example/agent", AgentSource::MANUAL, "x")) == "");
+  CHECK(std::string(effectiveAgentBase("https://ota.customer.example/agent", AgentSource::MESFLOW, "https://mes.customer.example", "https://mes.customer.example")) == "https://ota.customer.example/agent");
+  CHECK(std::string(effectiveAgentBase("http://ota.customer.example/agent", AgentSource::MANUAL, "x", nullptr)) == "");
 }
 
 static void advertisedAgent() {
@@ -121,10 +121,16 @@ static void manualAgentPairing() {
   CHECK(!manualAgentAllowedForServer("https:///agent", "https://dev.mesflow.net"));
   CHECK(!manualAgentAllowedForServer("https://dev.mesflow.net/agent", "not a url"));
   // Already-mismatched stored state (older firmware kept it across a switch):
-  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://mesflow.net:443")) == "");
-  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://dev.mesflow.net")) == "https://dev.mesflow.net/agent");
+  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://mesflow.net:443", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://dev.mesflow.net", nullptr)) == "https://dev.mesflow.net/agent");
   // Advertised Agents may live on another host: the server vouched for them.
-  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net")) == "https://deploy.mesflow.net/agent");
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", "https://mesflow.net")) == "https://deploy.mesflow.net/agent");
+  // ...but only for the server that advertised it (persisted origin), never
+  // after a switch, and never with an unknown origin (pre-origin NVS).
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", "https://dev.mesflow.net")) == "");
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", "")) == "");
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://MESFLOW.net/", "https://mesflow.net")) == "https://deploy.mesflow.net/agent");
 }
 
 int main() {

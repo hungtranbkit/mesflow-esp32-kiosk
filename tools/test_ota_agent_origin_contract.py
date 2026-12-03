@@ -6,6 +6,7 @@ server whose kiosk token it receives.
 production X-Kiosk-Token to the DEV Agent (which relayed it to DEV MESFlow).
 """
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).parents[1]
 SOURCE = (ROOT / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
@@ -34,64 +35,78 @@ def code(text: str) -> str:
     return "\n".join(out)
 
 
-SWITCH = code(body("static bool applyServerChange(const String& newServer, String& error) {"))
-DROP = code(body("static void dropOtaAgentForServerChange() {"))
+SWITCH = code(body("static SwitchStatus commitServerSwitch("))
+ADOPT_RT = code(body("static void adoptSwitchedRuntime("))
 API = code(body("static void handleMaintenanceApiUrl() {"))
+SETUP = code(body("void setup() {"))
 
 
-def test_accepted_server_switch_drops_the_old_agent_before_reporting_success():
-    # exactly one success exit, and the Agent is dropped right before it
-    tail = SWITCH[SWITCH.rindex("prefs.end();"):]
-    assert "\n  dropOtaAgentForServerChange();" in tail  # a statement, not a comment
-    assert tail.index("dropOtaAgentForServerChange();") < tail.index("return true;")
-    assert SWITCH.count("return true;") == 2  # NO_CHANGE early exit + the single success exit
-    # refusals and NO_CHANGE return before the drop: they keep the current pairing
-    drop_at = SWITCH.index("dropOtaAgentForServerChange();")
-    for early in ("REFUSE_QUEUE_BUSY", "REFUSE_SPARE_OCCUPIED", "Switch::NO_CHANGE) return true;"):
-        assert SWITCH.index(early) < drop_at, early
-    assert SWITCH.count("dropOtaAgentForServerChange();") == 1
+def test_every_server_switch_goes_through_the_journal():
+    # The maintenance and setup/provision paths both call the single journalled switch;
+    # nothing else moves the kiosk to another server at runtime.
+    assert API.count("commitServerSwitch(url, true, otaUrl, error)") == 1
+    assert code(body("static bool applyConfigJson(")).count("commitServerSwitch(server, false,") == 1
+    assert "applyServerChange" not in SOURCE
+    writers = [l.strip() for l in code(SOURCE).splitlines() if "SERVER_BASE, sizeof(SERVER_BASE)" in l and "safeCopy" in l]
+    assert writers == ["safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);"], writers
+    # RAM follows NVS only after an APPLIED commit
+    assert SWITCH.index("mfswitch::commit(store, j)") < SWITCH.index("adoptSwitchedRuntime(j, plan, serverChanges, agent.c_str());")
 
 
-def test_drop_clears_ram_nvs_source_and_check_state():
-    assert "OTA_AGENT_BASE[0] = '\\0';" in DROP
-    assert "otaAgentSource = mfota::AgentSource::NONE;" in DROP
-    assert 'cfg.remove("ota_agent")' in DROP and "saveOtaAgentSource();" in DROP
-    for state in ("lastOtaCheckAt = 0", "otaCheckSucceeded = false", "otaAvailableWaitingIdle = false"):
-        assert state in DROP, state
-    # the helper is defined after the globals it resets (single translation unit)
-    assert SOURCE.index("uint32_t lastOtaCheckAt = 0;") < SOURCE.index("static void dropOtaAgentForServerChange() {")
+def test_switch_drops_the_agent_and_its_origin():
+    assert 'mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", agent.c_str());' in SWITCH
+    assert 'mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "agent_origin", "");' in SWITCH
+    assert "OTA_AGENT_ORIGIN[0] = '\\0';" in ADOPT_RT
+    assert "lastOtaCheckAt = 0; otaCheckSucceeded = false; otaAvailableWaitingIdle = false;" in ADOPT_RT
 
 
 def test_maintenance_pairing_is_checked_before_any_credential_change():
     guard = "\n  if (!mfota::manualAgentAllowedForServer(otaUrl.c_str(), url.c_str())) {"
-    assert API.count(guard) == 1  # exact, unconditional guard (no `false &&`, no extra terms)
+    assert API.count(guard) == 1  # exact, unconditional guard
     check = API.index(guard)
-    assert check < API.index("applyServerChange(url, credError)")
-    assert check < API.index("safeCopy(SERVER_BASE")
-    refused = API[check:API.index("applyServerChange(url, credError)")]
+    assert check < API.index("commitServerSwitch(url, true, otaUrl, error)")
+    refused = API[check:API.index("commitServerSwitch(url, true, otaUrl, error)")]
     assert "409" in refused and "return;" in refused
 
 
-def test_send_time_guard_covers_already_mismatched_manual_agents():
-    eff = body("inline const char* effectiveAgentBase(const char* agent, AgentSource src, const char* serverBase) {", POLICY)
+def test_send_time_guards():
+    eff = body("inline const char* effectiveAgentBase(const char* agent, AgentSource src, const char* serverBase,", POLICY)
     assert "src == AgentSource::MANUAL && !manualAgentAllowedForServer(agent, serverBase)" in eff
-    # checkForOta() resolves the Agent through that policy with the CURRENT server
-    assert "return mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, SERVER_BASE);" in body("static const char* otaAgentBase() {")
+    assert "src == AgentSource::MESFLOW && !mfcred::sameServer(agentOrigin, serverBase)" in eff
+    assert "return mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, SERVER_BASE, OTA_AGENT_ORIGIN);" in body("static const char* otaAgentBase() {")
     assert "const char* base = otaAgentBase();" in body("static void checkForOta() {")
 
 
 def test_token_header_senders_are_exactly_the_two_reviewed_paths():
-    # addAuthHeaders(): token of the CURRENT server; the catalog job: token and
-    # URL snapshotted together at prepare time. A new sender needs the same review.
     assert SOURCE.count('"X-Kiosk-Token"') == 2
-    assert 'if (rt.kioskToken[0]) http.addHeader("X-Kiosk-Token", rt.kioskToken);' in body("void addAuthHeaders(HTTPClient& http) {")
+    assert 'if (rt.kioskToken[0] && !serverSwitchFailClosed) http.addHeader("X-Kiosk-Token", rt.kioskToken);' in body("void addAuthHeaders(HTTPClient& http) {")
     prep = body("static bool prepareCatalogJob(")
     assert "safeCopy(in.url, sizeof(in.url)" in prep and "safeCopy(in.token, sizeof(in.token), rt.kioskToken);" in prep
 
 
+def test_no_request_follows_a_redirect():
+    assert "mfdns::configureRedirects(http_, followRedirects && mfswitch::kFollowRedirects, HTTPC_STRICT_FOLLOW_REDIRECTS);" in SOURCE
+    for call in re.findall(r"net\.begin\([^;]*;", code(SOURCE)):
+        args = [a.strip() for a in call[len("net.begin("):].split(",")]
+        assert len(args) < 6 or args[5] == "false", call
+
+
+def test_no_insecure_transport_fallback():
+    assert "PREFER_PLAIN_HTTP_FOR_MESFLOW" not in SOURCE
+    assert '"http://mesflow.net"' not in code(SOURCE)
+    assert "return mfswitch::serverUrlAcceptable(value.c_str(), sizeof(SERVER_BASE));" in body("static bool validServerBase(const String& value) {")
+
+
+def test_boot_order_recovers_before_config_and_checks_origin_before_token():
+    assert SETUP.index("recoverServerSwitchAtBoot();") < SETUP.index("loadDeviceConfig();")
+    origin = SETUP.index("applyDataOriginPolicyAtBoot();")
+    assert SETUP.index("loadPendingTransaction();") < origin < SETUP.index("safeCopy(rt.kioskToken, sizeof(rt.kioskToken), storedToken.c_str());")
+    assert "!serverSwitchFailClosed && hasServerConfig() && storedToken.length()" in SETUP
+    assert "if (serverSwitchFailClosed) return false;" in body("bool bindKiosk() {")
+
+
 def test_catalog_job_from_the_previous_server_is_cancelled_and_never_published():
-    assert "\n  ++serverChangeGeneration;" in SWITCH
-    assert SWITCH.index("++serverChangeGeneration;") < SWITCH.rindex("return true;")
+    assert "serverChangeGeneration = j.generation;" in ADOPT_RT
     prep = body("static bool prepareCatalogJob(")
     assert "catalogJobServerGeneration = serverChangeGeneration;" in prep
     svc = body("static void serviceCatalogJob() {")
@@ -99,3 +114,10 @@ def test_catalog_job_from_the_previous_server_is_cancelled_and_never_published()
     assert "catalogJobServerGeneration != serverChangeGeneration" in running and "requestCancel()" in running
     assert "const bool discard = catalogJobOwner.readyExpired(now) || serverChanged;" in svc
     assert svc.index("serverChanged") < svc.index("applyCatalogJob(catalogJobOutput, message, workers, operations, discard)")
+
+
+def test_quarantined_data_is_never_sent_or_used():
+    assert "if(dataOriginQuarantined){setError(-45" in body("bool offlineLookupWorker(const char* qr){")
+    assert "if(dataOriginQuarantined){setError(-45" in body("bool offlineLookupOperationAndStart(const char* qr){")
+    assert "if(dataOriginQuarantined||safeDegradedMode" in body("bool syncOneOfflineEvent(){")
+    assert "if (dataOriginQuarantined) return false;" in body("bool syncPendingTransaction(bool foreground) {")
