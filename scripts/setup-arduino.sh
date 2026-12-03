@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CLI_VERSION="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["arduino_cli"])' "$ROOT/toolchain/arduino-toolchain.lock.json")"
 
 log(){ printf '\n[Arduino Setup] %s\n' "$*"; }
 die(){ echo "[ERROR] $*" >&2; exit 1; }
@@ -14,7 +16,7 @@ if ! command -v arduino-cli >/dev/null 2>&1; then
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
   curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \
-    | BINDIR="$HOME/.local/bin" sh
+    | BINDIR="$HOME/.local/bin" sh -s "$CLI_VERSION"
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
@@ -38,13 +40,8 @@ fi
 log "Update indexes"
 arduino-cli core update-index
 
-if ! arduino-cli core list | awk '{print $1}' | grep -qx 'esp32:esp32'; then
-  log "Cài ESP32 Arduino core"
-  arduino-cli core install esp32:esp32
-else
-  log "ESP32 core đã có"
-  arduino-cli core list | grep '^esp32:esp32' || true
-fi
+log "Cài toolchain đã khóa (toolchain/arduino-toolchain.lock.json): core + thư viện, kiểm tra hash"
+python3 "$ROOT/tools/arduino_toolchain.py" install
 
 log "Board hiện đang kết nối"
 arduino-cli board list || true
