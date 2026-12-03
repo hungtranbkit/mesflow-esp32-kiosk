@@ -2,6 +2,7 @@
 // Build+run: g++ -std=c++17 -Wall -Wextra -I esp tests/host/test_ota_policy.cpp -o /tmp/t && /tmp/t
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include "mesflow_ota_policy.h"
 
@@ -39,6 +40,24 @@ static void agentBase() {
   // advertised by the kiosk's own MESFlow over its authenticated channel
   CHECK(std::string(effectiveAgentBase("https://ota.customer.example/agent", AgentSource::MESFLOW, "https://mes.customer.example")) == "https://ota.customer.example/agent");
   CHECK(std::string(effectiveAgentBase("http://ota.customer.example/agent", AgentSource::MANUAL, "x")) == "");
+}
+
+static void advertisedAgent() {
+  const char* agent = "https://ota.customer.example/agent";
+  CHECK(mayAdoptAdvertisedAgent("https://mes.customer.example", agent, 192));
+  CHECK(mayAdoptAdvertisedAgent("https://mesflow.net:443", agent, 192));
+  // plain-HTTP heartbeat: anyone on the path could have written this field
+  CHECK(!mayAdoptAdvertisedAgent("http://mesflow.net", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent("http://192.168.1.10:8000", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent("HTTP://mes.customer.example", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent("", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent(nullptr, agent, 192));
+  // the advertised value itself must be HTTPS and fit the buffer
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", "http://ota.customer.example/agent", 192));
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", "", 192));
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", nullptr, 192));
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", agent, strlen(agent)));
+  CHECK(mayAdoptAdvertisedAgent("https://mes.customer.example", agent, strlen(agent) + 1));
 }
 
 static void image() {
@@ -109,7 +128,7 @@ static void manualAgentPairing() {
 }
 
 int main() {
-  versions(); origins(); agentBase(); image(); safePoint(); manualAgentPairing();
+  versions(); origins(); agentBase(); advertisedAgent(); image(); safePoint(); manualAgentPairing();
   CHECK(!eventAcknowledged(false, true, true, true, true));
   CHECK(!eventAcknowledged(true, true, false, true, true));
   CHECK(!eventAcknowledged(true, true, true, true, false));

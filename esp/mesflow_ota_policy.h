@@ -115,6 +115,18 @@ inline const char* effectiveAgentBase(const char* agent, AgentSource src, const 
   return agent;
 }
 
+// An Agent URL advertised in the heartbeat response is trusted only when that
+// response itself arrived over verified TLS (SERVER_BASE is https://). The
+// Agent supplies the image URL, its expected SHA-256 and allow_downgrade, and
+// images are not signed, so adopting an Agent from a plain-HTTP heartbeat
+// would let anyone on the network path choose the firmware this kiosk boots.
+// Over HTTP the advertised value is ignored and the current Agent is kept.
+inline bool mayAdoptAdvertisedAgent(const char* serverBase, const char* advertised, size_t cap) {
+  if (!serverBase || strncmp(serverBase, "https://", 8) != 0 || strlen(serverBase) < 12) return false;
+  if (!advertised || strncmp(advertised, "https://", 8) != 0 || strlen(advertised) < 12) return false;
+  return strlen(advertised) < cap;
+}
+
 // esp_image_header_t (24 B) + first segment header (8 B) + esp_app_desc_t.
 // Returns nullptr when acceptable, else an error code for the OTA event.
 inline const char* validateAppImageHead(const uint8_t* buf, size_t len, uint16_t expectedChipId) {
