@@ -44,6 +44,8 @@ inline bool fitsIn(const char* s, size_t cap) { return s && strlen(s) < cap; }
 // ---------------------------------------------------------------- URL policy
 // Plain http:// is accepted only for hosts that cannot be public: loopback,
 // RFC1918 IPv4, link-local and *.local names (bench servers on the LAN).
+// Trust assumption: a *.local name may be answered by the LAN's unicast DNS
+// as well as mDNS, so plain http to it is only as trustworthy as that LAN.
 // Every public server must be https://, verified against the compiled CA.
 inline bool hostIsPrivate(const char* host) {
   if (!host || !*host) return false;

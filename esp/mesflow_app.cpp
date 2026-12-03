@@ -3363,8 +3363,11 @@ static void adoptSwitchedRuntime(const mfswitch::Journal& j, const mfswitch::Pla
                                  bool serverChanged, bool migration, bool agentChanged,
                                  const char* agent, bool dataOriginRelabel) {
   if (migration) {
-    // Same server over https: credentials, station, caches, queues and the
-    // Agent stay; only the URL (and labels written in the journal) change.
+    // Same server over https: credentials, station, caches and queues stay;
+    // only the URL (and labels written in the journal) change. The Agent keys
+    // are not rewritten: a MANUAL Agent stays paired by host/port, while a
+    // MESFLOW-sourced Agent stays inert (its origin never names the new URL)
+    // until the server advertises it again over https. Fail-safe by design.
     safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);
     if (plan.bound) {
       safeCopy(rt.kioskToken, sizeof(rt.kioskToken), plan.token);
@@ -3632,14 +3635,39 @@ static void adoptAdvertisedOtaAgent(const char* advertised) {
   // server; a stale MANUAL Agent (other host/port) is replaced (#63 review 2).
   if (otaAgentSource == mfota::AgentSource::MANUAL && OTA_AGENT_BASE[0] &&
       mfota::manualAgentAllowedForServer(OTA_AGENT_BASE, SERVER_BASE)) return;
-  // Origin first: whatever a power cut leaves behind, an Agent is only ever
-  // effective for the server whose verified heartbeat named it.
+  // Write order (#63 review): whatever a power cut leaves behind, NO stored
+  // Agent -- the old one or the new one -- is ever paired with an origin that
+  // did not advertise it:
+  //   1. verified removal of agent_origin  -> a MESFLOW Agent is now inert
+  //   2. verified agent_src = MESFLOW       -> whatever Agent is stored is inert
+  //      (source NONE would make an origin-less Agent effective)
+  //   3. ota_agent = advertised             -> still inert (no origin)
+  //   4. agent_origin = SERVER_BASE         -> the pair becomes effective
   Preferences cfg;
   if (!cfg.begin("mesflow_cfg", false)) return;
-  const bool saved = putVerifiedString(cfg, "agent_origin", SERVER_BASE) &&
-                     putVerifiedString(cfg, "ota_agent", advertised);
+  cfg.remove("agent_origin");
+  const bool invalidated = !cfg.isKey("agent_origin");
   cfg.end();
-  if (!saved) { Serial.println("[OTA] Advertised Agent not adopted: NVS write failed"); return; }
+  if (!invalidated) { Serial.println("[OTA] Advertised Agent not adopted: NVS write failed"); return; }
+  // From here NVS may already hold an inert pairing: RAM follows it (never ahead).
+  OTA_AGENT_ORIGIN[0] = '\0';
+  Preferences om;
+  const uint8_t mesflowSrc = static_cast<uint8_t>(mfota::AgentSource::MESFLOW);
+  bool saved = om.begin("mf_ota", false) && om.putUChar("agent_src", mesflowSrc) == 1 &&
+               om.getUChar("agent_src", static_cast<uint8_t>(mesflowSrc ^ 0xFF)) == mesflowSrc;
+  om.end();
+  if (saved) otaAgentSource = mfota::AgentSource::MESFLOW;
+  if (saved && cfg.begin("mesflow_cfg", false)) {
+    saved = putVerifiedString(cfg, "ota_agent", advertised) &&
+            putVerifiedString(cfg, "agent_origin", SERVER_BASE);
+    cfg.end();
+  } else {
+    saved = false;
+  }
+  if (!saved) {
+    Serial.println("[OTA] Advertised Agent not adopted: NVS write failed (current Agent disabled)");
+    return;
+  }
   safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), advertised);
   safeCopy(OTA_AGENT_ORIGIN, sizeof(OTA_AGENT_ORIGIN), SERVER_BASE);
   otaAgentSource = mfota::AgentSource::MESFLOW;

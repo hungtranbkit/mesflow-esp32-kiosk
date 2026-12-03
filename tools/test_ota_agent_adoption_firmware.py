@@ -38,6 +38,19 @@ struct Preferences {
     if (nvsWrites == cutAfterWrites) throw PowerCut{};
     return std::strlen(v);
   }
+  bool remove(const char* k) {
+    if (failWrites) return false;
+    nvsWrites++; nvs.erase(k);
+    if (nvsWrites == cutAfterWrites) throw PowerCut{};
+    return true;
+  }
+  size_t putUChar(const char* k, uint8_t v) {
+    if (failWrites) return 0;
+    nvsWrites++; nvs[k] = std::string(1, static_cast<char>('0' + v));
+    if (nvsWrites == cutAfterWrites) throw PowerCut{};
+    return 1;
+  }
+  uint8_t getUChar(const char* k, uint8_t d) { return nvs.count(k) ? static_cast<uint8_t>(nvs[k][0] - '0') : d; }
   bool isKey(const char* k) { return nvs.count(k) > 0; }
   std::string getString(const char* k, const char* d) { return nvs.count(k) ? nvs[k] : std::string(d); }
   void end() {}
@@ -68,6 +81,14 @@ static void reset(const char* server, const char* agent, mfota::AgentSource src,
   otaAgentSource = src; nvs.clear(); nvsWrites = 0; failWrites = false; savedSource = 0; cutAfterWrites = -1;
   if (agent[0]) nvs["ota_agent"] = agent;
   if (origin[0]) nvs["agent_origin"] = origin;
+  nvs["agent_src"] = std::string(1, static_cast<char>('0' + static_cast<int>(src)));
+}
+// The Agent a kiosk would use after rebooting from the current NVS contents.
+static std::string effectiveFromNvs() {
+  const auto src = static_cast<mfota::AgentSource>(nvs.count("agent_src") ? nvs["agent_src"][0] - '0' : 0);
+  const std::string agent = nvs.count("ota_agent") ? nvs["ota_agent"] : "";
+  const std::string origin = nvs.count("agent_origin") ? nvs["agent_origin"] : "";
+  return mfota::effectiveAgentBase(agent.c_str(), src, SERVER_BASE, origin.c_str());
 }
 
 int main(int argc, char** argv) {
@@ -143,13 +164,37 @@ int main(int argc, char** argv) {
   }
   // 6. power cut after every write: a stored Agent is never labelled with a
   //    server that did not advertise it (origin is written BEFORE the Agent).
-  for (int cut = 1; cut <= 2; ++cut) {
-    reset("https://mesflow.net", good, mfota::AgentSource::MESFLOW, "https://dev.mesflow.net");
-    cutAfterWrites = cut;
-    try { adoptAdvertisedOtaAgent(prodAgent); } catch (const PowerCut&) {}
-    const bool pairedWrong = nvs["ota_agent"] == prodAgent && nvs["agent_origin"] != "https://mesflow.net";
-    if (pairedWrong) { std::puts("FAIL agent persisted under a foreign origin"); fails++; }
+  //    Both directions, every cut point, every stored source/origin an older
+  //    firmware or an earlier adoption can leave behind (#63 review).
+  const struct { mfota::AgentSource src; const char* origin; } seeds[] = {
+    {mfota::AgentSource::MESFLOW, "https://dev.mesflow.net"},   // foreign origin
+    {mfota::AgentSource::MESFLOW, ""},                          // unknown origin (older firmware)
+    {mfota::AgentSource::MANUAL, ""},                           // stale manual (other host)
+    {mfota::AgentSource::NONE, ""},
+    {mfota::AgentSource::LEGACY, ""},
+  };
+  int cutPoints = 0;
+  for (const auto& sd : seeds) {
+    for (int cut = 1; ; ++cut) {
+      reset("https://mesflow.net", good, sd.src, sd.origin);
+      const std::string before = effectiveFromNvs();
+      cutAfterWrites = cut;
+      bool cutHit = false;
+      try { adoptAdvertisedOtaAgent(prodAgent); } catch (const PowerCut&) { cutHit = true; }
+      const std::string eff = effectiveFromNvs();
+      if (nvs.count("ota_agent") && nvs["ota_agent"] == prodAgent && nvs.count("agent_origin") &&
+          nvs["agent_origin"] != "https://mesflow.net") { std::puts("FAIL agent persisted under a foreign origin"); fails++; }
+      // the OLD Agent may stay exactly as effective as it was, never become newly effective
+      if (eff == good && before != good) { std::puts("FAIL old agent under current origin"); fails++; }
+      if (!eff.empty() && eff != prodAgent && eff != before) { std::puts("FAIL unexpected effective agent"); fails++; }
+      if (!cutHit) {
+        if (eff != prodAgent) { std::puts("FAIL completed adoption not effective"); fails++; }
+        break;
+      }
+      ++cutPoints;
+    }
   }
+  if (cutPoints < 10) { std::puts("FAIL power-cut sweep too short"); fails++; }
   (void)argc; (void)argv;
   std::printf("%d failures\n", fails);
   return fails ? 1 : 0;
@@ -203,22 +248,44 @@ class OtaAgentAdoptionFirmware(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAIL stale manual agent blocks re-adoption", result.stdout)
 
-    def test_harness_detects_origin_written_after_agent(self):
+    ORDER = ('    saved = putVerifiedString(cfg, "ota_agent", advertised) &&\n'
+             '            putVerifiedString(cfg, "agent_origin", SERVER_BASE);')
+
+    def test_harness_detects_origin_written_before_the_agent(self):
+        # the d6031c2..7ca2058 order: the OLD Agent can pick up the current origin
         source = (ROOT / "esp/mesflow_app.cpp").read_text()
-        order = ('  const bool saved = putVerifiedString(cfg, "agent_origin", SERVER_BASE) &&\n'
-                 '                     putVerifiedString(cfg, "ota_agent", advertised);')
-        self.assertEqual(source.count(order), 1)
-        result = self.run_harness(source.replace(order,
-            '  const bool saved = putVerifiedString(cfg, "ota_agent", advertised) &&\n'
-            '                     putVerifiedString(cfg, "agent_origin", SERVER_BASE);'))
+        self.assertEqual(source.count(self.ORDER), 1)
+        mutated = source.replace(self.ORDER, '    saved = putVerifiedString(cfg, "agent_origin", SERVER_BASE) &&\n'
+                                             '            putVerifiedString(cfg, "ota_agent", advertised);')
+        mutated = mutated.replace('  cfg.remove("agent_origin");\n', "", 1)
+        result = self.run_harness(mutated)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("FAIL agent persisted under a foreign origin", result.stdout)
+        self.assertIn("FAIL old agent under current origin", result.stdout)
+
+    def test_harness_detects_missing_invalidation(self):
+        source = (ROOT / "esp/mesflow_app.cpp").read_text()
+        step = '  cfg.remove("agent_origin");\n'
+        self.assertEqual(source.count(step), 1)
+        result = self.run_harness(source.replace(step, ""))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL", result.stdout)
+
+    def test_harness_detects_source_written_last(self):
+        # without step 2 a NONE/LEGACY-sourced old Agent... and a new Agent with a
+        # stale source would be judged by the wrong rule after a cut
+        source = (ROOT / "esp/mesflow_app.cpp").read_text()
+        step = '  bool saved = om.begin("mf_ota", false) && om.putUChar("agent_src", mesflowSrc) == 1 &&'
+        self.assertEqual(source.count(step), 1)
+        result = self.run_harness(source.replace(step, '  bool saved = om.begin("mf_ota", false) && true &&'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL", result.stdout)
 
     def test_harness_detects_ram_ahead_of_nvs(self):
         source = (ROOT / "esp/mesflow_app.cpp").read_text()
-        guard = 'if (!saved) { Serial.println("[OTA] Advertised Agent not adopted: NVS write failed"); return; }'
+        guard = ('    Serial.println("[OTA] Advertised Agent not adopted: NVS write failed (current Agent disabled)");\n'
+                 '    return;\n')
         self.assertEqual(source.count(guard), 1)
-        result = self.run_harness(source.replace(guard, "(void)saved;"))
+        result = self.run_harness(source.replace(guard, ""))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAIL adopted despite NVS failure", result.stdout)
 
