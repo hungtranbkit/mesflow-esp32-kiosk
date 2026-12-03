@@ -1,5 +1,20 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-03 09:40 ICT, M910 kiosk moved to PRODUCTION by owner direction)
+
+- **Device state:** :39:6C now runs against `https://mesflow.net:443` (server_role PRODUCTION_TEST), station LASER-01, firmware unchanged (5.6.17 / `g6724e1e357`), with the OTA agent cleared.
+  - The switch used `/maintenance/api-url`. The firmware restored the device's own stashed production credential (`RESTORE_FROM_SPARE`); the DEV credential is in the NVS spare slot.
+  - `https://mesflow.net` without `:443` is REFUSED (spare slot occupied), because URLs are compared literally.
+  - Rollback: `task-artifacts/esp-catalog-wdt-20261202/prod_switch_rollback.sh`.
+- **Soak and deploy:** the DEV 24 h soak on g6724e1e357 was INTERRUPTED at 11.57 h (not a PASS). The post-#51 DEV OTA is suspended until the device is back on DEV.
+- **Production test rules:**
+  - Employee badge, then `*` immediately.
+  - Never scan an operation after a badge: it auto-STARTs.
+  - An operation scanned from READY is rejected locally and sends no request.
+  - On an error screen press a key; a timeout sends a CRITICAL STUCK_STATE event.
+- **Known issue:** #57, a false 500 from `saveDeviceConfig()` when the Wi-Fi slots are empty.
+- **Kit observation:** on production, N3 (damaged GH C TAY) resolves to op 3730.
+
 ## Latest handoff (2026-12-03 06:45 ICT, #50 background catalog refresh, hardware/device lane)
 
 - **Merged PR #51 (`fd1ca05`):** the catalog refresh runs on its own task (`mesflow-catalog`, 24 KiB, core 0, prio 1).
