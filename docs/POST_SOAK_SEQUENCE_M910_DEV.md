@@ -128,7 +128,7 @@ A soak **passes** only if all of the following hold for 24 h:
 - `job_overdue` = true, or `job_state` stuck in `RUNNING` for more than 4 min;
 - `heap_min_free` < 40,000 B;
 - `main_task_stack_high_water_bytes` < 512;
-- any physical-acceptance **MISS**, **DOUBLE_DISPATCH** or **REBOOT**, or a PO6391 damaged label (N3) that **resolves**;
+- any physical-acceptance **MISS**, **DOUBLE_DISPATCH** or **REBOOT**, or a PO6391 damaged label (N3) that resolves to **any op other than 3730** (resolving to 3730 is the deliberate mesflow 0059 ASCII alias);
 - any exactly-once violation in the phase B/C SQL (duplicate START/FINISH or duplicate `client_event_id`).
 
 **Pause and investigate (no rollback yet)** if:
@@ -150,7 +150,7 @@ Tick every box in order. A box that cannot be ticked is a **no-go** for the step
   - All **11 QR codes decode** (zxing-cpp, from the committed SVGs) to exactly their spec payloads: E1/E3/N1 16 B, L1/L2 70 B, O1/O2/N5 12 B, N2 17 B, N3 65 B, N4 19 B; ECC M.
   - The only payloads are synthetic `DEV-` badges and the public-repo PO6391 regression fixtures. There is no personal data.
 - [x] Harness: `tools/acceptance/{scan_session.py,acceptance_plan.json}`; `tools/test_acceptance_harness.py` **16/16 pass** at `main` `fd1ca05`.
-- [ ] **Printed sheet physically at the kiosk.** Owner: confirm that the N3 card shows the dashed "must never resolve" border.
+- [ ] **Printed sheet physically at the kiosk.** Owner: confirm that the N3 card shows the dashed border. Its printed "must never resolve" wording is outdated: see the 0059 note in §5.3.
 
 ### 5.2 Before any scan
 - [ ] Soak §3 judged at 21:27:40. Run `soak_criteria_check.py <final tsv>` → `VERDICT PASS` (`~/workspace/task-artifacts/dt7d4c-verify-20261203/soak_criteria_check.py` on Dell).
@@ -165,12 +165,12 @@ Tick every box in order. A box that cannot be ticked is a **no-go** for the step
 - [ ] **A** (no transactions):
   - L1/L2 ×5 arrive as 70 B LEGACY_OP;
   - O1/O2 12 B OPID;
-  - N3 65 B **never resolves**;
+  - N3 65 B resolves to **op 3730 or NOT_FOUND, never another op** (mesflow 0059 ASCII alias for damaged legacy QR; owner to confirm this is wanted);
   - N4/N5 give UNKNOWN_QR;
   - N1 gives NOT_FOUND;
   - E1 ×10 / E3 ×5 SUCCESS;
   - E1 twice within 2 s → DUPLICATE, not dispatched.
-- [ ] **A2:** a negative operation lookup after a badge.
+- [ ] **A2:** a negative operation lookup after a badge. **DEV ONLY. FORBIDDEN while the kiosk is on production:** step A12 scans N3 after badge E1, and production resolves N3 to op 3730 (0059 alias), so it would **START a real production session**.
 - [ ] **B** (owner approval; resolve DEV-00002 / op 3950 first): DEV START/FINISH **exactly once**. No DOUBLE_DISPATCH; the server row count matches the scans.
 - [ ] **C** (device lane's network method, owner approval): offline queue drains once after reconnect, with no duplicate.
 - [ ] **D:** the rollback path to `g6724e1e357` (`549fe1fd…`) is proven or rehearsed.
@@ -178,7 +178,7 @@ Tick every box in order. A box that cannot be ticked is a **no-go** for the step
 - [ ] During the catalog jobs in A–C: count heartbeat/telemetry **DNS-busy `API_ERROR`s** (the #52 P2-b baseline before #52 changes admission).
 
 ### 5.4 Stop immediately (→ §4 rollback)
-Any MISS, DOUBLE_DISPATCH or REBOOT; N3 resolving; a non-`SW` reset or streak ≥ 1; `safe_mode`; `heap_min_free` < 40,000 B; stack < 512 B.
+Any MISS, DOUBLE_DISPATCH or REBOOT; N3 resolving to any op other than 3730; a non-`SW` reset or streak ≥ 1; `safe_mode`; `heap_min_free` < 40,000 B; stack < 512 B.
 
 ### 5.5 Kept separate
 - **#52** (`bb66af5`) is **not** part of this acceptance. It goes on DEV only after the `fd1ca05` verdict, as its own one-variable step with its own soak.

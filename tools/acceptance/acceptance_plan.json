@@ -140,7 +140,7 @@
     "READY"
    ],
    "expect_result": "NOT_FOUND",
-   "instruction": "Scan badge E1, then within 10 s scan the DAMAGED label N3. Expect '404 KHONG TIM'. Then press * to cancel. (If it ever succeeds, the PO6391 regression is back AND a DEV session was started on op 3730: stop and report.)",
+   "instruction": "DEV ONLY: never on production, where N3 resolves to op 3730 (mesflow 0059 ASCII alias) and this would START a real production session. Scan badge E1, then within 10 s scan the DAMAGED label N3. Expect '404 KHONG TIM' on DEV. Then press * to cancel. (If it resolves to any op other than 3730, stop and report.)",
    "expect_delta": 2
   },
   {

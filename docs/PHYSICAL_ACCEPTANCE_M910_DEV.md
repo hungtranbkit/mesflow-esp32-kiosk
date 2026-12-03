@@ -28,7 +28,7 @@ together with the 24 h soak.
 | O1 / O2 | `WF\|OPID\|3730` / `WF\|OPID\|3732` | 12 | OPID → same ops as L1 / L2 |
 | N1 | `WF\|EMP\|DEV-99999` | 16 | NOT_FOUND |
 | N2 | `WF\|OPID\|999999999` | 17 | NOT_FOUND |
-| N3 | `… ( GH C TAY ) … -OP01` (the 2026-11-30 damaged form) | **65** | must never resolve |
+| N3 | `… ( GH C TAY ) … -OP01` (the 2026-11-30 damaged form) | **65** | never resolves to any op **other than 3730**. Servers with mesflow migration 0059 (production) deliberately resolve it to 3730 through the ASCII alias. |
 | N4 | `TEST-NOT-MESFLOW-QR` | 19 | UNKNOWN_QR |
 | N5 | `DEV-WORKER-1` (mesflow#64 shape) | 12 | UNKNOWN_QR |
 
@@ -104,6 +104,8 @@ python3 tools/acceptance/scan_session.py --phase A --out "$OUT"
 That is 43 physical frames in total. **After every badge scan, press `*` on the keypad.** WORKER_OK has no timeout (`maxStateDurationMs` returns 0), and only `*` (`resetForNextWorker`) returns the kiosk to READY without starting anything. Error screens (`QUET THE TRUOC`, 404) return to READY by themselves. The harness waits for READY before every step.
 
 ### 4.2 Phase A2: negative operation lookup after a badge (#34)
+
+> **DEV ONLY. Never run phase A2 while the kiosk points at production.** Production resolves N3 to op 3730 (mesflow 0059 ASCII alias), so A12 (badge → N3) would **START a real production work session**. On production, scan a badge only and press `*` immediately; never scan any operation label after a badge.
 
 `python3 tools/acceptance/scan_session.py --phase A2 --out "$OUT"`. Each prompt is E1 followed by N3 (×2), then E1 followed by N2 (×2); press `*` after each.
 

@@ -1,6 +1,13 @@
 # Deployment manifest: M910 DEV `:39:6C` → `20261128.0007.gfd1ca0575b` (PR #51, #50 background catalog)
 
-Status: **PREPARED, NOT AUTHORIZED.** Nothing in this file has been executed. QA verified it read-only on 2026-12-03 between 08:15 and 08:35 ICT.
+Status: **SUSPENDED (2026-12-03 09:0x ICT).** On owner direction the kiosk was switched to production (`https://mesflow.net:443`, station LASER-01) for QR testing. The 24 h soak of `g6724e1e357` was **INTERRUPTED at 11.57 h** (PASS_SO_FAR, never judged; evidence `soak-final-INTERRUPTED.txt`), so G1 can no longer pass.
+This plan resumes only after:
+- the kiosk returns to DEV (`prod_switch_rollback.sh`, with a **matching DEV server + DEV Agent pair**);
+- a **new** 24 h soak passes;
+- the user authorizes in writing.
+
+**Security note:** the DEV → production switch exposed defect #60 (the previous server's OTA Agent receives the new server's kiosk token). The binaries below all contain it; the fix is draft #61. On the return switch, the request must carry the DEV Agent together with the DEV server, and nothing else.
+Nothing in this file has been executed. QA verified it read-only on 2026-12-03 between 08:15 and 08:35 ICT.
 
 Deploy only when **all** of the following hold:
 - the 24 h soak of `g6724e1e357` has ended (2026-12-03 21:27:40 ICT) and passes §3 of `POST_SOAK_SEQUENCE_M910_DEV.md`;
@@ -86,13 +93,13 @@ Any gate not met → **NO-GO**, and the device stays on `g6724e1e357`.
 | --- | --- | --- | --- |
 | R1 | `scan_session.py --phase A --out $OUT/A-run1` | 46 | L1 ×5, L2 ×5, O1 ×3, O2 ×3, N3 ×2, N4 ×2, N5 ×2, N1 ×3, E1 ×10, E3 ×5, E1 double-read ×3 (×2 scans) |
 | R2 | `scan_session.py --phase A --out $OUT/A-run2` | 46 | repeat of R1 (repeatability) |
-| R3 | `scan_session.py --phase A2 --out $OUT/A2` | 8 | E1 → N3 ×2, E1 → N2 ×2: negative operation lookup after a badge |
+| R3 (**DEV only**: on production N3 → op 3730 would START a session after the badge) | `scan_session.py --phase A2 --out $OUT/A2` | 8 | E1 → N3 ×2, E1 → N2 ×2: negative operation lookup after a badge |
 | | **Total** | **100** | no START/FINISH: an operation label is scanned only from READY, or after a badge only when its target does not exist |
 
 **Pass criteria (each run, `acceptance_plan.json`):**
 - MISS 0, mismatch 0, DOUBLE_DISPATCH 0, blocked UI 0, SIMULATED 0, suppressed double reads ≤ 2;
 - p95 lookup ≤ 2,000 ms and p95 elapsed ≤ 3,000 ms;
-- L1/L2 arrive as 70 B, N3 as 65 B, and **N3 never resolves**;
+- L1/L2 arrive as 70 B, N3 as 65 B; **N3 resolves to op 3730 or NOT_FOUND, never to another op**: mesflow migration 0059 deliberately resolves the printable-ASCII projection of damaged legacy QR, which is live on production;
 - no reboot (boot count unchanged), `uart_err` +0.
 
 The operator presses `*` after each badge, as instructed. **Never** scan E1/E3 followed by L1/L2/O1/O2 outside the owner-approved phase B: that STARTS a DEV session.
@@ -100,7 +107,7 @@ The operator presses `*` after each badge, as instructed. **Never** scan E1/E3 f
 ## 7. Rollback and stop
 
 Stop and roll back to `g6724e1e357` (app `549fe1fd…`; runner `rollback --go`, which pins that sha) on any of the following:
-- any MISS, DOUBLE_DISPATCH or REBOOT, or N3 resolving;
+- any MISS, DOUBLE_DISPATCH or REBOOT, or N3 resolving to any op other than 3730;
 - a non-`SW` reset, streak ≥ 1, or safe_mode;
 - a loop gap ≥ 5,000 ms after the first post-boot refresh;
 - `job_overdue`, or RUNNING for more than 4 min;
