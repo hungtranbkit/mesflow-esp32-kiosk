@@ -1,0 +1,37 @@
+{
+  "_comment": "ESP heartbeat device details v1 as emitted by the REAL addHeartbeatDeviceDetails() (tools/test_heartbeat_device_details.py 'base' scenario). Flat keys merged into POST /api/station/heartbeat. Shared contract fixture for the backend (mesflow#73); regenerate only with a contract version bump.",
+  "base_keys_reused": [
+    "wifi_rssi",
+    "ip",
+    "device_id",
+    "device_name",
+    "firmware_version",
+    "firmware_build",
+    "uptime_seconds",
+    "boot_id",
+    "boot_reason"
+  ],
+  "device_details_version_1": {
+    "abnormal_boot_streak": 2,
+    "boot_count": 1234,
+    "device_details_version": 1,
+    "device_uuid": "00000000-0000-4000-8000-000000000001",
+    "mac_address": "02:00:00:AA:BB:01",
+    "reset_reason": "SW",
+    "server_origin": "https://mesflow.net",
+    "wifi_ssid": "PLANT-WIFI-1"
+  },
+  "reset_reason_values": [
+    "POWERON",
+    "EXT-PIN",
+    "SW",
+    "PANIC",
+    "INT-WDT",
+    "TASK-WDT",
+    "OTHER-WDT",
+    "DEEPSLEEP",
+    "BROWNOUT",
+    "SDIO",
+    "UNKNOWN"
+  ]
+}
