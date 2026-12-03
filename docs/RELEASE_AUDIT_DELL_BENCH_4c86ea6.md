@@ -66,7 +66,7 @@ Priorities apply **to this candidate's release**. Code facts are from `main` @ `
 | Item | Assessment |
 | --- | --- |
 | **#66** supplied `kiosk_token` saved non-atomically with its label | Traced in the code: `saveCurrentCredential` writes `token`, then `token_srv`. A power cut between the two is **fail-closed at boot**: the label no longer matches `SERVER_BASE`, so the token is kept but not used. The residual: if the previous label named server T, a *later* switch to T would treat the slot as T's credential (`mesflow_server_switch.h` plan, the `sameServer(stored.tokenServer, newServer)` branch). That needs all of: a label mismatch, a power cut in a millisecond window during **attended** provisioning, and a later switch to exactly T. **Mitigation:** after any provisioning, read `/api/device/info` (`configured: true`) and health before leaving the kiosk; never cut power during provisioning. Fix scheduled after acceptance. |
-| QR lookup buffer: 85 reserved bytes vs a 95-byte storage field (expectedFailure) | The longest DEV QR is 74 B / 110 encoded chars. **Ask the backend lane** for a read-only census of the longest *production* QR; if it is ≥ 85 reserved bytes, raise to P1. |
+| QR lookup buffer: 85 reserved bytes vs a 95-byte storage field (expectedFailure) | The longest DEV QR is 74 B / 110 encoded chars. **The limit is the percent-encoded length:** `lookupQr` `char encoded[256]` holds **at most 255 encoded characters**. 85 bytes that all need encoding = 255. The DEV maximum is 110 encoded characters. **P1 rule:** any production operation/employee QR whose percent-encoded length is ≥ 256 (unreserved `A-Za-z0-9-._~` = 1, any other byte = 3). The read-only census is section 8 of `scripts/preflight/kiosk_trust_20261203.sql` (mesflow PR #78), run by a production admin before the .399 deploy (owner gate). **UNVERIFIED** until then. |
 | #65 (contract proposal) | superseded by #64's flat v1 contract; close at the maintainer's discretion. |
 | #60 | fixed by #63 (`33d0bd7`); close after G1 at the maintainer's discretion. |
 | #28/#30/#31/#33–#37 (pilot acceptance tracker) | hardware acceptance items, tracked there; none is a code defect in this candidate. |
@@ -117,25 +117,13 @@ curl -s -m 10 "http://$IP/api/device/health" > "$OUT/03-health.json"
 
 `/api/device/info` exists on the fielded firmware and on this candidate. `maintenance` must be `false`; don't enter maintenance mode.
 
-### 4.4 Serial log capture (only for power-cut rows, after the go)
-On the USB Serial/JTAG, the **DTR/RTS line state can reset the chip** (RTS asserted while DTR is released). Opening the port with an arbitrary tool can therefore reboot the board.
-- Do not use `arduino-cli monitor`, `screen` or `esptool` for observation.
-- Do not type into the console: it accepts maintenance commands.
+### 4.4 Serial console (only for power-cut rows, after the go)
+On the USB Serial/JTAG, **DTR=0 with RTS=1 resets the chip**. Common tools pass through that state: pyserial applies `dtr` and `rts` one after the other on open, so even `dtr=False; rts=False` can reset the board. `arduino-cli monitor`, `screen` and `esptool` can as well.
+- **Open the port** only with a raw `os.open(O_RDONLY|O_NOCTTY)` plus `termios`, with `HUPCL` cleared, and **never set the modem lines**.
+- **Use the hardware lane's Dell tool** `usb_console_dell.py`, which does this (QA artifacts `esp-catalog-wdt-20261202/`, alongside the udev-only probe `dell_usb_probe.sh`). Don't write an ad-hoc reader.
+- **Never type into the console.** On this firmware it runs `reboot`, `clear-token` and `factory-reset` **without a confirm**, and any `WF|…` line is processed as a **real scan**. Send only the tool's allow-listed read-only commands.
 
-Capture with a reader that holds both lines released before open, and doesn't hang up on close:
-```bash
-stty -F "$P" -hupcl
-python3 - "$P" "$OUT/serial-$(date +%H%M%S).log" <<'PY'
-import serial, sys, time
-s = serial.Serial(); s.port = sys.argv[1]; s.baudrate = 115200; s.dtr = False; s.rts = False; s.timeout = 1
-s.open()
-with open(sys.argv[2], "ab") as f:
-    while True:
-        b = s.read(4096)
-        if b: f.write(b); f.flush()
-PY
-```
-After the first attach, re-read `boot_count` (§4.3). If it changed, the attach reset the board: record it, then treat this method as not reset-free on this board.
+After the first attach, re-read `boot_count` (§4.3). If it changed, the attach reset the board: record it and stop using serial for observation.
 
 ### 4.5 Bench power-cut and recovery (spare DEV board only, after G1 go)
 Run `RELEASE_CANDIDATE_4c86ea6.md` §5, rows 1–9 and 11–20, with these Dell specifics:
@@ -155,9 +143,9 @@ Run `RELEASE_CANDIDATE_4c86ea6.md` §5, rows 1–9 and 11–20, with these Dell 
 ### 4.7 24 h DEV soak (G3, after the G2 go)
 - **Monitoring:** poll read-only health over Wi‑Fi once a minute from Dell. Do not attach serial unless needed, which avoids line-state resets.
   ```bash
-  while sleep 60; do printf '%s ' "$(date -u +%FT%TZ)"; curl -s -m 10 "http://$IP/api/device/health" | jq -c '{b:.device.firmware_build,boot:.device.boot_count,up:.device.uptime_seconds,reset:.device.reset_reason,streak:.device.abnormal_reset_streak,ui:.mes.ui_state,hb:.network.heartbeat_last_http_status,q:.mes.offline_queue,tq:.mes.telemetry_queue,fc:.network.server_switch_fail_closed,heap:.system.min_free_heap,gap:.diagnostics.main_loop_gap_max_ms}'; done >> "$OUT/soak.jsonl"
+  while sleep 60; do printf '%s ' "$(date -u +%FT%TZ)"; curl -s -m 10 "http://$IP/api/device/health" | jq -c '{b:.device.firmware_build,boot:.device.boot_count,up:.device.uptime_seconds,reset:.device.reset_reason,streak:.device.abnormal_reset_streak,ui:.mes.ui_state,hb:.network.heartbeat_last_http_status,q:.mes.offline_queue,tq:.mes.telemetry_queue,fc:.network.server_switch_fail_closed,heap:.memory.heap_min_free,gap:.hardware.main_loop_gap_max_ms}'; done >> "$OUT/soak.jsonl"
   ```
-  Field paths must match the live health JSON; confirm them on the first sample and fix the `jq` paths before starting.
+  The paths match `4c86ea6` (heap `.memory.heap_min_free`, loop gap `.hardware.main_loop_gap_max_ms`); still check the first sample for nulls before starting.
 - Every 6 h, also save `/api/device/catalog-debug` (`job_*`, last result).
 - **Pass:**
   - `boot_count` is constant and no `reset_reason` is PANIC/WDT/BROWNOUT;
