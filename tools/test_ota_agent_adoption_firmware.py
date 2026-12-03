@@ -28,9 +28,16 @@ struct SerialStub { void println(const char*) {} void printf(const char*, ...) {
 static std::map<std::string, std::string> nvs;
 static int nvsWrites = 0;
 static bool failWrites = false;
+static int cutAfterWrites = -1;   // power is lost right after this many writes land
+struct PowerCut {};
 struct Preferences {
   bool begin(const char*, bool) { return true; }
-  size_t putString(const char* k, const char* v) { if (failWrites) return 0; nvsWrites++; nvs[k] = v; return std::strlen(v); }
+  size_t putString(const char* k, const char* v) {
+    if (failWrites) return 0;
+    nvsWrites++; nvs[k] = v;
+    if (nvsWrites == cutAfterWrites) throw PowerCut{};
+    return std::strlen(v);
+  }
   bool isKey(const char* k) { return nvs.count(k) > 0; }
   std::string getString(const char* k, const char* d) { return nvs.count(k) ? nvs[k] : std::string(d); }
   void end() {}
@@ -58,7 +65,9 @@ static void reset(const char* server, const char* agent, mfota::AgentSource src,
   std::snprintf(SERVER_BASE, sizeof(SERVER_BASE), "%s", server);
   std::snprintf(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), "%s", agent);
   std::snprintf(OTA_AGENT_ORIGIN, sizeof(OTA_AGENT_ORIGIN), "%s", origin);
-  otaAgentSource = src; nvs.clear(); nvsWrites = 0; failWrites = false; savedSource = 0;
+  otaAgentSource = src; nvs.clear(); nvsWrites = 0; failWrites = false; savedSource = 0; cutAfterWrites = -1;
+  if (agent[0]) nvs["ota_agent"] = agent;
+  if (origin[0]) nvs["agent_origin"] = origin;
 }
 
 int main(int argc, char** argv) {
@@ -106,10 +115,41 @@ int main(int argc, char** argv) {
   if (OTA_AGENT_BASE[0] || OTA_AGENT_ORIGIN[0] || otaAgentSource != mfota::AgentSource::NONE || savedSource) {
     std::puts("FAIL adopted despite NVS failure"); fails++;
   }
-  // 4. HTTPS heartbeat cannot override an explicit maintenance choice
-  reset("https://mesflow.net", good, mfota::AgentSource::MANUAL);
+  // 4. HTTPS heartbeat cannot override a VALID explicit maintenance choice
+  //    (manual Agent paired with this server's own host and port)
+  reset("https://dev.mesflow.net", good, mfota::AgentSource::MANUAL);
   adoptAdvertisedOtaAgent(evil);
   if (std::strcmp(OTA_AGENT_BASE, good) != 0) { std::puts("FAIL manual overridden"); fails++; }
+  // 5. #63 review blocker 2: a STALE manual Agent (another host, or another
+  //    port) no longer blocks the server's own advertisement over HTTPS.
+  const char* prodAgent = "https://mesflow.net/agent";
+  reset("https://mesflow.net", good, mfota::AgentSource::MANUAL);      // manual pairing of the DEV host
+  adoptAdvertisedOtaAgent(prodAgent);
+  if (std::strcmp(OTA_AGENT_BASE, prodAgent) != 0 || otaAgentSource != mfota::AgentSource::MESFLOW ||
+      std::strcmp(OTA_AGENT_ORIGIN, "https://mesflow.net") != 0 || nvs["ota_agent"] != prodAgent) {
+    std::puts("FAIL stale manual agent blocks re-adoption"); fails++;
+  }
+  if (std::string(mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, SERVER_BASE, OTA_AGENT_ORIGIN)) != prodAgent) {
+    std::puts("FAIL re-adopted agent not effective"); fails++;
+  }
+  reset("https://mesflow.net", "https://mesflow.net:8443/agent", mfota::AgentSource::MANUAL);   // other port
+  adoptAdvertisedOtaAgent(prodAgent);
+  if (std::strcmp(OTA_AGENT_BASE, prodAgent) != 0) { std::puts("FAIL stale manual agent blocks re-adoption"); fails++; }
+  // a VALID manual pairing still wins
+  reset("https://mesflow.net", "https://mesflow.net/manual-agent", mfota::AgentSource::MANUAL);
+  adoptAdvertisedOtaAgent(prodAgent);
+  if (std::strcmp(OTA_AGENT_BASE, "https://mesflow.net/manual-agent") != 0 || nvsWrites) {
+    std::puts("FAIL manual overridden"); fails++;
+  }
+  // 6. power cut after every write: a stored Agent is never labelled with a
+  //    server that did not advertise it (origin is written BEFORE the Agent).
+  for (int cut = 1; cut <= 2; ++cut) {
+    reset("https://mesflow.net", good, mfota::AgentSource::MESFLOW, "https://dev.mesflow.net");
+    cutAfterWrites = cut;
+    try { adoptAdvertisedOtaAgent(prodAgent); } catch (const PowerCut&) {}
+    const bool pairedWrong = nvs["ota_agent"] == prodAgent && nvs["agent_origin"] != "https://mesflow.net";
+    if (pairedWrong) { std::puts("FAIL agent persisted under a foreign origin"); fails++; }
+  }
   (void)argc; (void)argv;
   std::printf("%d failures\n", fails);
   return fails ? 1 : 0;
@@ -152,6 +192,27 @@ class OtaAgentAdoptionFirmware(unittest.TestCase):
         result = self.run_harness(source.replace(stamp, ""))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAIL origin not persisted", result.stdout)
+
+    def test_harness_detects_stale_manual_guard(self):
+        source = (ROOT / "esp/mesflow_app.cpp").read_text()
+        guard = ("  if (otaAgentSource == mfota::AgentSource::MANUAL && OTA_AGENT_BASE[0] &&\n"
+                 "      mfota::manualAgentAllowedForServer(OTA_AGENT_BASE, SERVER_BASE)) return;")
+        self.assertEqual(source.count(guard), 1)
+        result = self.run_harness(source.replace(
+            guard, "  if (otaAgentSource == mfota::AgentSource::MANUAL && OTA_AGENT_BASE[0]) return;"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL stale manual agent blocks re-adoption", result.stdout)
+
+    def test_harness_detects_origin_written_after_agent(self):
+        source = (ROOT / "esp/mesflow_app.cpp").read_text()
+        order = ('  const bool saved = putVerifiedString(cfg, "agent_origin", SERVER_BASE) &&\n'
+                 '                     putVerifiedString(cfg, "ota_agent", advertised);')
+        self.assertEqual(source.count(order), 1)
+        result = self.run_harness(source.replace(order,
+            '  const bool saved = putVerifiedString(cfg, "ota_agent", advertised) &&\n'
+            '                     putVerifiedString(cfg, "agent_origin", SERVER_BASE);'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL agent persisted under a foreign origin", result.stdout)
 
     def test_harness_detects_ram_ahead_of_nvs(self):
         source = (ROOT / "esp/mesflow_app.cpp").read_text()

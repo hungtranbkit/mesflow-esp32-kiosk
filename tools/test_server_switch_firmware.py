@@ -48,8 +48,8 @@ def extract(source: str) -> str:
         "constexpr char ACTION_QUEUE_BAK_PATH[]",
         "static const char* CATALOG_TEMP_PATH", "static const char* WORKER_CACHE_STAGED_FILE",
         "static const char* OP_CACHE_STAGED_FILE", "static const char* EVENT_LOG_PREV_ORIGIN_FILE",
-        "static const char* EVENT_LOG_PREV_ORIGIN_BAK_FILE", "static const char* ACTION_QUEUE_QUARANTINE_PATH",
-        "enum class SwitchStatus")]
+        "static const char* EVENT_LOG_PREV_ORIGIN_BAK_FILE", "static const char* ACTION_QUEUE_QUARANTINE_PATH")]
+    parts.append(block(source, "enum class SwitchStatus : uint8_t {"))
     for sig in (
         "static bool putVerifiedString(Preferences& p, const char* key, const char* value) {",
         "static bool removeIfPresent(const char* path) {",
@@ -61,8 +61,11 @@ def extract(source: str) -> str:
         "static void readStoredCredentials(mfswitch::CredentialSlots& c) {",
         "static bool unsentBusinessRecords() {",
         "static void enterServerSwitchFailClosed(const char* state) {",
+        "static const char* switchStatusName(SwitchStatus s) {",
+        "static bool switchStatusReboots(SwitchStatus s) {",
         "static void adoptSwitchedRuntime(",
         "static SwitchStatus commitServerSwitch(",
+        "static void migrateInsecureServerUrlAtBoot() {",
         "static void recoverServerSwitchAtBoot() {",
         "static bool stampDataOrigin() {",
         "static void applyDataOriginPolicyAtBoot() {",
@@ -178,6 +181,7 @@ struct DynamicJsonDocument {
     Ref& operator=(bool b) { d.v[k] = b ? "true" : "false"; return *this; }
     Ref& operator=(const char* s) { d.v[k] = std::string("\"") + s + "\""; return *this; }
     Ref& operator=(const String& s) { return *this = s.c_str(); }
+    Ref& operator=(std::nullptr_t) { d.v[k] = "null"; return *this; }
   };
   Ref operator[](const char* k) { return Ref{*this, k}; }
 };
@@ -440,9 +444,184 @@ static void bootOriginPolicy() {
          !LittleFS.files.count("/kiosk_action_queue.jsonl") && !std::strcmp(DATA_ORIGIN, DEV), "QUARANTINE");
 }
 
+
+// ------------------------------------------------ #63 review blocker 1
+static const char* HDEV = "http://dev.mesflow.net";
+// A kiosk of older firmware: public http:// stored everywhere; the token was
+// not loaded at boot (URL unacceptable), so RAM is unbound.
+static void seedHttpDev(bool prodSpare, bool legacyOrigin) {
+  seedDevBoundWithProdSpare();
+  auto put = [](const char* ns, const char* k, const char* v) { nvs[ns][k] = std::string("s") + v; };
+  put("mesflow", "token_srv", HDEV); put("mesflow_cfg", "server", HDEV);
+  if (legacyOrigin) { nvs["mesflow_cfg"].erase("data_origin"); DATA_ORIGIN[0] = 0; }
+  else { put("mesflow_cfg", "data_origin", HDEV); safeCopy(DATA_ORIGIN, 192, HDEV); }
+  if (!prodSpare) { nvs["mesflow"].erase("alt_srv"); nvs["mesflow"].erase("alt_token"); nvs["mesflow"].erase("alt_station"); }
+  safeCopy(SERVER_BASE, 192, HDEV); rt.kioskToken[0] = 0; rt.bound = false;
+  safeCopy(rt.lastError, 64, "SERVER_URL_INSECURE");
+}
+static std::string nv(const char* ns, const char* k) { auto it = nvs[ns].find(k); return it == nvs[ns].end() ? std::string("<none>") : it->second.substr(1); }
+
+// Credentials are never lost and never carry another server's label.
+static void expectCredentialsIntact(bool prodSpare, const char* what) {
+  const std::string t = nv("mesflow", "token"), ts = nv("mesflow", "token_srv");
+  EXPECT(t == "DEVTOKEN" && (ts == HDEV || ts == DEV), (std::string("DEV credential lost/mislabelled: ") + what).c_str());
+  if (prodSpare) EXPECT(nv("mesflow", "alt_token") == "PRODTOKEN" && nv("mesflow", "alt_srv") == PROD,
+                        (std::string("PROD credential lost/mislabelled: ") + what).c_str());
+}
+
+static void expectMigrated(bool prodSpare, bool events, const char* what) {
+  std::string w(what);
+  EXPECT(nv("mesflow_cfg", "server") == DEV && nv("mesflow", "token") == "DEVTOKEN" && nv("mesflow", "token_srv") == DEV,
+         ("migration relabels the DEV credential: " + w).c_str());
+  EXPECT(nv("mesflow_cfg", "data_origin") == DEV, ("migration relabels the data origin: " + w).c_str());
+  if (prodSpare) EXPECT(nv("mesflow", "alt_token") == "PRODTOKEN" && nv("mesflow", "alt_srv") == PROD,
+                        ("migration keeps the PROD spare: " + w).c_str());
+  EXPECT(nv("mesflow_cfg", "ota_agent") == "https://dev.mesflow.net/agent", ("migration kept Agent: " + w).c_str());
+  EXPECT(LittleFS.files.count("/offline_events.log") && LittleFS.files.count("/kiosk_action_queue.jsonl") &&
+         LittleFS.files.count("/workers.bin"), ("migration kept queue and cache: " + w).c_str());
+  EXPECT(!std::strcmp(SERVER_BASE, DEV) && rt.bound && !std::strcmp(rt.kioskToken, "DEVTOKEN") &&
+         !serverSwitchFailClosed && hasServerConfig(), ("migrated kiosk bound over https: " + w).c_str());
+  (void)events;
+}
+
+static void httpsMigration() {
+  // the reviewer's three cases, at boot
+  seedHttpDev(true, false); pendingEvents = 2;   // unsent events + PROD spare
+  migrateInsecureServerUrlAtBoot();
+  expectMigrated(true, true, "events+spare");
+  seedHttpDev(true, false);                      // PROD spare only
+  migrateInsecureServerUrlAtBoot();
+  expectMigrated(true, false, "spare");
+  seedHttpDev(false, true);                      // no events, no spare, legacy (empty) data origin
+  migrateInsecureServerUrlAtBoot();
+  expectMigrated(false, false, "plain");
+  // the same correction through maintenance (operator types https://)
+  seedHttpDev(true, false); pendingEvents = 2;
+  EXPECT(post(DEV, "https://dev.mesflow.net/agent") == 200, "maintenance http->https correction must apply (200)");
+  expectMigrated(true, true, "maintenance");
+  // a LAN http server is acceptable and is never touched
+  seedHttpDev(false, false); safeCopy(SERVER_BASE, 192, "http://192.168.1.10:8000");
+  migrateInsecureServerUrlAtBoot();
+  EXPECT(mutOps == 0, "LAN http server must not be migrated");
+
+  // power cut after every write of the boot migration: old or migrated, credentials intact
+  seedHttpDev(true, false); pendingEvents = 1;
+  const Nvs oldN = nvs; const Files oldF = LittleFS.files;
+  migrateInsecureServerUrlAtBoot();
+  const Nvs newN = nvs; const Files newF = LittleFS.files;
+  int n = 0;
+  for (;; ++n) {
+    seedHttpDev(true, false); pendingEvents = 1; cutAfter = n;
+    bool cut = false;
+    try { migrateInsecureServerUrlAtBoot(); } catch (const PowerCut&) { cut = true; }
+    cutAfter = -1;
+    if (!cut) break;
+    safeCopy(SERVER_BASE, 192, HDEV); bootRecover();
+    EXPECT((SAME_NVS(nvs, oldN) && LittleFS.files == oldF) || (SAME_NVS(nvs, newN) && LittleFS.files == newF),
+           "migration power cut: neither old nor migrated");
+    expectCredentialsIntact(true, "migration power cut");
+  }
+  std::printf("migration power-cut schedules: %d\n", n);
+  EXPECT(n >= 6, "migration sweep too short");
+  // NVS failure at every write: never a credential loss; reboot replays
+  for (int f = 0; f < n + 2; ++f) {
+    seedHttpDev(true, false); pendingEvents = 1; failAt = f;
+    bool rebooted = false;
+    try { migrateInsecureServerUrlAtBoot(); } catch (const Reboot&) { rebooted = true; }
+    failAt = -1;
+    expectCredentialsIntact(true, "migration write failure");
+    if (rebooted) { bootRecover(); EXPECT(SAME_NVS(nvs, newN), "migration completes after reboot"); }
+    else EXPECT(SAME_NVS(nvs, oldN) || SAME_NVS(nvs, newN), "migration failure: neither old nor migrated");
+    if (!rebooted && SAME_NVS(nvs, oldN))
+      EXPECT(!hasServerConfig() && !rt.bound && !rt.kioskToken[0], "unmigrated kiosk stays unbound (no insecure use)");
+  }
+}
+
+// ------------------------------------------------ #63 review blocker 4
+// What setup() does after recovery: loadDeviceConfig() + the gated token load.
+static void loadConfigLikeBoot() {
+  safeCopy(SERVER_BASE, 192, nv("mesflow_cfg", "server") == "<none>" ? "" : nv("mesflow_cfg", "server").c_str());
+  safeCopy(DATA_ORIGIN, 192, nv("mesflow_cfg", "data_origin") == "<none>" ? "" : nv("mesflow_cfg", "data_origin").c_str());
+  const std::string ag = nv("mesflow_cfg", "ota_agent");
+  safeCopy(OTA_AGENT_BASE, 192, ag == "<none>" ? "" : ag.c_str());
+  rt.kioskToken[0] = 0; rt.bound = false;
+  if (!serverSwitchFailClosed && hasServerConfig() && nv("mesflow", "token") != "<none>" &&
+      mfcred::tokenUsableFor(true, nv("mesflow", "token_srv").c_str(), SERVER_BASE)) {
+    safeCopy(rt.kioskToken, 128, nv("mesflow", "token").c_str()); rt.bound = true;
+  }
+}
+
+static void reapplyAfterFailedRecovery() {
+  int cuts = 0;
+  for (int n = 0; ; ++n) {
+    seedDevBoundWithProdSpare(); cutAfter = n;
+    bool cut = false;
+    try { post(PROD, ""); } catch (const PowerCut&) { cut = true; }
+    cutAfter = -1;
+    if (!cut) break;
+    ++cuts;
+    const bool journalPending = nvs["mf_switch"].count("journal") > 0;
+    failFrom = mutOps;                                  // storage dead for the boot replay
+    bootRecover();
+    failFrom = -1;
+    loadConfigLikeBoot();
+    if (journalPending) EXPECT(serverSwitchFailClosed, "failed replay must fail closed");
+    // operator re-applies (back to DEV) while the kiosk is fail-closed / journal pending
+    bool rebooted = false; int status = 0;
+    try { status = post(DEV, ""); } catch (const Reboot&) { rebooted = true; status = maintenanceWeb.status; }
+    char m[160];
+    std::snprintf(m, sizeof m, "cut %d: re-apply over an unfinished switch returned %d (must be 503 + reboot)", n, status);
+    if (journalPending) {
+      EXPECT(status == 503 && rebooted, m);
+      EXPECT(maintenanceWeb.sent.s.find("RECOVERED_PREVIOUS_SWITCH") != std::string::npos, "recovered outcome named");
+      EXPECT(SAME_NVS(nvs, NEW_NVS), "the earlier switch is completed, never re-planned from half-written slots");
+    }
+    if (status == 200) EXPECT(!serverSwitchFailClosed, "200 APPLIED while fail-closed");
+    if (rebooted) {
+      EXPECT(maintenanceWeb.sent.s.find("\"request_applied\":false") != std::string::npos, "recovered: request not applied");
+      bootRecover(); loadConfigLikeBoot();
+      EXPECT(!serverSwitchFailClosed, "recovered kiosk boots clean");
+      try { status = post(DEV, ""); } catch (const Reboot&) { status = -1; }
+      EXPECT(status == 200, "second re-apply after the reboot applies");
+    }
+    // final: on DEV with both credentials, each under its own label
+    EXPECT(nv("mesflow", "token") == "DEVTOKEN" && nv("mesflow", "token_srv") == DEV &&
+           nv("mesflow", "alt_token") == "PRODTOKEN" && nv("mesflow", "alt_srv") == PROD &&
+           nv("mesflow_cfg", "server") == DEV, "credential lost or mislabelled after re-apply");
+  }
+  std::printf("re-apply schedules: %d\n", cuts);
+  // corrupt journal: refused, truthful, nothing touched
+  seedDevBoundWithProdSpare(); failFrom = 1;
+  try { post(PROD, ""); } catch (const Reboot&) {}
+  failFrom = -1; nvs["mf_switch"]["journal"][40] ^= 0x10; bootRecover();
+  const Nvs before = nvs; mutOps = 0;
+  EXPECT(post(DEV, "") == 503, "corrupt journal: re-apply must be 503");
+  EXPECT(maintenanceWeb.sent.s.find("\"outcome\":\"RECOVERY_REQUIRED\"") != std::string::npos &&
+         maintenanceWeb.sent.s.find("\"changed\":null") != std::string::npos &&
+         maintenanceWeb.sent.s.find("\"fail_closed\":true") != std::string::npos, "corrupt journal: truthful body");
+  EXPECT(SAME_NVS(nvs, before) && serverSwitchFailClosed && !rt.kioskToken[0], "corrupt journal: nothing applied, still fail-closed");
+  // fail-closed runtime without a journal: never NO_CHANGE 200
+  seedDevBoundWithProdSpare(); serverSwitchFailClosed = true; rt.kioskToken[0] = 0; rt.bound = false;
+  bool rebooted = false; int status = 0;
+  try { status = post(DEV, ""); } catch (const Reboot&) { rebooted = true; status = maintenanceWeb.status; }
+  EXPECT(status == 503 && rebooted && mutOps == 0, "fail-closed kiosk must not report 200 (REBOOT_REQUIRED)");
+}
+
+// commitServerSwitch itself refuses an unpaired Agent (other callers than the handler)
+static void innerPairingCheck() {
+  seedDevBoundWithProdSpare();
+  String error;
+  const SwitchStatus st = commitServerSwitch(String(PROD), true, String("https://dev.mesflow.net/agent"), error);
+  EXPECT(st == SwitchStatus::REFUSED && mutOps == 0, "inner pairing check: foreign Agent must be refused");
+  const SwitchStatus st2 = commitServerSwitch(String(DEV), true, String("https://dev.mesflow.net:8443/agent"), error);
+  EXPECT(st2 == SwitchStatus::REFUSED && mutOps == 0, "inner pairing check: other port must be refused");
+}
+
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);   // a mutation that aborts still reports what failed
   incidentRequestRefused(); cleanSwitch(); powerCutSweep(); failureSweep();
   deadStorageFailsClosed(); busyAndInFlight(); bootOriginPolicy();
+  httpsMigration(); reapplyAfterFailedRecovery(); innerPairingCheck();
   std::printf("%d failures\n", fails);
   return fails ? 1 : 0;
 }
@@ -454,8 +633,8 @@ MUTATIONS = {
                       '  bool purgeLocalData() { return true; }', "old-origin file left live"),
     "telemetry-quarantine": ('  bool ok = moveAside(ACTION_QUEUE_PATH, ACTION_QUEUE_QUARANTINE_PATH);',
                              '  bool ok = true;', "telemetry quarantined"),
-    "agent-kept": ('  built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", agent.c_str());',
-                   '  built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", OTA_AGENT_BASE);',
+    "agent-kept": ('    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", agent.c_str());',
+                   '    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", OTA_AGENT_BASE);',
                    "old Agent dropped"),
     "busy-ignored": ('  const bool busy = unsentBusinessRecords() && !toDataOrigin;',
                      '  const bool busy = false;', "unsent events must refuse"),
@@ -473,6 +652,23 @@ MUTATIONS = {
                             '         false;', "uncountable journal must refuse"),
     "catalog-not-due": ('    lastCatalogAutoRefreshAt = 0; lastCatalogAutoAttemptAt = 0;  // fetch the new server\'s catalog now',
                         '', "new server's catalog due immediately"),
+    # #63 review fixes
+    "recover-first-gone": ('    if (present) {\n      const mfswitch::Recovery r = mfswitch::recover(pendingStore, pending);',
+                           '    if (false) {\n      const mfswitch::Recovery r = mfswitch::recover(pendingStore, pending);',
+                           "never re-planned from half-written slots"),
+    "fail-closed-no-change": ('    if (serverSwitchFailClosed) {\n      error = "Kiosk',
+                              '    if (false) {\n      error = "Kiosk', "fail-closed kiosk must not report 200"),
+    "migration-purges": ('serverChanges && !migration && !toDataOrigin);', 'serverChanges && !toDataOrigin);',
+                         "migration kept queue and cache"),
+    "migration-drops-agent": ('const bool agentChanges = setAgent || (serverChanges && !migration);',
+                              'const bool agentChanges = setAgent || serverChanges;', "migration kept Agent"),
+    "no-boot-migration": ('  const SwitchStatus st = commitServerSwitch(String(upgraded), false, String(""), error);',
+                          '  const SwitchStatus st = SwitchStatus::REFUSED; (void)upgraded;',
+                          "migration relabels the DEV credential"),
+    "inner-pairing-gone": ('  if (setAgent && !mfota::manualAgentAllowedForServer(agentUrl.c_str(), newServer.c_str())) {',
+                           '  if (false) {', "inner pairing check"),
+    "status-name-lies": ('    case SwitchStatus::RECOVERY_REQUIRED: return "RECOVERY_REQUIRED";',
+                         '    case SwitchStatus::RECOVERY_REQUIRED: return "APPLIED";', "corrupt journal: truthful body"),
     "https-only-gone": ('  return mfswitch::serverUrlAcceptable(value.c_str(), sizeof(SERVER_BASE));',
                         '  return value.length() > 0;', "public plain-HTTP server must be refused"),
 }

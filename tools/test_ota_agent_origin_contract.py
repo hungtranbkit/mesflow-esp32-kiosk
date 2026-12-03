@@ -48,9 +48,13 @@ def test_every_server_switch_goes_through_the_journal():
     assert code(body("static bool applyConfigJson(")).count("commitServerSwitch(server, false,") == 1
     assert "applyServerChange" not in SOURCE
     writers = [l.strip() for l in code(SOURCE).splitlines() if "SERVER_BASE, sizeof(SERVER_BASE)" in l and "safeCopy" in l]
-    assert writers == ["safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);"], writers
+    # both writes are inside adoptSwitchedRuntime (switch / https migration), after commit() APPLIED
+    assert writers == ["safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);"] * 2, writers
+    assert ADOPT_RT.count("safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);") == 2
+    callers = [l.strip() for l in code(SOURCE).splitlines() if "commitServerSwitch(" in l and "static SwitchStatus" not in l]
+    assert len(callers) == 3, callers   # maintenance, setup/provision, boot https migration
     # RAM follows NVS only after an APPLIED commit
-    assert SWITCH.index("mfswitch::commit(store, j)") < SWITCH.index("adoptSwitchedRuntime(j, plan, serverChanges, agent.c_str());")
+    assert SWITCH.index("mfswitch::commit(store, j)") < SWITCH.index("adoptSwitchedRuntime(j, plan, serverChanges, migration, agentChanges,")
 
 
 def test_switch_drops_the_agent_and_its_origin():
@@ -102,7 +106,7 @@ def test_boot_order_recovers_before_config_and_checks_origin_before_token():
     origin = SETUP.index("applyDataOriginPolicyAtBoot();")
     assert SETUP.index("loadPendingTransaction();") < origin < SETUP.index("safeCopy(rt.kioskToken, sizeof(rt.kioskToken), storedToken.c_str());")
     assert "!serverSwitchFailClosed && hasServerConfig() && storedToken.length()" in SETUP
-    assert "if (serverSwitchFailClosed) return false;" in body("bool bindKiosk() {")
+    assert "if (serverSwitchFailClosed || !hasServerConfig()) return false;" in body("bool bindKiosk() {")
 
 
 def test_catalog_job_from_the_previous_server_is_cancelled_and_never_published():
@@ -121,3 +125,57 @@ def test_quarantined_data_is_never_sent_or_used():
     assert "if(dataOriginQuarantined){setError(-45" in body("bool offlineLookupOperationAndStart(const char* qr){")
     assert "if(dataOriginQuarantined||safeDegradedMode" in body("bool syncOneOfflineEvent(){")
     assert "if (dataOriginQuarantined) return false;" in body("bool syncPendingTransaction(bool foreground) {")
+
+
+# ---------------------------------------------------------------- #63 review fixes
+def test_every_request_passes_the_strict_https_transport_gate():
+    begin = code(body("  bool begin(const String& url,"))
+    gate = begin.index("if (!mfswitch::requestUrlAllowed(url.c_str())) {")
+    assert gate < begin.index("resolveHostWithDeadline(") < begin.index("beginAtOriginalUrl(")
+    assert "return false;" in begin[gate:begin.index("resolveHostWithDeadline(")]
+    # the single HTTP session class is the only HTTPClient begin path
+    assert code(SOURCE).count("beginAtOriginalUrl(") == 2
+
+
+def test_bind_never_posts_the_device_secret_to_an_unacceptable_server():
+    bind = code(body("bool bindKiosk() {"))
+    assert bind.index("if (serverSwitchFailClosed || !hasServerConfig()) return false;") < bind.index("DynamicJsonDocument request")
+
+
+def test_boot_migrates_insecure_url_after_config_and_before_the_token_load():
+    setup = code(body("void setup() {"))
+    assert (setup.index("recoverServerSwitchAtBoot();") < setup.index("loadDeviceConfig();") <
+            setup.index("migrateInsecureServerUrlAtBoot();") <
+            setup.index("if (!serverSwitchFailClosed && hasServerConfig() && storedToken.length()"))
+    mig = code(body("static void migrateInsecureServerUrlAtBoot() {"))
+    assert "mfswitch::httpsUpgradeOf(SERVER_BASE" in mig and "commitServerSwitch(String(upgraded), false" in mig
+
+
+def test_switch_recovers_an_existing_journal_before_planning():
+    rec = SWITCH.index("mfswitch::recover(pendingStore, pending)")
+    assert rec < SWITCH.index("mfswitch::plan(SERVER_BASE")
+    assert SWITCH.index("if (serverSwitchFailClosed) {") < SWITCH.index("mfswitch::plan(SERVER_BASE")
+    assert "return SwitchStatus::APPLIED;" not in SWITCH[:SWITCH.index("mfswitch::plan(SERVER_BASE")]
+
+
+def test_clock_only_from_a_verified_tls_heartbeat():
+    hb = code(body("bool sendHeartbeat() {"))
+    assert 'if (strncmp(SERVER_BASE, "https://", 8) == 0 && response["server_epoch"].is<uint32_t>()) {' in hb
+
+
+def test_wifi_only_setup_save_carries_the_https_migration():
+    cfg = code(body("static bool applyConfigJson(JsonDocument& doc, bool allowWifi, String& error) {"))
+    assert cfg.index('mfswitch::httpsUpgradeOf(SERVER_BASE, upgraded') < cfg.index("validServerBase(server)")
+
+
+def test_every_url_helper_uses_the_strict_authority_parser():
+    sw = (ROOT / "esp/mesflow_server_switch.h").read_text(encoding="utf-8")
+    cred = (ROOT / "esp/mesflow_server_credential_policy.h").read_text(encoding="utf-8")
+    assert "mfurl::parse(url, a)" in code(body("inline bool originOf(", POLICY))
+    assert "mfurl::parse(agent, a)" in code(body("inline bool manualAgentAllowedForServer(", POLICY))
+    assert "mfurl::parse(url, a)" in code(body("inline bool urlHost(", sw))
+    assert "mfurl::parse(url, a)" in code(body("inline bool serverUrlAcceptable(", sw))
+    assert "mfurl::parse(a, x) && mfurl::parse(b, y)" in code(body("inline bool sameServer(", cred))
+    # no hand-rolled authority scanning left
+    for text in (POLICY, sw):
+        assert "!= '?' && *end != '#'" not in text and "*e != '?'" not in text

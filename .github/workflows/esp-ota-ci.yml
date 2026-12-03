@@ -30,6 +30,8 @@ jobs:
           /tmp/test_server_credential_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_server_switch.cpp -o /tmp/test_server_switch
           /tmp/test_server_switch
+          g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_url_authority.cpp -o /tmp/test_url_authority
+          /tmp/test_url_authority
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_rest_policy.cpp -o /tmp/test_scanner_rest_policy
           /tmp/test_scanner_rest_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_scanner_uart_policy.cpp -o /tmp/test_scanner_uart_policy

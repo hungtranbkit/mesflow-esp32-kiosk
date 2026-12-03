@@ -19,12 +19,31 @@
 //    events exist: they belong to the old server.
 #include <stddef.h>
 #include <stdint.h>
+#include "mesflow_url_authority.h"
 
 namespace mfcred {
 
-// Compare server URLs ignoring ASCII case and trailing '/'.
+// Same server: scheme, host (any case) and EFFECTIVE port equal, and the same
+// path ignoring trailing '/'. "https://mesflow.net" == "https://mesflow.net:443"
+// (#63 QA: the literal compare refused :39:6C's first switch as a third server
+// and would purge/quarantine data of the same server). URLs the strict parser
+// rejects fall back to the literal compare below (never equal to a parsed one
+// unless byte-identical ignoring case).
+inline bool samePath(const char* a, const char* b) {
+  size_t la = 0, lb = 0;
+  while (a[la]) ++la;
+  while (b[lb]) ++lb;
+  while (la && a[la - 1] == '/') --la;
+  while (lb && b[lb - 1] == '/') --lb;
+  if (la != lb) return false;
+  for (size_t i = 0; i < la; ++i) if (a[i] != b[i]) return false;
+  return true;
+}
 inline bool sameServer(const char* a, const char* b) {
   if (!a || !b) return false;
+  mfurl::Authority x, y;
+  if (mfurl::parse(a, x) && mfurl::parse(b, y))
+    return mfurl::sameOrigin(x, y) && samePath(x.rest, y.rest);
   size_t la = 0, lb = 0;
   while (a[la]) ++la;
   while (b[lb]) ++lb;
@@ -55,6 +74,7 @@ enum class Switch : uint8_t {
   CHANGE_UNBOUND,         // nothing to keep (no current token): just change server
   REFUSE_SPARE_OCCUPIED,  // spare slot holds a 3rd server's credential
   REFUSE_QUEUE_BUSY,      // pending transaction / unsent offline events
+  MIGRATE_TO_HTTPS,       // http://H -> https://H, same host/path: relabel, keep everything
 };
 
 inline Switch decideSwitch(const char* oldServer, const char* newServer, bool curTokenPresent,
@@ -75,6 +95,7 @@ inline const char* switchName(Switch s) {
     case Switch::CHANGE_UNBOUND: return "CHANGE_UNBOUND";
     case Switch::REFUSE_SPARE_OCCUPIED: return "REFUSE_SPARE_OCCUPIED";
     case Switch::REFUSE_QUEUE_BUSY: return "REFUSE_QUEUE_BUSY";
+    case Switch::MIGRATE_TO_HTTPS: return "MIGRATE_TO_HTTPS";
   }
   return "UNKNOWN";
 }

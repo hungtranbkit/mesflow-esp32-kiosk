@@ -64,34 +64,44 @@ inline bool hostIsPrivate(const char* host) {
          (a == 169 && b == 254);
 }
 
-// Lower-case host of an http(s) URL, without userinfo/port/path. False if malformed.
+// Lower-case host of an http(s) URL (strict authority, see mfurl::parse).
 inline bool urlHost(const char* url, char* out, size_t cap) {
-  if (!url || !out || cap < 2) return false;
-  const char* p = strstr(url, "://");
-  if (!p) return false;
-  const char* h = p + 3;
-  const char* e = h;
-  while (*e && *e != '/' && *e != '?' && *e != '#') { if (*e == '@') return false; ++e; }
-  const char* colon = e;
-  for (const char* q = h; q < e; ++q) if (*q == ':') { colon = q; break; }
-  const size_t len = static_cast<size_t>(colon - h);
-  if (len == 0 || len + 1 > cap) return false;
-  for (size_t i = 0; i < len; ++i) {
-    char ch = h[i];
-    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-')) return false;
-    out[i] = ch;
-  }
-  out[len] = '\0';
+  mfurl::Authority a;
+  if (!out || cap < 2 || !mfurl::parse(url, a) || strlen(a.host) + 1 > cap) return false;
+  copyText(out, cap, a.host);
   return true;
 }
 
 inline bool serverUrlAcceptable(const char* url, size_t cap = kServerCap) {
   if (!url || strlen(url) < 10 || strlen(url) >= cap) return false;
-  char host[128];
-  if (!urlHost(url, host, sizeof(host))) return false;
-  if (strncmp(url, "https://", 8) == 0) return true;
-  return strncmp(url, "http://", 7) == 0 && hostIsPrivate(host);
+  mfurl::Authority a;
+  if (!mfurl::parse(url, a)) return false;
+  return a.https || hostIsPrivate(a.host);
+}
+
+// Transport gate for EVERY kiosk request (MesHttpSession::begin): the same
+// rule as a stored server URL, without the NVS length cap.
+inline bool requestUrlAllowed(const char* url) { return serverUrlAcceptable(url, 2048); }
+
+// #63 review blocker 1: builds before ea192e2 stored public servers as
+// http://H. The only acceptable correction of such a URL is the same host,
+// same path, on https with default ports. out = that https URL.
+inline bool httpsUpgradeOf(const char* insecure, char* out, size_t cap) {
+  mfurl::Authority a;
+  if (!out || cap == 0) return false;
+  out[0] = '\0';
+  if (!mfurl::parse(insecure, a) || a.https || a.port != 80 || hostIsPrivate(a.host)) return false;
+  const size_t need = 8 + strlen(a.host) + strlen(a.rest);
+  if (need + 1 > cap) return false;
+  copyText(out, cap, "https://");
+  strcat(out, a.host); strcat(out, a.rest);
+  return serverUrlAcceptable(out, cap);
+}
+
+// newServer is the https migration of oldServer (same host and path).
+inline bool isHttpsMigration(const char* oldServer, const char* newServer) {
+  char up[kServerCap];
+  return httpsUpgradeOf(oldServer, up, sizeof(up)) && mfcred::sameServer(up, newServer);
 }
 
 // ---------------------------------------------------------------- credentials
@@ -129,6 +139,22 @@ inline mfcred::Switch plan(const char* oldServer, const char* newServer,
   copyText(out.station, sizeof(out.station), runtimeStation);
   out.bound = runtimeToken && runtimeToken[0];
   const bool curRuntime = runtimeToken && runtimeToken[0];
+  // #63 review blocker 1: the same server reached over https. Not a server
+  // change: every credential labelled for the old URL (or legacy-unlabelled)
+  // is relabelled, nothing is stashed, the queue stays (it belongs to this
+  // server) and busy never blocks it.
+  if (isHttpsMigration(oldServer, newServer)) {
+    out.decision = mfcred::Switch::MIGRATE_TO_HTTPS;
+    CredentialSlots& t = out.target;
+    if (t.token[0] && (!t.tokenServer[0] || mfcred::sameServer(t.tokenServer, oldServer)))
+      copyText(t.tokenServer, sizeof(t.tokenServer), newServer);
+    if (t.altToken[0] && mfcred::sameServer(t.altServer, oldServer))
+      copyText(t.altServer, sizeof(t.altServer), newServer);
+    out.bound = t.token[0] && mfcred::sameServer(t.tokenServer, newServer);
+    copyText(out.token, sizeof(out.token), out.bound ? t.token : "");
+    if (out.bound && t.station[0]) copyText(out.station, sizeof(out.station), t.station);
+    return out.decision;
+  }
   mfcred::Switch d = mfcred::decideSwitch(oldServer, newServer, curRuntime, stored.altServer,
                                           stored.altToken[0] != '\0', busy);
   // Unbound at runtime but NVS still holds another server's token: it must go
@@ -141,6 +167,7 @@ inline mfcred::Switch plan(const char* oldServer, const char* newServer,
   CredentialSlots& t = out.target;
   switch (d) {
     case mfcred::Switch::NO_CHANGE:
+    case mfcred::Switch::MIGRATE_TO_HTTPS:  // handled above
     case mfcred::Switch::REFUSE_QUEUE_BUSY:
     case mfcred::Switch::REFUSE_SPARE_OCCUPIED:
       return d;

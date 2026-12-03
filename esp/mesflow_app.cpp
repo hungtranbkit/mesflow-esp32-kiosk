@@ -1020,6 +1020,13 @@ public:
              bool followRedirects = false,
              NetworkRequestKind requestKind = NetworkRequestKind::UNKNOWN) {
     end();
+    // Every kiosk request: strict authority (the host checked is the host
+    // HTTPClient connects to) and https for any public host. No token, device
+    // secret or business record ever leaves over plain HTTP to the Internet.
+    if (!mfswitch::requestUrlAllowed(url.c_str())) {
+      Serial.println("[NETWORK] request refused: URL not https or authority not strict");
+      return false;
+    }
     secure_ = url.startsWith("https://");
     requestKind_ = requestKind;
 
@@ -3353,8 +3360,19 @@ static void enterServerSwitchFailClosed(const char* state) {
 
 // RAM follows NVS only after mfswitch::commit() reported APPLIED.
 static void adoptSwitchedRuntime(const mfswitch::Journal& j, const mfswitch::Plan& plan,
-                                 bool serverChanged, const char* agent) {
-  if (serverChanged) {
+                                 bool serverChanged, bool migration, bool agentChanged,
+                                 const char* agent, bool dataOriginRelabel) {
+  if (migration) {
+    // Same server over https: credentials, station, caches, queues and the
+    // Agent stay; only the URL (and labels written in the journal) change.
+    safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);
+    if (plan.bound) {
+      safeCopy(rt.kioskToken, sizeof(rt.kioskToken), plan.token);
+      rt.bound = true;
+      if (plan.station[0]) safeCopy(STATION_CODE, sizeof(STATION_CODE), plan.station);
+    }
+    if (dataOriginRelabel) safeCopy(DATA_ORIGIN, sizeof(DATA_ORIGIN), j.server);
+  } else if (serverChanged) {
     safeCopy(SERVER_BASE, sizeof(SERVER_BASE), j.server);
     safeCopy(rt.kioskToken, sizeof(rt.kioskToken), plan.token);
     rt.bound = plan.bound;
@@ -3367,14 +3385,41 @@ static void adoptSwitchedRuntime(const mfswitch::Journal& j, const mfswitch::Pla
     clearRuntimeSelection();
     lastCatalogAutoRefreshAt = 0; lastCatalogAutoAttemptAt = 0;  // fetch the new server's catalog now
   }
-  safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), agent);
-  OTA_AGENT_ORIGIN[0] = '\0';
-  otaAgentSource = agent[0] ? mfota::AgentSource::MANUAL : mfota::AgentSource::NONE;
+  if (agentChanged) {
+    safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), agent);
+    OTA_AGENT_ORIGIN[0] = '\0';
+    otaAgentSource = agent[0] ? mfota::AgentSource::MANUAL : mfota::AgentSource::NONE;
+  }
   lastOtaCheckAt = 0; otaCheckSucceeded = false; otaAvailableWaitingIdle = false;
   serverSwitchFailClosed = false; serverSwitchRecoveryState = "NONE";
 }
 
-enum class SwitchStatus : uint8_t { APPLIED = 0, REFUSED, NOT_COMMITTED, PENDING_REBOOT };
+// HTTP mapping (handleMaintenanceApiUrl): APPLIED 200, REFUSED 409,
+// NOT_COMMITTED 500 (nothing changed), PENDING_REBOOT 503 (committed; reboot
+// finishes it), RECOVERED_REBOOT 503 (an EARLIER interrupted switch was just
+// completed; this request was not applied; reboot), RECOVERY_REQUIRED 503 (an
+// earlier switch cannot be completed: fail closed, nothing of this request
+// applied), REBOOT_REQUIRED 503 (fail-closed runtime with no journal: nothing
+// applied; reboot reloads the durable state).
+enum class SwitchStatus : uint8_t {
+  APPLIED = 0, REFUSED, NOT_COMMITTED, PENDING_REBOOT, RECOVERED_REBOOT, RECOVERY_REQUIRED, REBOOT_REQUIRED
+};
+static const char* switchStatusName(SwitchStatus s) {
+  switch (s) {
+    case SwitchStatus::APPLIED: return "APPLIED";
+    case SwitchStatus::REFUSED: return "REFUSED";
+    case SwitchStatus::NOT_COMMITTED: return "NOT_COMMITTED";
+    case SwitchStatus::PENDING_REBOOT: return "PENDING_REBOOT";
+    case SwitchStatus::RECOVERED_REBOOT: return "RECOVERED_PREVIOUS_SWITCH";
+    case SwitchStatus::RECOVERY_REQUIRED: return "RECOVERY_REQUIRED";
+    case SwitchStatus::REBOOT_REQUIRED: return "REBOOT_REQUIRED";
+  }
+  return "UNKNOWN";
+}
+static bool switchStatusReboots(SwitchStatus s) {
+  return s == SwitchStatus::PENDING_REBOOT || s == SwitchStatus::RECOVERED_REBOOT ||
+         s == SwitchStatus::REBOOT_REQUIRED;
+}
 
 // setAgent=false (setup/provision paths): the Agent is dropped on a server
 // change and kept otherwise. setAgent=true (maintenance): agentUrl ("" = none)
@@ -3388,6 +3433,37 @@ static SwitchStatus commitServerSwitch(const String& newServer, bool setAgent, c
   if (setAgent && !mfota::manualAgentAllowedForServer(agentUrl.c_str(), newServer.c_str())) {
     error = "OTA Agent phải là HTTPS cùng host với API URL (để trống nếu server tự công bố Agent)";
     return SwitchStatus::REFUSED;
+  }
+  // #63 review blocker 4: never plan from slots an unfinished switch left
+  // half-written. An existing journal is completed first (and the request is
+  // NOT applied: RAM still holds the pre-recovery state, so reboot); one that
+  // cannot be completed keeps the kiosk fail-closed. A fail-closed runtime
+  // without a journal is never "NO_CHANGE": it reboots to reload NVS.
+  {
+    NvsSwitchStore pendingStore;
+    static mfswitch::Journal pending;
+    bool present = false;
+    if (!pendingStore.readJournal(pending, present)) {
+      enterServerSwitchFailClosed("JOURNAL_UNREADABLE");
+      error = "Không đọc được nhật ký đổi server; KHÔNG áp dụng yêu cầu này";
+      return SwitchStatus::RECOVERY_REQUIRED;
+    }
+    if (present) {
+      const mfswitch::Recovery r = mfswitch::recover(pendingStore, pending);
+      Serial.printf("[SWITCH] earlier journal before new request: %s\n", mfswitch::recoveryName(r));
+      if (r == mfswitch::Recovery::COMPLETED) {
+        enterServerSwitchFailClosed("RECOVERED_PENDING_REBOOT");
+        error = "Đã hoàn tất lần đổi server trước đó; kiosk khởi động lại. Yêu cầu này CHƯA áp dụng, gửi lại sau";
+        return SwitchStatus::RECOVERED_REBOOT;
+      }
+      enterServerSwitchFailClosed(mfswitch::recoveryName(r));
+      error = "Lần đổi server trước chưa hoàn tất được; kiosk giữ trạng thái an toàn. Yêu cầu này KHÔNG áp dụng";
+      return SwitchStatus::RECOVERY_REQUIRED;
+    }
+    if (serverSwitchFailClosed) {
+      error = "Kiosk đang ở trạng thái an toàn sau lần đổi server dở dang; khởi động lại rồi gửi lại";
+      return SwitchStatus::REBOOT_REQUIRED;
+    }
   }
   // In-flight background work captured the old server's URL/token/Agent.
   if (otaCheckTaskRunning || otaInstallInProgress || catalogJobBusy()) {
@@ -3413,25 +3489,37 @@ static SwitchStatus commitServerSwitch(const String& newServer, bool setAgent, c
             "; quay lại server đó trước khi chuyển sang server thứ ba";
     return SwitchStatus::REFUSED;
   }
+  const bool migration = d == mfcred::Switch::MIGRATE_TO_HTTPS;
   const bool serverChanges = d != mfcred::Switch::NO_CHANGE;
   const String agent = setAgent ? agentUrl : String("");
+  // Agent keys: a maintenance request sets them; a real server change drops
+  // the old server's Agent; an https migration keeps the Agent as it is.
+  const bool agentChanges = setAgent || (serverChanges && !migration);
   if (!serverChanges && (!setAgent || (agent == OTA_AGENT_BASE &&
       otaAgentSource == (agent.length() ? mfota::AgentSource::MANUAL : mfota::AgentSource::NONE))))
     return SwitchStatus::APPLIED;
+  // Migration relabels the data origin only when the data is this server's.
+  const bool dataOriginRelabel = migration && (!DATA_ORIGIN[0] || mfcred::sameServer(DATA_ORIGIN, SERVER_BASE));
   static mfswitch::Journal j;
   mfswitch::beginJournal(j, serverChanges ? newServer.c_str() : SERVER_BASE, serverChangeGeneration + 1,
-                         serverChanges && !toDataOrigin);
+                         serverChanges && !migration && !toDataOrigin);
   bool built = true;
   if (serverChanges) {
     built &= mfswitch::addCredentialEntries(j, plan.target);
     built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "server", newServer.c_str());
-    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "station", plan.station);
-    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "data_origin", newServer.c_str());
+    if (!migration) {
+      built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "station", plan.station);
+      built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "data_origin", newServer.c_str());
+    } else if (dataOriginRelabel) {
+      built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "data_origin", newServer.c_str());
+    }
   }
-  built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", agent.c_str());
-  built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "agent_origin", "");
-  built &= mfswitch::addEntry(j, mfswitch::Ns::OTA, mfswitch::Op::PUT_U8, "agent_src",
-                              agent.length() ? "3" : "0");  // MANUAL : NONE
+  if (agentChanges) {
+    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "ota_agent", agent.c_str());
+    built &= mfswitch::putOrRemove(j, mfswitch::Ns::CFG, "agent_origin", "");
+    built &= mfswitch::addEntry(j, mfswitch::Ns::OTA, mfswitch::Op::PUT_U8, "agent_src",
+                                agent.length() ? "3" : "0");  // MANUAL : NONE
+  }
   if (!built) { error = "Cấu hình server quá dài"; return SwitchStatus::REFUSED; }
   mfswitch::sealJournal(j);
   NvsSwitchStore store;
@@ -3447,7 +3535,7 @@ static SwitchStatus commitServerSwitch(const String& newServer, bool setAgent, c
     error = "Đã ghi nhật ký đổi server nhưng chưa áp dụng xong; kiosk khởi động lại để hoàn tất";
     return SwitchStatus::PENDING_REBOOT;
   }
-  adoptSwitchedRuntime(j, plan, serverChanges, agent.c_str());
+  adoptSwitchedRuntime(j, plan, serverChanges, migration, agentChanges, agent.c_str(), dataOriginRelabel);
   return SwitchStatus::APPLIED;
 }
 
@@ -3465,6 +3553,21 @@ static void recoverServerSwitchAtBoot() {
     Serial.printf("[SWITCH] recovery %s: kiosk token not used until maintenance re-applies the server URL\n",
                   serverSwitchRecoveryState);
   }
+}
+
+// #63 review blocker 1: firmware before ea192e2 stored public servers as
+// http://. Such a kiosk is migrated once, through the same journal as any
+// switch, to https on the same host: its credential, station, caches, queues
+// and Agent are kept and relabelled. If NVS cannot take it the URL stays
+// unacceptable: no token is loaded and the transport gate refuses requests.
+static void migrateInsecureServerUrlAtBoot() {
+  if (serverSwitchFailClosed || !SERVER_BASE[0] || hasServerConfig()) return;
+  char upgraded[sizeof(SERVER_BASE)];
+  if (!mfswitch::httpsUpgradeOf(SERVER_BASE, upgraded, sizeof(upgraded))) return;
+  String error;
+  const SwitchStatus st = commitServerSwitch(String(upgraded), false, String(""), error);
+  Serial.printf("[SWITCH] boot https migration -> %s: %s %s\n", upgraded, switchStatusName(st), error.c_str());
+  if (switchStatusReboots(st)) { delay(300); ESP.restart(); }
 }
 
 static bool stampDataOrigin() {
@@ -3525,7 +3628,10 @@ static void adoptAdvertisedOtaAgent(const char* advertised) {
   }
   if (strcmp(advertised, OTA_AGENT_BASE) == 0 && otaAgentSource == mfota::AgentSource::MESFLOW &&
       mfcred::sameServer(OTA_AGENT_ORIGIN, SERVER_BASE)) return;
-  if (otaAgentSource == mfota::AgentSource::MANUAL && OTA_AGENT_BASE[0]) return;  // explicit maintenance choice wins
+  // An explicit maintenance choice wins only while it is still valid for this
+  // server; a stale MANUAL Agent (other host/port) is replaced (#63 review 2).
+  if (otaAgentSource == mfota::AgentSource::MANUAL && OTA_AGENT_BASE[0] &&
+      mfota::manualAgentAllowedForServer(OTA_AGENT_BASE, SERVER_BASE)) return;
   // Origin first: whatever a power cut leaves behind, an Agent is only ever
   // effective for the server whose verified heartbeat named it.
   Preferences cfg;
@@ -3604,6 +3710,12 @@ static bool applyConfigJson(JsonDocument& doc, bool allowWifi, String& error) {
   String ssid = doc["ssid"] | "";
   String password = doc["password"] | "";
   String server = doc["server_url"] | SERVER_BASE;
+  // A Wi-Fi-only save on a kiosk whose stored public URL is http:// (older
+  // firmware) carries the same-host https migration instead of failing.
+  if (!doc.containsKey("server_url") && SERVER_BASE[0] && !hasServerConfig()) {
+    char upgraded[sizeof(SERVER_BASE)];
+    if (mfswitch::httpsUpgradeOf(SERVER_BASE, upgraded, sizeof(upgraded))) server = upgraded;
+  }
   String station = doc["station_code"] | STATION_CODE;
   String device = doc["device_id"] | DEVICE_ID;
   String name = doc["device_name"] | DEVICE_NAME;
@@ -3621,7 +3733,7 @@ static bool applyConfigJson(JsonDocument& doc, bool allowWifi, String& error) {
   }
   // Server change: one journalled switch (credential slots, Agent, local data).
   const SwitchStatus switched = commitServerSwitch(server, false, String(""), error);
-  if (switched == SwitchStatus::PENDING_REBOOT) { delay(300); ESP.restart(); }
+  if (switchStatusReboots(switched)) { delay(300); ESP.restart(); }
   if (switched != SwitchStatus::APPLIED) return false;
   bool identityChanged = strcmp(STATION_CODE, station.c_str()) != 0 ||
                          strcmp(DEVICE_ID, device.c_str()) != 0;
@@ -5797,17 +5909,24 @@ static void handleMaintenanceApiUrl() {
   // but unfinished: the kiosk reboots and setup() completes the journal.
   String error;
   const SwitchStatus st = commitServerSwitch(url, true, otaUrl, error);
-  DynamicJsonDocument out(512);
+  DynamicJsonDocument out(768);
   out["ok"] = st == SwitchStatus::APPLIED;
-  out["outcome"] = st == SwitchStatus::APPLIED ? "APPLIED" : st == SwitchStatus::REFUSED ? "REFUSED" :
-                   st == SwitchStatus::NOT_COMMITTED ? "NOT_COMMITTED" : "PENDING_REBOOT";
-  out["changed"] = st == SwitchStatus::APPLIED || st == SwitchStatus::PENDING_REBOOT;
+  out["outcome"] = switchStatusName(st);
+  // request_applied: this request's target is (or will be after the reboot) durable.
+  out["request_applied"] = st == SwitchStatus::APPLIED || st == SwitchStatus::PENDING_REBOOT;
+  // changed: did durable state change during this call? null = unknown (an
+  // earlier journal could only be partly replayed).
+  if (st == SwitchStatus::RECOVERY_REQUIRED) out["changed"] = nullptr;
+  else out["changed"] = st == SwitchStatus::APPLIED || st == SwitchStatus::PENDING_REBOOT ||
+                        st == SwitchStatus::RECOVERED_REBOOT;
+  out["fail_closed"] = serverSwitchFailClosed;
   out["message"] = st == SwitchStatus::APPLIED ? String("Da luu API URL") : error;
-  if (st == SwitchStatus::PENDING_REBOOT) out["rebooting"] = true;
+  const bool reboot = switchStatusReboots(st);
+  if (reboot) out["rebooting"] = true;
   String o; serializeJson(out, o);
   maintenanceWeb.send(st == SwitchStatus::APPLIED ? 200 : st == SwitchStatus::REFUSED ? 409 :
                       st == SwitchStatus::NOT_COMMITTED ? 500 : 503, "application/json", o);
-  if (st == SwitchStatus::PENDING_REBOOT) { delay(800); ESP.restart(); }
+  if (reboot) { delay(800); ESP.restart(); }
 }
 
 static void drawMaintenanceScreen() {
@@ -7225,7 +7344,9 @@ bool connectWifi() {
 }
 
 bool bindKiosk() {
-  if (serverSwitchFailClosed) return false;  // an unfinished switch: no credential is (re)issued
+  // An unfinished switch or an unacceptable (public http://) server: the
+  // device secret is never posted (#63 review blocker 1).
+  if (serverSwitchFailClosed || !hasServerConfig()) return false;
   // Bind is a background network operation. Never leave the kiosk stuck on
   // the temporary BINDING screen after success or failure.
   const UiState previousUi = uiState;
@@ -7757,7 +7878,8 @@ bool sendHeartbeat() {
     if (mflink::mayPromoteOperationalLink(true, businessSyncPending, safeDegradedMode))
       recordServerResult(true);
 
-    if (response["server_epoch"].is<uint32_t>()) {
+    // Clock only from a verified-TLS heartbeat (#59 h); LAN http servers rely on NTP.
+    if (strncmp(SERVER_BASE, "https://", 8) == 0 && response["server_epoch"].is<uint32_t>()) {
       syncClockFromServer(response["server_epoch"].as<uint32_t>());
       drawTopClock(true);
     }
@@ -10975,6 +11097,7 @@ void setup() {
 
   recoverServerSwitchAtBoot();  // before ANY config read: finish or fail closed
   loadDeviceConfig();
+  migrateInsecureServerUrlAtBoot();  // public http://H -> https://H, journalled, credentials kept
   // No transport downgrade: a public server is always https:// with the
   // compiled CA (serverUrlAcceptable); a build without a CA cannot talk to it.
   if (SERVER_BASE[0] && !hasServerConfig()) {

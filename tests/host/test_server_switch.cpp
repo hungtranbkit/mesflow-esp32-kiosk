@@ -280,8 +280,77 @@ static void origins() {
   CHECK(!kFollowRedirects);
 }
 
+// #63 review blocker 1: public http://H stored by older firmware.
+static void httpsMigration() {
+  char up[kServerCap];
+  CHECK(httpsUpgradeOf("http://dev.mesflow.net", up, sizeof up) && std::string(up) == "https://dev.mesflow.net");
+  CHECK(httpsUpgradeOf("http://Dev.MesFlow.net/", up, sizeof up) && std::string(up) == "https://dev.mesflow.net/");
+  CHECK(httpsUpgradeOf("http://mesflow.net/mes", up, sizeof up) && std::string(up) == "https://mesflow.net/mes");
+  CHECK(!httpsUpgradeOf("https://mesflow.net", up, sizeof up));            // already https
+  CHECK(!httpsUpgradeOf("http://192.168.1.10:8000", up, sizeof up));       // LAN http stays acceptable
+  CHECK(!httpsUpgradeOf("http://mesflow.net:8000", up, sizeof up));        // non-default port: other service
+  CHECK(!httpsUpgradeOf("http://a@mesflow.net", up, sizeof up));
+  CHECK(!httpsUpgradeOf("http://mesflow.net?@evil.net", up, sizeof up));
+  CHECK(isHttpsMigration("http://dev.mesflow.net", "https://dev.mesflow.net/"));
+  CHECK(!isHttpsMigration("http://dev.mesflow.net", "https://mesflow.net"));
+  CHECK(!isHttpsMigration("http://dev.mesflow.net", "https://dev.mesflow.net:8443"));
+  CHECK(!isHttpsMigration("https://dev.mesflow.net", "https://dev.mesflow.net"));
+
+  Plan p;
+  // (a) unsent events: busy=true must not refuse; token kept and relabelled
+  CHECK(plan("http://dev.mesflow.net", "https://dev.mesflow.net", "", "LASER-01",
+             slots("DEVTOKEN", "http://dev.mesflow.net", "LASER-01", "", "", ""), true, p) == mfcred::Switch::MIGRATE_TO_HTTPS);
+  CHECK(p.bound && std::string(p.token) == "DEVTOKEN" && std::string(p.station) == "LASER-01");
+  CHECK(slotsEqual(p.target, slots("DEVTOKEN", "https://dev.mesflow.net", "LASER-01", "", "", "")));
+  // (b) production credential in the spare slot: untouched, no refusal
+  CHECK(plan("http://dev.mesflow.net", "https://dev.mesflow.net", "", "LASER-01",
+             slots("DEVTOKEN", "http://dev.mesflow.net", "LASER-01", "https://mesflow.net:443", "PRODTOKEN", "LASER-01"),
+             false, p) == mfcred::Switch::MIGRATE_TO_HTTPS);
+  CHECK(p.bound && std::string(p.token) == "DEVTOKEN");
+  CHECK(slotsEqual(p.target, slots("DEVTOKEN", "https://dev.mesflow.net", "LASER-01",
+                                   "https://mesflow.net:443", "PRODTOKEN", "LASER-01")));
+  // (c) no events, no spare, legacy unlabelled token: kept, labelled, bound
+  CHECK(plan("http://dev.mesflow.net", "https://dev.mesflow.net", "", "S", slots("T", "", "S", "", "", ""), false, p) ==
+        mfcred::Switch::MIGRATE_TO_HTTPS);
+  CHECK(p.bound && slotsEqual(p.target, slots("T", "https://dev.mesflow.net", "S", "", "", "")));
+  // the spare labelled for the http URL is relabelled too; a third server's token never becomes usable
+  CHECK(plan("http://dev.mesflow.net", "https://dev.mesflow.net", "", "S",
+             slots("TX", "https://x.example", "SX", "http://dev.mesflow.net", "TD", "SD"), false, p) ==
+        mfcred::Switch::MIGRATE_TO_HTTPS);
+  CHECK(!p.bound && p.token[0] == '\0');
+  CHECK(slotsEqual(p.target, slots("TX", "https://x.example", "SX", "https://dev.mesflow.net", "TD", "SD")));
+  // never a migration to another host
+  CHECK(plan("http://dev.mesflow.net", "https://mesflow.net", "", "S",
+             slots("T", "http://dev.mesflow.net", "S", "", "", ""), true, p) == mfcred::Switch::REFUSE_QUEUE_BUSY);
+
+  // power cut / NVS failure at every write of a migration journal: old or new only
+  const CredentialSlots before = slots("DEVTOKEN", "http://dev.mesflow.net", "LASER-01",
+                                       "https://mesflow.net:443", "PRODTOKEN", "LASER-01");
+  CHECK(plan("http://dev.mesflow.net", "https://dev.mesflow.net", "", "LASER-01", before, true, p) ==
+        mfcred::Switch::MIGRATE_TO_HTTPS);
+  Journal j; beginJournal(j, "https://dev.mesflow.net", 7, false);
+  CHECK(addCredentialEntries(j, p.target));
+  CHECK(putOrRemove(j, Ns::CFG, "server", "https://dev.mesflow.net"));
+  CHECK(putOrRemove(j, Ns::CFG, "data_origin", "https://dev.mesflow.net"));
+  sealJournal(j);
+  FaultStore ref; seed(ref, before, "http://dev.mesflow.net", "");
+  const auto oldState = ref.kv;
+  { FaultStore n; seed(n, before, "http://dev.mesflow.net", ""); CHECK(commit(n, j) == Outcome::APPLIED); }
+  FaultStore done; seed(done, before, "http://dev.mesflow.net", ""); commit(done, j);
+  const auto newState = done.kv;
+  CHECK(newState.at("0/token") == "DEVTOKEN" && newState.at("0/alt_token") == "PRODTOKEN");
+  CHECK(newState.at("0/token_srv") == "https://dev.mesflow.net" && newState.at("1/server") == "https://dev.mesflow.net");
+  for (int cut = 0; cut < 12; ++cut) {
+    FaultStore s; seed(s, before, "http://dev.mesflow.net", ""); s.cutAfter = cut;
+    try { commit(s, j); } catch (const PowerCut&) {}
+    s.cutAfter = -1; Journal r; recover(s, r);
+    CHECK(s.kv == oldState || s.kv == newState);
+    CHECK(s.localData == "old-cache");   // a migration never purges caches or queues
+  }
+}
+
 int main() {
-  planCases(); journalBasics(); faultSchedules(); urls(); origins();
+  planCases(); journalBasics(); faultSchedules(); urls(); origins(); httpsMigration();
   std::printf("%d/%d checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

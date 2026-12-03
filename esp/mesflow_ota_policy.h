@@ -40,21 +40,14 @@ inline int compareVersions(const char* a, const char* b) {
   return 0;
 }
 
-// Copies "scheme://host[:port]" of url into out (lower-case). False if malformed.
+// Copies "scheme://host[:port]" of url into out (lower-case). False unless the
+// authority passes the strict parser (mfurl::parse), i.e. the host checked here
+// is exactly the host HTTPClient connects to.
 inline bool originOf(const char* url, char* out, size_t cap) {
   if (!url || !out || cap < 2) return false;
-  const char* p = strstr(url, "://");
-  if (!p || p == url) return false;
-  const char* host = p + 3;
-  const char* end = host;
-  while (*end && *end != '/' && *end != '?' && *end != '#') end++;
-  if (end == host) return false;
-  for (const char* q = host; q < end; q++) if (*q == '@') return false;  // no userinfo
-  size_t n = (size_t)(end - url);
-  if (n + 1 > cap) return false;
-  for (size_t i = 0; i < n; i++) out[i] = (char)tolower((unsigned char)url[i]);
-  out[n] = '\0';
-  return true;
+  mfurl::Authority a;
+  if (!mfurl::parse(url, a)) return false;
+  return mfurl::formatOrigin(a, out, cap);
 }
 
 // Download URL must be HTTPS and on the exact origin of the Agent we polled,
@@ -93,12 +86,14 @@ inline bool hostOf(const char* url, char* out, size_t cap) {
 // and the kiosk sends that server's X-Kiosk-Token to it. It must be HTTPS on
 // the server's own host; an Agent on any other host is accepted only when the
 // server itself advertises it (adoptAdvertisedOtaAgent). Empty = no Agent.
+// Host AND effective port must match (#61 g: "https://h:8443/agent" is a
+// different service than the server on https://h).
 inline bool manualAgentAllowedForServer(const char* agent, const char* server) {
   if (!agent || !agent[0]) return true;
-  if (strncmp(agent, "https://", 8) != 0) return false;
-  char a[160], s[160];
-  if (!hostOf(agent, a, sizeof(a)) || !hostOf(server, s, sizeof(s))) return false;
-  return strcmp(a, s) == 0;
+  mfurl::Authority a, s;
+  if (!mfurl::parse(agent, a) || !a.https || !mfurl::parse(server, s)) return false;
+  if (strcmp(a.host, s.host) != 0) return false;
+  return a.port == (s.https ? s.port : 443);
 }
 enum class AgentSource : uint8_t { NONE = 0, LEGACY = 1, MESFLOW = 2, MANUAL = 3 };
 
