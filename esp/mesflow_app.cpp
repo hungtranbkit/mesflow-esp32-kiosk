@@ -3365,6 +3365,7 @@ static void adoptSwitchedRuntime(const mfswitch::Journal& j, const mfswitch::Pla
     identityDisplayChanges.numbered();      // re-evaluate the display cache for the new server
     enrollmentPending = false; enrollmentCode[0] = '\0';
     clearRuntimeSelection();
+    lastCatalogAutoRefreshAt = 0; lastCatalogAutoAttemptAt = 0;  // fetch the new server's catalog now
   }
   safeCopy(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), agent);
   OTA_AGENT_ORIGIN[0] = '\0';

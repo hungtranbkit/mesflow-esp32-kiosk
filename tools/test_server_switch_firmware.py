@@ -228,6 +228,7 @@ int openOps = 0; void clearOpenOps() { openOps = 0; }
 bool pendingOfflineCountCacheValid = true;
 bool fsReady = true, offlineBuffersReady = true;
 char offlineSnapshotRevision[32] = "rev-dev";
+uint32_t lastCatalogAutoRefreshAt = 0, lastCatalogAutoAttemptAt = 0;
 '''
 
 TESTS = r'''
@@ -262,6 +263,7 @@ static void seedDevBoundWithProdSpare() {
   fsReady = true; offlineBuffersReady = true;
   otaCheckTaskRunning = otaInstallInProgress = false;
   workerCacheCount = 26; operationCacheCount = 320; offlineSessionCount = 1; openOps = 2;
+  lastCatalogAutoRefreshAt = 900; lastCatalogAutoAttemptAt = 950;
   maintenanceWeb.status = 0; maintenanceWeb.sent = String("");
 }
 
@@ -322,6 +324,7 @@ static void cleanSwitch() {
   EXPECT(!OTA_AGENT_BASE[0] && otaAgentSource == mfota::AgentSource::NONE, "RAM Agent dropped");
   EXPECT(!*mfota::effectiveAgentBase(OTA_AGENT_BASE, otaAgentSource, SERVER_BASE, OTA_AGENT_ORIGIN), "no effective Agent");
   EXPECT(serverChangeGeneration == 5, "generation bumped (old catalog job discarded)");
+  EXPECT(lastCatalogAutoRefreshAt == 0 && lastCatalogAutoAttemptAt == 0, "new server's catalog due immediately");
   EXPECT(workerCacheCount == 0 && operationCacheCount == 0 && offlineSessionCount == 0 && openOps == 0, "RAM cache purged");
   EXPECT(!std::strcmp(DATA_ORIGIN, PROD) && !serverSwitchFailClosed && !enrollmentPending, "origin/flags");
 }
@@ -468,6 +471,8 @@ MUTATIONS = {
                       '', "generation bumped"),
     "uncountable-journal": ('         (fsReady && !offlineBuffersReady && LittleFS.exists(EVENT_LOG_FILE));',
                             '         false;', "uncountable journal must refuse"),
+    "catalog-not-due": ('    lastCatalogAutoRefreshAt = 0; lastCatalogAutoAttemptAt = 0;  // fetch the new server\'s catalog now',
+                        '', "new server's catalog due immediately"),
     "https-only-gone": ('  return mfswitch::serverUrlAcceptable(value.c_str(), sizeof(SERVER_BASE));',
                         '  return value.length() > 0;', "public plain-HTTP server must be refused"),
 }
