@@ -1,5 +1,19 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-03, locked firmware toolchain #54/#55 — hardware/device lane)
+
+- **Toolchain lock:** `toolchain/arduino-toolchain.lock.json` + `tools/arduino_toolchain.py` + `scripts/toolchain-env.sh`. See `docs/TOOLCHAIN.md`.
+  - One locked toolchain for Dell and CI: arduino-cli 1.5.1, esp32 3.3.11, ArduinoJson 7.4.3, GFX 1.12.6, ILI9341 1.6.3, BusIO 1.17.4, GFX for Arduino 1.7.0.
+  - This is the set the soaked DEV binaries used; the index zips were verified identical to Dell `~/Arduino/libraries`, which stays untouched.
+  - Builds use an isolated sketchbook keyed by the lock hash.
+  - `verify` and `check-build` fail with TOOLCHAIN_MISMATCH on any version/content/library-path deviation.
+  - CI (`esp-ota-ci.yml`) installs from the same lock, and every compiling script enters the lock.
+- **Reproducible builds:** `SOURCE_DATE_EPOCH` (commit time), `--clean`, `-ffile-prefix-map` and deterministic zips.
+  - Same commit gives an identical app, OTA zip and legacy zip across rebuilds and checkout paths (measured).
+  - Deploy gates still pin the exact app SHA-256.
+- **Open follow-ups (ArduinoJson v7):** no fixed document capacity; dead `doc.capacity()==0` guard; #52 `kCatalogPsramReserveBytes` must be re-derived. Whether to stay on v6 or v7 is the owner's choice (#54/#55).
+- **Unchanged:** the DEV step still deploys the staged Dell binary `31b2dc6a` (built before the lock, same libraries). The deploy has not been authorized yet.
+
 ## Latest handoff (2026-12-02 20:30 ICT, catalog TASK-WDT fix, release owner workspace-5d)
 _Text supplied by the hardware/device-release lane (workspace-5d) and added here by the Release & QA lane to avoid a conflicting edit._
 

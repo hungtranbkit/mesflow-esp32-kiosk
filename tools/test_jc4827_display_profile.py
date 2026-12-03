@@ -37,6 +37,15 @@ def test_ota_and_serial_release_builders_skip_test_only_profile():
             (repo / directory).mkdir(parents=True)
         shutil.copy(ROOT / "scripts/build-ota-release.sh", repo / "scripts")
         shutil.copy(ROOT / "scripts/build-serial-release.sh", repo / "scripts")
+        shutil.copy(ROOT / "scripts/toolchain-env.sh", repo / "scripts")
+        (repo / "toolchain").mkdir(exist_ok=True)
+        (repo / "toolchain/arduino-toolchain.lock.json").write_text("{}\n")
+        (repo / "tools").mkdir(exist_ok=True)
+        (repo / "tools/arduino_toolchain.py").write_text(  # synthetic locked toolchain
+            "import sys,pathlib\na=sys.argv[1:]\n"
+            "if a[0]=='env': print(\"export ARDUINO_DIRECTORIES_USER='/nonexistent'\")\n"
+            "elif a[0]=='record': pathlib.Path(a[a.index('--out')+1]).write_text('{}')\n"
+            "else: print('TOOLCHAIN_OK fake')\n")
         (repo / "esp/mesflow_app.cpp").write_text(
             '#define FW_VERSION "5.6.17"\n#define FW_BUILD "20261128.0007"\n'
         )

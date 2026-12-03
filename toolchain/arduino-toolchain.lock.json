@@ -1,0 +1,59 @@
+{
+  "schema": "mesflow-esp-toolchain-lock/1",
+  "comment": "Single source of truth for local release builds and CI (#54/#55). Library set = the one every Dell-built DEV binary (incl. soaked g6724e1e357 / app 549fe1fd and candidate gfd1ca0575b / app 31b2dc6a) was built with; index zips verified byte-identical to Dell ~/Arduino/libraries on 2026-12-03. Change only with a soak + acceptance of the resulting binary.",
+  "arduino_cli": "1.5.1",
+  "board_manager_url": "https://espressif.github.io/arduino-esp32/package_esp32_index.json",
+  "core": {
+    "id": "esp32:esp32",
+    "version": "3.3.11",
+    "platform_archive_sha256": "a18203f2429f5551ec929b80e8129e439df7a3a009b536b305f00b4a1f1bbb62",
+    "tools": {
+      "esp-x32": "2601",
+      "esp32s3-libs": "3.3.11",
+      "esptool_py": "5.3.1"
+    },
+    "tree_sha256": {
+      "hardware": "8f7230f420f6fb9a314aef6895e6b03eb85374d583560a6cafde7bac40b40201",
+      "esp32s3-libs/3.3.11": "f0f216c4c5b18d07f39c8666e8b55a4f9b6a09943be03fd78bb7f59b235e1ff2",
+      "esp-x32/2601": "49349f49f7b222bb5a5fcc3aee49c41d8b61831bf46ab7c2762361e580e00409",
+      "esptool_py/5.3.1": "0c5105e319d535c10243bffdc1f7730f9b12a97964637bb1fd75b3ac4d668db2"
+    }
+  },
+  "libraries": [
+    {
+      "name": "ArduinoJson",
+      "version": "7.4.3",
+      "url": "https://downloads.arduino.cc/libraries/github.com/bblanchon/ArduinoJson-7.4.3.zip",
+      "zip_sha256": "cd8d2f7e4f06eb7e215beecb0de5326a82d047a994e84246572ad73ddc52746f",
+      "tree_sha256": "74a81d4372dadc6862f05c7bce82a7ff6eb2f19166fc4267dd1c42625fd258b4"
+    },
+    {
+      "name": "Adafruit GFX Library",
+      "version": "1.12.6",
+      "url": "https://downloads.arduino.cc/libraries/github.com/adafruit/Adafruit_GFX_Library-1.12.6.zip",
+      "zip_sha256": "7d4dc7a7522716d2c88a3b1b9b13521d33cfeeae9ebffa42c2dba0559696a997",
+      "tree_sha256": "8f5ed84852d23cc7f709ae8090c163062c512feea452b7f5fee0dfd8fb0274ec"
+    },
+    {
+      "name": "Adafruit ILI9341",
+      "version": "1.6.3",
+      "url": "https://downloads.arduino.cc/libraries/github.com/adafruit/Adafruit_ILI9341-1.6.3.zip",
+      "zip_sha256": "aff6e0479fea4fd086c40278ba7b13b7a4344c59bda87679aa6e0f874b185bad",
+      "tree_sha256": "24ede66d8e7a8a4ce5062fca02ee6d1c07f4933ed50319a79e95f5d6211a8288"
+    },
+    {
+      "name": "Adafruit BusIO",
+      "version": "1.17.4",
+      "url": "https://downloads.arduino.cc/libraries/github.com/adafruit/Adafruit_BusIO-1.17.4.zip",
+      "zip_sha256": "c7bab1b6c6eee64b50964c8e149b795719a01f1d9dfcdcef170b35daa696349b",
+      "tree_sha256": "09336e180f78c425418bec88048f585a1a2b71b2eea47eff4e66eae15e8ec6f5"
+    },
+    {
+      "name": "GFX Library for Arduino",
+      "version": "1.7.0",
+      "url": "https://downloads.arduino.cc/libraries/github.com/moononournation/GFX_Library_for_Arduino-1.7.0.zip",
+      "zip_sha256": "03045c0f8d211c34a7adee0b88c3f49eb335af02671bb0c7f70a930908c3a4bd",
+      "tree_sha256": "6f82d93d84fdeb372cdc715495b90c934188fa7f26b39dac429d1aa0e452a452"
+    }
+  ]
+}
