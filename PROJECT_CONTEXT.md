@@ -1,5 +1,13 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-04, PR reconciliation and current-main release candidate)
+- Current main is `e972e51f72deceb4e077b57451631c5829406caa` (PR #71 merged; CI passed). The stack fix `2d7934aa3a66cd6a922e628e0d0a4049ef853c1f` is already present on main.
+- Flashed build `5a342f1588` had a `loopTask` canary panic after offline sync. Its old POST path used 384 B URL + 2,048 B JSON stack arrays and a copied `String`; current `httpPostJson()` uses checked bounded internal heap. Captured ELF was unavailable for symbolication.
+- Regression commit `c5d35de5f37ed200603a8a75215726c2f233303d` is retained in branch `fix/esp-3984-loop-stack-20261204`, merged forward with main at `23d3880`. Draft PR #73 is open at `cdc8fe0`; its focused suite passed again (31 tests, 28 subtests) and full CI passed. It remains unmerged pending independent review.
+- `hugeapp-serial` candidate from exact main `e972e51f72deceb4e077b57451631c5829406caa`: `dist/serial-release/stage/es3c28p-n16r8-m910-hugeapp-serial/app.bin`, 1,526,544 B, SHA-256 `7a85385ef46fd919327e40fe4c172678c2f76768d17004b62b4f7fe5109ef7ca`; ELF SHA-256 `8b7eb26b59bc3eb0c9f31a77140b2853aa8fd37ec08733daefe6da52c855b0c6`. Locked toolchain `9be87895…`; app-only, no OTA, fits 3 MiB slot. `check-build` and serial-profile tests pass.
+- PR #52 remains draft pending its documented DEV acceptance; its conflicts are reconciled locally and the updated branch has CI running. PR #25/#16 are closed as superseded by main. PR #70 is refreshed to e972 and remains draft with no simulation run. PR #67/#68 are drafts because their docs describe the old 4c86 candidate; PR #53 is closed as stale.
+- No device access/flash, credential access, production data changes, deployment, or hardware pass occurred. Preserve these as explicit gates; new hardware acceptance still needs a verified backup/rollback, correct device/profile join, and measured reset/stack/queue behavior.
+
 ## Latest handoff (2026-12-03, locked firmware toolchain #54/#55 — hardware/device lane)
 
 - **Toolchain lock:** `toolchain/arduino-toolchain.lock.json` + `tools/arduino_toolchain.py` + `scripts/toolchain-env.sh`. See `docs/TOOLCHAIN.md`.
