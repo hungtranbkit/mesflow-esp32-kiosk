@@ -1,5 +1,12 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-04, Wokwi draft refreshed to current main)
+
+- PR #70 remains an open draft for an opt-in, advisory Wokwi rig. It does not change firmware, gate a release, or claim hardware acceptance.
+- Current main is `e972e51f72deceb4e077b57451631c5829406caa` (PR #71 dual-baud scanner fix). `wokwi/README.md` now identifies this as the source for the next simulator image; the previously archived image from `4c86ea6` is stale for current main.
+- Offline checks only: `tools.test_wokwi_qa` passed 10 tests; the no-simulation runner passed STATIC 2, HOST 8, MOCK 2, with 2 STATIC skips and 20 SIM skips because no image/real sim was requested. No Wokwi credential or hardware was used. Scenario timings remain uncalibrated; do not report a SIM or hardware pass.
+- Next: if the owner wants to advance this optional tool, build a new simulator-only image from current main, retain `SIMULATOR_ONLY_NEVER_FLASH`, then request independent PR review. Keep the PR draft until reviewed.
+
 ## Latest handoff (2026-12-03, Wokwi virtual QA rig, branch `qa/wokwi-virtual-qa-20261203`)
 
 - **What:** an opt-in, advisory simulator rig in `wokwi/` (see `wokwi/README.md`). It is not a release, flash or OTA gate, and not hardware evidence.

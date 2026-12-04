@@ -4335,6 +4335,7 @@ static void handleDeviceHealthApi() {
   hardware["scanner_suppressed_byte_count"] = scannerSuppressedByteCount;
   hardware["scanner_baud_mode"] = scannerUartPolicy.manual ? "MANUAL_FIXED" : "AUTO";
   hardware["scanner_baud_confirmed"] = scannerUartPolicy.confirmed;
+  hardware["scanner_baud_proven"] = scannerUartPolicy.proven;
   hardware["scanner_uart_error_events"] = scannerUartPolicy.errorEvents;
   hardware["scanner_uart_line_error_events"] = scannerUartPolicy.lineEvents;
   hardware["scanner_uart_overflow_events"] = scannerUartPolicy.overflowEvents;

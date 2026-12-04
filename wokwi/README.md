@@ -19,9 +19,9 @@ Statuses:
 - **SKIP**: not applicable, or not simulatable; the reason is given.
 - **BLOCKED**: could not run, because of no token, the quota guard, a stale image, or a missing opt-in.
 
-## Baseline that is simulated
+## Baseline for the next virtual image
 
-- **Source:** `main` @ `4c86ea6` (FW 5.6.17, merge of #64).
+- **Source:** current `main` @ `e972e51` (FW 5.6.17, includes PR #71 dual-baud scanner fix). The image must be rebuilt from this revision before any SIM run; no simulation pass is claimed.
 - **Profile:** the VERIFIED `es3c28p-n16r8-m910-gm65uart1` profile.
 - **FQBN:** `esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=default_8MB,PSRAM=opi,CDCOnBoot=cdc`.
 - **Toolchain:** the locked one (`toolchain/arduino-toolchain.lock.json`, core 3.3.11).
