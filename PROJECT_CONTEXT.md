@@ -4,7 +4,7 @@
 
 - Current main after PR #71 is `e972e51f72deceb4e077b57451631c5829406caa`.
 - PR #52 follow-ups (DNS admission for background jobs, running heap floor, known-length PSRAM catalog body) are not present on main. The PR remains draft pending post-#51 DEV acceptance; this task did not establish that acceptance or any hardware effect. Its code and tests are retained for review.
-- Reconciled the #52 CI Python test list against current main, preserving PR #71/main tests and adding `tools/test_catalog_followups_contract.py`. The PR-specific `PROJECT_CONTEXT.md` device claims were discarded in favor of current main's handoff; no device status, credential, or acceptance claim was added here.
+- Reconciled the #52 CI lists against current main, preserving PR #71/main tests and restoring the bounded-DNS concurrency C++ tests (plain + TSan) plus `tools/test_catalog_followups_contract.py`. The PR-specific `PROJECT_CONTEXT.md` device claims were discarded in favor of current main's handoff; no device status, credential, or acceptance claim was added here.
 - The offline-sync stack regression from local commit `c5d35de5f37ed200603a8a75215726c2f233303d` remains a local regression commit/worktree and is not part of main. No deployment, device access, credential access, or production data change occurred in this code task.
 
 

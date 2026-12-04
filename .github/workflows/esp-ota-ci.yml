@@ -84,6 +84,10 @@ jobs:
           /tmp/test_catalog_job
           g++ -std=c++17 -pthread -fsanitize=thread -g -O1 -I esp tests/host/test_catalog_job.cpp -o /tmp/test_catalog_job_tsan
           /tmp/test_catalog_job_tsan
+          g++ -std=c++17 -pthread -Wall -Wextra -Werror -I esp tests/host/test_bounded_dns_concurrency.cpp -o /tmp/test_bounded_dns_concurrency
+          /tmp/test_bounded_dns_concurrency
+          g++ -std=c++17 -pthread -fsanitize=thread -g -O1 -I esp tests/host/test_bounded_dns_concurrency.cpp -o /tmp/test_bounded_dns_concurrency_tsan
+          /tmp/test_bounded_dns_concurrency_tsan
       - name: Python tools tests (OTA phase1, offline queue, release verifier)
         run: |
           python3 -m pip install pytest==9.2.0
