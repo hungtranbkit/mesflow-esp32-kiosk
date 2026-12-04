@@ -53,7 +53,8 @@ def test_recovery_is_error_gated_and_manual_baud_is_pinned():
     assert "scannerUartPolicy.poll(" in recover
     assert "evidence=REPEATED_ERRORS" in recover
     policy = (ROOT / "esp/mesflow_scanner_uart_policy.h").read_text()
-    assert re.search(r"!manual\s*&&\s*lineStreak_\s*>=\s*2", policy)
+    assert re.search(r"!manual\s*&&\s*!proven\s*&&\s*lineStreak_\s*>=\s*2", policy)
+    assert "return current == 115200 ? 9600 : 115200;" in policy  # two field speeds only
 
 
 def test_frame_dispatch_never_touches_the_receiver():

@@ -18,8 +18,12 @@ the cause of the M910 scanner symptom. Dell owns device/pilot acceptance.
   10 seconds are required. A single error, silence, or malformed QR alone
   never changes baud. An unobserved interval may merge bursts conservatively.
 - Two line-error observations (frame/parity/break) permit AUTO mode to try
-  the next baud. Overflow/buffer-full evidence permits only a restart at the
-  same baud. These are recovery hypotheses, not diagnoses of baud mismatch.
+  the other field GM65 speed: AUTO alternates only between 115200 and 9600
+  (one step either way); 57600/38400/19200 etc. are reachable only through an
+  explicit `scanner-baud <n>`. A baud proven by a valid MESFlow frame since
+  boot/reconfiguration is never rotated away: further errors only restart the
+  receiver at that baud (health `scanner_baud_proven`). Overflow/buffer-full
+  evidence permits only a restart at the same baud. These are recovery hypotheses, not diagnoses of baud mismatch.
   Recovery is limited to one reattach per five seconds, requires fresh evidence
   after every action, and discards at most 1,024 queued bytes after reattach.
 - Recovery runs only in the loop, after frame handling and with no queued or
@@ -89,3 +93,12 @@ identity are unchanged. Reproduce post-error/cancel retries and slow-lookup
 duplicate bursts, then prove no duplicate business events before changing that
 policy. This PR does not replay a discarded scan or change UI lifecycle; those
 changes belong to the MacBook UI lane.
+
+## Field incident 2026-12-04 (old build g5a342f1588, single-slot board)
+
+The build predated this policy (37abe0d / PR #40). Its content-based
+auto-detect read a 115200 badge frame at the saved 9600 as one garbage byte,
+dropped it with no LCD feedback and silently moved to 57600 (each further scan
+would rotate again). Fixed in the field with `scanner-baud 115200`; guarded by
+`tools/test_scanner_no_silent_baud_cycle.py` and the two-speed/proven cases in
+`tests/host/test_scanner_uart_policy.cpp`.

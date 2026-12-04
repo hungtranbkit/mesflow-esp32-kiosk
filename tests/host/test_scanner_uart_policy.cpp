@@ -129,5 +129,41 @@ int main() {
   assert(saturated.lastAt == 7);
   assert(nextBaud(115200) == 9600 && nextBaud(19200) == 115200);
   assert(nextBaud(1200) == 115200);
+
+  // AUTO alternates only between the two field GM65 speeds (one step each way).
+  assert(nextBaud(9600) == 115200 && nextBaud(57600) == 115200 && nextBaud(38400) == 115200);
+
+  // Field incident 2026-12-04: module at 115200, NVS saved 9600 (unproven this
+  // boot). Two corroborated line-error scans recover in ONE step to 115200.
+  p = Policy{};
+  p.configure(false, true);
+  assert(burst(p, 100) == Action::NONE);
+  assert(burst(p, 1000) == Action::NEXT_BAUD);
+  assert(nextBaud(9600) == 115200 && !p.confirmed && !p.proven);
+  p.validFrame();   // first MESFlow frame at 115200: proven + persisted by the caller
+  assert(p.confirmed && p.proven);
+
+  // Mirror case: module at factory 9600, saved 115200 -> one step to 9600.
+  p = Policy{};
+  p.configure(false, true);
+  assert(burst(p, 100) == Action::NONE);
+  assert(burst(p, 1000) == Action::NEXT_BAUD);
+  assert(nextBaud(115200) == 9600);
+
+  // A baud proven by a valid frame this boot is never rotated away; repeated
+  // errors only restart the receiver at the same baud (both speeds).
+  for (int speed = 0; speed != 2; ++speed) {
+    p = Policy{};
+    p.configure(false, true);
+    p.validFrame();
+    assert(burst(p, 100) == Action::NONE);
+    assert(burst(p, 1000) == Action::RESTART_SAME_BAUD);
+    assert(p.proven && p.confirmed);
+    assert(burst(p, 7000) == Action::NONE);
+    assert(burst(p, 8000) == Action::RESTART_SAME_BAUD);
+  }
+  // Re-configuration (boot, console command) clears the proof, not the save.
+  p.configure(false, true);
+  assert(!p.proven && p.confirmed);
   std::puts("scanner UART behavioral policy: PASS");
 }
