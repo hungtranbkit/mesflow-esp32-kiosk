@@ -16,6 +16,10 @@
   - The image built from `4c86ea6`: app `64552c1c…`.
   - STATIC 4/4, HOST 8/8 and MOCK 2/2 PASS.
   - All 12 non-opt-in SIM scenarios are **BLOCKED: no `WOKWI_CLI_TOKEN` on Dell**. No simulation has ever run, so the `startMs` timings are uncalibrated.
+- **2026-12-04 re-verification:** the image still matches `main` (`4c86ea6`). Still no token, so SIM is unchanged (13 BLOCKED, 7 SKIP).
+  - **Fix:** custom chips are now built lazily, after every guard (quota included), right before the first real simulation. Before, a token alone triggered `chip compile` (a network WASI-SDK download) even when the quota guard then blocked everything, and a failed build crashed the runner before `results.json` was written.
+  - **Tests:** a failed build is now a recorded BLOCKED. Two new tests in `tools/test_wokwi_qa.py` (10 total) use a fake `wokwi-cli`, so they never contact Wokwi.
+  - **Integrations:** QA Center and ProjectFlow were verified end to end in isolated state dirs.
 - **Next:** the admin creates a token at https://wokwi.com/dashboard/ci and stores it in a 0600 env file (README steps). Then run `--only S01`, calibrate the timings from `serial.log`, and run the rest within the quota (50 sim-min/30 d free).
 - **Integrations (separate draft PRs):** mesflow-qa-center `esp-virtual` suite; projectflow-workspace-manager local-CI gate `wokwi-virtual-qa-offline`.
 

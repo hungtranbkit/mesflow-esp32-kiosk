@@ -326,12 +326,26 @@ def main() -> int:
 
     selected = [s for s in cat["scenarios"] if not args.only or any(s["id"].startswith(o) for o in args.only)]
     token = bool(os.environ.get("WOKWI_CLI_TOKEN"))
-    if not args.no_sim and cli and token:
-        for c in CHIPS:  # chips are built here (WASI SDK auto-download), never committed
-            wasm = WOKWI / "chips" / f"{c}.chip.wasm"
-            src = WOKWI / "chips" / f"{c}.chip.c"
-            if not wasm.exists() or wasm.stat().st_mtime < src.stat().st_mtime:
-                subprocess.run([cli, "chip", "compile", str(src), "-o", str(wasm)], check=True, capture_output=True)
+    chip_error: list[str] = []  # [] = not built yet, [""] = built, [msg] = build failed
+
+    def ensure_chips() -> str:
+        # Built lazily, right before the first simulation that passed every guard
+        # (quota included), so a fully BLOCKED run never touches the network
+        # (WASI SDK auto-download), and a failed build is recorded, not a crash.
+        if not chip_error:
+            try:
+                for c in CHIPS:  # never committed (gitignored)
+                    wasm = WOKWI / "chips" / f"{c}.chip.wasm"
+                    src = WOKWI / "chips" / f"{c}.chip.c"
+                    if not wasm.exists() or wasm.stat().st_mtime < src.stat().st_mtime:
+                        subprocess.run([cli, "chip", "compile", str(src), "-o", str(wasm)], check=True,
+                                       capture_output=True, text=True, timeout=600)
+                chip_error.append("")
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+                tail = (getattr(exc, "stderr", None) or getattr(exc, "output", None) or str(exc) or "")
+                chip_error.append(f"custom chip compile failed: {str(tail).strip()[-300:]}")
+        return chip_error[0]
+
     for sc in selected:
         sid = sc["id"]
         if args.no_sim:
@@ -346,6 +360,8 @@ def main() -> int:
             run.add(sid, "SIM", "BLOCKED", "simulator image missing or stale (ST04)")
         elif ledger_used_minutes(ledger_load()) + sc["timeout_ms"] / 60000.0 > args.monthly_minutes:
             run.add(sid, "SIM", "BLOCKED", f"quota guard: {ledger_used_minutes(ledger_load()):.1f} sim-min used in 30 d, cap {args.monthly_minutes}")
+        elif ensure_chips():
+            run.add(sid, "SIM", "BLOCKED", chip_error[0])
         else:
             sim_scenario(run, sc, cat, man, cli, args)
     for n in cat["not_simulated"]:

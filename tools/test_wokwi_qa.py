@@ -88,5 +88,57 @@ class EvaluatorTests(unittest.TestCase):
             self.assertNotEqual(p.returncode, 1, p.stdout)
 
 
+class SimGuardOrderTests(unittest.TestCase):
+    """With a token present, nothing may reach Wokwi (chip build or simulation)
+    unless every guard passed, and a failed chip build is recorded, not a crash.
+    Uses a fake wokwi-cli that only logs its argv: never contacts Wokwi."""
+
+    def _run(self, tmp: Path, *argv: str, chips=None) -> tuple[int, dict, list[str]]:
+        calls = tmp / "calls.log"
+        fake = tmp / "bin" / "wokwi-cli"
+        fake.parent.mkdir()
+        fake.write_text("#!/bin/sh\n"
+                        f"echo \"$*\" >> '{calls}'\n"
+                        "case \"$1\" in --short-version) echo 0.0.0-fake;; lint) exit 0;;"
+                        " chip) echo 'fake compile error' >&2; exit 3;; *) exit 99;; esac\n")
+        fake.chmod(0o755)
+        saved = (qa.LEDGER, qa.CHIPS, qa.static_checks, sys.argv, dict(os.environ))
+        try:
+            qa.LEDGER = tmp / "ledger.json"
+            if chips is not None:
+                qa.CHIPS = chips
+            qa.static_checks = lambda run, cat, cli, no_sim=False: dict.fromkeys(("source_commit", "app_sha256", "elf_sha256", "build_id", "profile_id"), "fake")
+            os.environ["PATH"] = f"{fake.parent}{os.pathsep}{os.environ['PATH']}"
+            os.environ["WOKWI_CLI_TOKEN"] = "wok_fake_not_a_real_token_for_tests_only000"
+            sys.argv = ["run-wokwi-qa.py", "--no-host", "--out", str(tmp / "out"), *argv]
+            rc = qa.main()
+        finally:
+            qa.LEDGER, qa.CHIPS, qa.static_checks, sys.argv = saved[:4]
+            os.environ.clear()
+            os.environ.update(saved[4])
+        report = json.loads((tmp / "out" / "results.json").read_text())
+        return rc, report, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_quota_guard_blocks_before_any_wokwi_contact(self):
+        with tempfile.TemporaryDirectory() as t:
+            rc, report, calls = self._run(Path(t), "--only", "S01", "S07", "--monthly-minutes", "0")
+            sims = {r["id"][:3]: r for r in report["results"] if r["kind"] == "SIM" and r["id"][:3] in ("S01", "S07")}
+            self.assertEqual(set(sims), {"S01", "S07"})
+            self.assertTrue(all(r["status"] == "BLOCKED" and "quota guard" in r["detail"] for r in sims.values()), sims)
+            self.assertEqual([c for c in calls if not c.startswith("--short-version")], [], calls)
+            self.assertEqual(rc, 2)
+            self.assertNotIn("wok_fake", (Path(t) / "out" / "results.json").read_text())
+
+    def test_failed_chip_build_is_blocked_with_evidence_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as t:
+            rc, report, calls = self._run(Path(t), "--only", "S01", "S02", chips=("test-only-missing-chip",))
+            sims = [r for r in report["results"] if r["id"][:3] in ("S01", "S02")]
+            self.assertTrue(sims and all(r["status"] == "BLOCKED" and "chip compile failed" in r["detail"] for r in sims), sims)
+            self.assertEqual(sum(c.startswith("chip compile") for c in calls), 1, calls)  # built once, not per scenario
+            self.assertFalse(any(c.startswith(str(Path(t))) for c in calls), calls)  # no simulation started
+            self.assertEqual(rc, 2)
+            self.assertFalse((Path(t) / "ledger.json").exists())  # nothing simulated, nothing charged
+
+
 if __name__ == "__main__":
     unittest.main()
