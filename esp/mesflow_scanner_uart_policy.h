@@ -38,22 +38,25 @@ struct Conditions {
   }
 };
 
+// AUTO recovery only alternates between the two speeds GM65 modules ship with
+// in the field (factory 9600, MESFlow-configured 115200). Any other speed is an
+// explicit operator choice (`scanner-baud <n>` = MANUAL_FIXED), never a guess.
 inline uint32_t nextBaud(uint32_t current) {
-  constexpr uint32_t candidates[] = {115200, 9600, 57600, 38400, 19200};
-  for (unsigned i = 0; i < 5; ++i)
-    if (candidates[i] == current) return candidates[(i + 1) % 5];
-  return candidates[0];
+  return current == 115200 ? 9600 : 115200;
 }
 
 // Main-loop owned. Two separate quiet-delimited UART error observations within
 // 10 seconds corroborate recovery, not its cause. Silence/garbage alone never
 // authorizes a baud change. One action per 5 seconds, always after input drains.
+// A baud proven by a valid MESFlow frame during this boot is never rotated away:
+// later errors only restart the receiver at that baud (noise, not a wrong speed).
 struct Policy {
   static constexpr uint32_t quietMs = 300;
   static constexpr uint32_t evidenceMs = 10000;
   static constexpr uint32_t cooldownMs = 5000;
   bool manual = false;
-  bool confirmed = false;
+  bool confirmed = false;   // saved in NVS or proven; persistence state
+  bool proven = false;      // a valid frame was read at this baud since boot/reattach
   uint32_t errorEvents = 0, lineEvents = 0, overflowEvents = 0;
   uint32_t zeroByteErrorEvents = 0, observations = 0, recoveries = 0;
   uint8_t streak = 0;
@@ -61,6 +64,7 @@ struct Policy {
   void configure(bool fixedManual, bool savedBaud) {
     manual = fixedManual;
     confirmed = savedBaud;
+    proven = false;
     clearEvidence();
   }
   void clearEvidence() {
@@ -70,6 +74,7 @@ struct Policy {
   }
   void validFrame() {
     confirmed = true;
+    proven = true;
     clearEvidence();
   }
   void observe(const ErrorBatch& batch, bool bytesPresent, const Conditions& in) {
@@ -103,7 +108,7 @@ struct Policy {
     }
     if (streak < 2 || (recovered_ && uint32_t(now - lastRecoveryAt_) < cooldownMs))
       return Action::NONE;
-    const Action action = !manual && lineStreak_ >= 2
+    const Action action = !manual && !proven && lineStreak_ >= 2
         ? Action::NEXT_BAUD : Action::RESTART_SAME_BAUD;
     if (action == Action::NEXT_BAUD) confirmed = false;
     clearEvidence();
