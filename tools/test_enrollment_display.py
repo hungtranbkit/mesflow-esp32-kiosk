@@ -54,6 +54,8 @@ bool enrollmentPending = true, suppressNetworkUiErrors = false;
 char enrollmentCode[7] = "74C150";
 bool credentialSaveOk = true, credentialSaved = false, posted = true;
 bool maintenanceMode = false, setupPortalActive = false;
+bool serverSwitchFailClosed = false;  // #60
+static bool hasServerConfig() { return true; }  // #63 review: bind gate
 bool keypadCalibrationRequested = false, keypadCalibrationInProgress = false;
 bool keypadTestActive = false, otaInstallInProgress = false, otaCheckTaskRunning = false;
 bool recoveryMenuActive = false, pendingTransaction = false;

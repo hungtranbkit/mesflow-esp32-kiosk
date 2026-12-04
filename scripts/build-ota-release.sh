@@ -26,6 +26,8 @@ die(){ echo "ERROR: $*" >&2; exit 1; }
 cleanup(){ rm -f "$PROFILE_HEADER"; [[ "${CA_GENERATED:-0}" == 1 ]] && rm -f "$CA_HEADER"; return 0; }
 trap cleanup EXIT
 command -v arduino-cli >/dev/null || die "ARDUINO_CLI_NOT_FOUND (source esp-kiosk-tools/env.sh or run scripts/setup-arduino.sh)"
+source "$ROOT/scripts/toolchain-env.sh"
+mf_toolchain_enter "$ROOT" || die "TOOLCHAIN_MISMATCH: run python3 tools/arduino_toolchain.py install"
 [[ -z "$(git status --porcelain -- esp profiles scripts)" || "${MESFLOW_ALLOW_DIRTY:-0}" == 1 ]] || die "DIRTY_TREE: commit esp/ profiles/ scripts/ first (release identity = commit)"
 version="$(sed -n 's/^#define FW_VERSION "\([^"]*\)".*/\1/p' "$SKETCH/mesflow_app.cpp" | head -1)"
 fwbuild="$(sed -n 's/^#define FW_BUILD "\([^"]*\)".*/\1/p' "$SKETCH/mesflow_app.cpp" | head -1)"
@@ -53,6 +55,9 @@ else
   echo "CA: built-in trust root (esp/mesflow_gts_root_r4.h); set MESFLOW_OTA_CA_FILE to override"
 fi
 rm -rf "$OUT/stage" && mkdir -p "$OUT/stage" "$OUT/logs"
+PREFIX_MAP="-ffile-prefix-map=$ROOT=/mesflow-esp-kiosk -ffile-prefix-map=$ARDUINO_DIRECTORIES_USER=/arduino-user -ffile-prefix-map=${ARDUINO_DIRECTORIES_DATA:-$HOME/.arduino15}=/arduino15"
+# Toolchain receipt next to (not inside) the package: lock hash + versions.
+python3 "$ROOT/tools/arduino_toolchain.py" record --out "$OUT/toolchain.json" >/dev/null
 profiles=()
 for pf in "$ROOT"/profiles/*.json; do
   status="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("status",""))' "$pf")"
@@ -81,7 +86,16 @@ for pf in "${profiles[@]}"; do
   # Keep the core's normal loopTask stack size. Large JSON URL/body scratch is
   # bounded internal-heap storage in the HTTP transport, not a larger task
   # stack that could hide call-chain overflow.
-  arduino-cli compile --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" "$SKETCH" 2>&1 | tee "$log"
+  # --clean: never reuse a cached core.a compiled under another toolchain/epoch.
+  # Path-independent output: the checkout, the locked sketchbook and the core
+  # data dir are remapped in __FILE__ strings and debug info, so Dell, CI and
+  # any worktree produce the same bytes for the same commit + lock.
+  arduino-cli compile --clean --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" \
+    --build-property "compiler.c.extra_flags=$PREFIX_MAP" \
+    --build-property "compiler.cpp.extra_flags=$PREFIX_MAP" \
+    --build-property "compiler.S.extra_flags=$PREFIX_MAP" \
+    "$SKETCH" 2>&1 | tee "$log"
+  python3 "$ROOT/tools/arduino_toolchain.py" check-build --build-path "$bdir/work" | tee -a "$log"
   python3 - "$pf" "$bdir" "$log" "$OUT/stage/$pid" "$version" "$build_id" "$commit" "$MODE" <<'PY'
 import hashlib, json, re, struct, sys
 from pathlib import Path
@@ -144,14 +158,19 @@ if [[ "$MODE" == serial ]]; then
 fi
 pkg="$OUT/esp-kiosk-${version}+${build_id}.ota.zip"
 python3 - "$OUT/stage" "$pkg" "$version" "$build_id" "$commit" <<'PY'
-import json, sys, zipfile
+import json, os, sys, time, zipfile
 from pathlib import Path
 stage, pkg, version, build, commit = sys.argv[1:]
 arts = [{"profile_id": d.name, "path": f"{d.name}/app.bin", "manifest": f"{d.name}/manifest.json"} for d in sorted(Path(stage).iterdir())]
+# Deterministic package: fixed entry time (commit time), order and permissions.
+stamp = time.gmtime(max(int(os.environ["SOURCE_DATE_EPOCH"]), 315532800))[:6]
+def put(z, name, data):
+    info = zipfile.ZipInfo(name, date_time=stamp); info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o644 << 16; z.writestr(info, data)
 with zipfile.ZipFile(pkg, "w", zipfile.ZIP_DEFLATED) as z:
-    z.writestr("release.json", json.dumps({"schema": "mesflow-esp-ota-release/2", "version": version, "build_id": build, "commit": commit, "artifacts": arts}, indent=2))
+    put(z, "release.json", json.dumps({"schema": "mesflow-esp-ota-release/2", "version": version, "build_id": build, "commit": commit, "artifacts": arts}, indent=2))
     for a in arts:
-        z.write(Path(stage) / a["path"], a["path"]); z.write(Path(stage) / a["manifest"], a["manifest"])
+        put(z, a["path"], (Path(stage) / a["path"]).read_bytes()); put(z, a["manifest"], (Path(stage) / a["manifest"]).read_bytes())
 print("RELEASE", pkg)
 PY
 sha256sum "$pkg"

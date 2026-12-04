@@ -1,48 +1,26 @@
 # ESP Kiosk project context
 
-## Latest handoff (2026-12-03 09:40 ICT, M910 kiosk moved to PRODUCTION by owner direction)
+## Latest handoff (2026-12-04, code-only PR reconciliation)
 
-- **Device state:** :39:6C now runs against `https://mesflow.net:443` (server_role PRODUCTION_TEST), station LASER-01, firmware unchanged (5.6.17 / `g6724e1e357`), with the OTA agent cleared.
-  - The switch used `/maintenance/api-url`. The firmware restored the device's own stashed production credential (`RESTORE_FROM_SPARE`); the DEV credential is in the NVS spare slot.
-  - `https://mesflow.net` without `:443` is REFUSED (spare slot occupied), because URLs are compared literally.
-  - Rollback: `task-artifacts/esp-catalog-wdt-20261202/prod_switch_rollback.sh`.
-- **Soak and deploy:** the DEV 24 h soak on g6724e1e357 was INTERRUPTED at 11.57 h (not a PASS). The post-#51 DEV OTA is suspended until the device is back on DEV.
-- **Production test rules:**
-  - Employee badge, then `*` immediately.
-  - Never scan an operation after a badge: it auto-STARTs.
-  - An operation scanned from READY is rejected locally and sends no request.
-  - On an error screen press a key; a timeout sends a CRITICAL STUCK_STATE event.
-- **Known issue:** #57, a false 500 from `saveDeviceConfig()` when the Wi-Fi slots are empty.
-- **Kit observation:** on production, N3 (damaged GH C TAY) resolves to op 3730.
+- Current main after PR #71 is `e972e51f72deceb4e077b57451631c5829406caa`.
+- PR #52 follow-ups (DNS admission for background jobs, running heap floor, known-length PSRAM catalog body) are not present on main. The PR remains draft pending post-#51 DEV acceptance; this task did not establish that acceptance or any hardware effect. Its code and tests are retained for review.
+- Reconciled the #52 CI Python test list against current main, preserving PR #71/main tests and adding `tools/test_catalog_followups_contract.py`. The PR-specific `PROJECT_CONTEXT.md` device claims were discarded in favor of current main's handoff; no device status, credential, or acceptance claim was added here.
+- The offline-sync stack regression from local commit `c5d35de5f37ed200603a8a75215726c2f233303d` remains a local regression commit/worktree and is not part of main. No deployment, device access, credential access, or production data change occurred in this code task.
 
-## Latest handoff (2026-12-03 06:45 ICT, #50 background catalog refresh, hardware/device lane)
 
-- **Merged PR #51 (`fd1ca05`):** the catalog refresh runs on its own task (`mesflow-catalog`, 24 KiB, core 0, prio 1).
-  - Single owner `mfcatjob::Owner` (`esp/mesflow_catalog_job.h`): CAS IDLE→RUNNING→READY/FAILED→IDLE with acquire/release ordering.
-  - `runCatalogJob()` touches only its input snapshot, its output, and `*.staged` files.
-  - loopTask applies a result in `serviceCatalogJob()` only at an idle point (`applyAllowed`): rename staged over live, swap pointers. On failure or expiry the stale cache is kept.
-  - The OTA safe point waits for the job (`WAIT_CATALOG`).
-  - The sync path (with WDT feeding) remains only for boards without PSRAM.
-  - Host tests: `tests/host/test_catalog_job.cpp` and `tools/test_catalog_background_job.py` (11 fault scenarios, plain and TSan).
-- **Built, not installed:** `20261128.0007.gfd1ca0575b`, normal build (scanner A/B diagnostic 0).
-  - Zip `a143cf95…1ca2`, app `31b2dc6a…eb2a`, size 1,519,488. RELEASE_VERIFY PASS.
-  - Staged in `task-artifacts/esp-catalog-wdt-20261202/` with the rollback chain verified (`KNOWN_GOOD.md`).
-  - CI host-test steps run locally at `fd1ca05`: 182 passed.
-- **Device:** `:39:6C` is still on `g6724e1e357` in its 24 h soak (boot 68, from 2026-12-02 21:27:41 to about 2026-12-03 21:28 ICT). At 06:33 it was clean: 0 non-SW resets, uptime monotonic, heap_min 79,156, 0 unreachable. Do not flash, reboot, force a refresh or OTA during the soak.
-- **Open PR #52 (`agent/claude/catalog-followups-20261203`, head `48a9096`, not deployed):**
-  - DNS admission: off-loop tasks wait ≤2.5 s for the resolver; loopTask stays at wait 0.
-  - Running heap floor (≥32 KB free, ≥16 KB block) after TLS, per copy chunk and after the parse; aborts with `fail-low-memory`.
-  - Known-length body downloaded to PSRAM, with no 325 KB LittleFS temp write.
-  - New health fields `catalog_job_loop_gap_max_ms` and `main_loop_gap_recent_max_ms`. The since-boot `main_loop_gap_max_ms` includes startup, about 4.8 s.
-  - New tests: `tests/host/test_bounded_dns_concurrency.cpp` (real threads, TSan) and `tools/test_catalog_followups_contract.py`, plus DNS mutations.
-  - Local exact-head result: 190 passed, build `g48a9096a39` RELEASE_VERIFY PASS.
-  - Merge only after the gfd1ca0575b DEV acceptance, so each build gets its own hardware evidence.
-- **Post-soak runner:** `task-artifacts/esp-catalog-wdt-20261202/acceptance_post51.py`, with subcommands `gates`, `deploy --go`, `measure`, `reboots --go`, `c3` and `rollback --go`.
-  - Gates: 24 h clean soak log, live uptime ≥86400 on boot 68, identity, idle, SHAs, USB free.
-  - Rollback to g6724e1e357 is automatic on a hard post-check failure.
-  - Records metadata only, never previews.
-  - Dry run on 2026-12-03 06:33: gates correctly FAIL (soak 9.08 h), and `deploy --go` refused before any OTA.
-- **Not proven on hardware:** the loop gap ≤100 ms during a refresh, scan-to-screen ≤500 ms (needs the owner, `c3`), and the effect of #52. Any build with #51 needs its own 24 h soak and owner acceptance before it becomes the baseline.
+## Latest handoff (2026-12-03, locked firmware toolchain #54/#55 — hardware/device lane)
+
+- **Toolchain lock:** `toolchain/arduino-toolchain.lock.json` + `tools/arduino_toolchain.py` + `scripts/toolchain-env.sh`. See `docs/TOOLCHAIN.md`.
+  - One locked toolchain for Dell and CI: arduino-cli 1.5.1, esp32 3.3.11, ArduinoJson 7.4.3, GFX 1.12.6, ILI9341 1.6.3, BusIO 1.17.4, GFX for Arduino 1.7.0.
+  - This is the set the soaked DEV binaries used; the index zips were verified identical to Dell `~/Arduino/libraries`, which stays untouched.
+  - Builds use an isolated sketchbook keyed by the lock hash.
+  - `verify` and `check-build` fail with TOOLCHAIN_MISMATCH on any version/content/library-path deviation.
+  - CI (`esp-ota-ci.yml`) installs from the same lock, and every compiling script enters the lock.
+- **Reproducible builds:** `SOURCE_DATE_EPOCH` (commit time), `--clean`, `-ffile-prefix-map` and deterministic zips.
+  - Same commit gives an identical app, OTA zip and legacy zip across rebuilds and checkout paths (measured).
+  - Deploy gates still pin the exact app SHA-256.
+- **Open follow-ups (ArduinoJson v7):** no fixed document capacity; dead `doc.capacity()==0` guard; #52 `kCatalogPsramReserveBytes` must be re-derived. Whether to stay on v6 or v7 is the owner's choice (#54/#55).
+- **Unchanged:** the DEV step still deploys the staged Dell binary `31b2dc6a` (built before the lock, same libraries). The deploy has not been authorized yet.
 
 ## Latest handoff (2026-12-02 20:30 ICT, catalog TASK-WDT fix, release owner workspace-5d)
 _Text supplied by the hardware/device-release lane (workspace-5d) and added here by the Release & QA lane to avoid a conflicting edit._

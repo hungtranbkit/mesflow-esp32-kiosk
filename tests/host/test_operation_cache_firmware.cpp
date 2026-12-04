@@ -44,6 +44,7 @@ CachedOperation operationCache[4]; uint16_t operationCacheCount=0, operationCach
 OfflineSession offlineSessions[6]; uint16_t offlineSessionCount=0, offlineSessionCapacity=6;
 char offlineAckScratch[6][64]; uint16_t offlineAckCapacity=6;
 bool fsReady=true, offlineBuffersReady=true, offlineMode=false;
+bool dataOriginQuarantined=false;  // #60 origin gate (not quarantined here)
 uint32_t bootId=42, sequence=0;
 char STATION_CODE[32]="CUT";
 const char* DEVICE_ID="TEST";

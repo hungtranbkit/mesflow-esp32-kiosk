@@ -53,6 +53,7 @@ struct InternalBuffer {
 };
 }
 struct { bool bound=true, online=true; int lastHttpStatus=200; char kioskToken[32]="test-token"; } rt;
+bool serverSwitchFailClosed=false;  // #60: no token while a server switch is unfinished
 using ServerLinkState = mflink::ServerLinkState;
 ServerLinkState serverLinkState = ServerLinkState::AVAILABLE;
 uint8_t serverSuccessStreak=2, serverFailureStreak=0, heartbeatFailCount=0;
@@ -180,6 +181,12 @@ int main() {
   assert(requestedUrl=="https://agent.example/api/esp-ota/event");
   assert(headers["X-Station-ID"]==STATION_CODE && headers["X-Device-ID"]==DEVICE_ID);
   assert(headers["X-Device-UUID"]==DEVICE_UUID && headers["X-Kiosk-Token"]==rt.kioskToken);
+  {  // #60: while a server switch is unfinished the token never leaves the kiosk
+    HTTPClient h; headers.clear(); serverSwitchFailClosed=true; addAuthHeaders(h);
+    assert(!headers.count("X-Kiosk-Token") && headers["X-Device-ID"]==DEVICE_ID);
+    headers.clear(); serverSwitchFailClosed=false; addAuthHeaders(h);
+    assert(headers["X-Kiosk-Token"]==rt.kioskToken);
+  }
   assert(std::get<std::string>(capturedRequest.values["build_id"])==FW_BUILD_ID);
   assert(std::get<std::string>(capturedRequest.values["hardware_profile"])==HW_PROFILE);
   assert(std::get<std::string>(capturedRequest.values["claim_id"])==otaClaimId);

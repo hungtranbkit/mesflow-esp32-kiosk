@@ -2,6 +2,7 @@
 // Build+run: g++ -std=c++17 -Wall -Wextra -I esp tests/host/test_ota_policy.cpp -o /tmp/t && /tmp/t
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include "mesflow_ota_policy.h"
 
@@ -30,15 +31,33 @@ static void origins() {
 }
 
 static void agentBase() {
-  CHECK(std::string(effectiveAgentBase("", AgentSource::NONE, "http://mesflow.net")) == "");
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "http://mesflow.net")) == LEGACY_DEFAULT_AGENT);
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://app.mesflow.net")) == LEGACY_DEFAULT_AGENT);
+  CHECK(std::string(effectiveAgentBase("", AgentSource::NONE, "http://mesflow.net", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "http://mesflow.net", nullptr)) == LEGACY_DEFAULT_AGENT);
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://app.mesflow.net", nullptr)) == LEGACY_DEFAULT_AGENT);
   // another customer's kiosk carrying the old compiled default never polls it
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://mes.customer.example")) == "");
-  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://notmesflow.net")) == "");
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://mes.customer.example", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase(LEGACY_DEFAULT_AGENT, AgentSource::LEGACY, "https://notmesflow.net", nullptr)) == "");
   // advertised by the kiosk's own MESFlow over its authenticated channel
-  CHECK(std::string(effectiveAgentBase("https://ota.customer.example/agent", AgentSource::MESFLOW, "https://mes.customer.example")) == "https://ota.customer.example/agent");
-  CHECK(std::string(effectiveAgentBase("http://ota.customer.example/agent", AgentSource::MANUAL, "x")) == "");
+  CHECK(std::string(effectiveAgentBase("https://ota.customer.example/agent", AgentSource::MESFLOW, "https://mes.customer.example", "https://mes.customer.example")) == "https://ota.customer.example/agent");
+  CHECK(std::string(effectiveAgentBase("http://ota.customer.example/agent", AgentSource::MANUAL, "x", nullptr)) == "");
+}
+
+static void advertisedAgent() {
+  const char* agent = "https://ota.customer.example/agent";
+  CHECK(mayAdoptAdvertisedAgent("https://mes.customer.example", agent, 192));
+  CHECK(mayAdoptAdvertisedAgent("https://mesflow.net:443", agent, 192));
+  // plain-HTTP heartbeat: anyone on the path could have written this field
+  CHECK(!mayAdoptAdvertisedAgent("http://mesflow.net", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent("http://192.168.1.10:8000", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent("HTTP://mes.customer.example", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent("", agent, 192));
+  CHECK(!mayAdoptAdvertisedAgent(nullptr, agent, 192));
+  // the advertised value itself must be HTTPS and fit the buffer
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", "http://ota.customer.example/agent", 192));
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", "", 192));
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", nullptr, 192));
+  CHECK(!mayAdoptAdvertisedAgent("https://mes.customer.example", agent, strlen(agent)));
+  CHECK(mayAdoptAdvertisedAgent("https://mes.customer.example", agent, strlen(agent) + 1));
 }
 
 static void image() {
@@ -85,8 +104,37 @@ static void safePoint() {
   CHECK(std::string(safePointReason(SafePoint::BLOCKED_TRANSACTION)) == "BLOCKED_TRANSACTION");
 }
 
+// 2026-12-03 incident: server switched DEV -> production while the request
+// carried the DEV Agent; the production token was then sent to the DEV Agent.
+static void manualAgentPairing() {
+  CHECK(manualAgentAllowedForServer("", "https://mesflow.net:443"));
+  CHECK(manualAgentAllowedForServer(nullptr, "https://mesflow.net"));
+  CHECK(manualAgentAllowedForServer("https://dev.mesflow.net/agent", "https://dev.mesflow.net"));
+  CHECK(manualAgentAllowedForServer("https://Dev.Mesflow.net:443/agent", "https://dev.mesflow.net"));
+  CHECK(manualAgentAllowedForServer("https://mesflow.net/agent", "https://mesflow.net:443"));
+  CHECK(!manualAgentAllowedForServer("https://dev.mesflow.net/agent", "https://mesflow.net:443"));  // the incident
+  CHECK(!manualAgentAllowedForServer("https://mesflow.net/agent", "https://dev.mesflow.net"));      // the reverse
+  CHECK(!manualAgentAllowedForServer("https://deploy.mesflow.net/agent", "https://mesflow.net"));   // other host: advertise it
+  CHECK(!manualAgentAllowedForServer("http://dev.mesflow.net/agent", "http://dev.mesflow.net"));    // token over plain HTTP
+  CHECK(!manualAgentAllowedForServer("https://evil@dev.mesflow.net/agent", "https://dev.mesflow.net"));
+  CHECK(!manualAgentAllowedForServer("https://dev.mesflow.net.evil.com/agent", "https://dev.mesflow.net"));
+  CHECK(!manualAgentAllowedForServer("https:///agent", "https://dev.mesflow.net"));
+  CHECK(!manualAgentAllowedForServer("https://dev.mesflow.net/agent", "not a url"));
+  // Already-mismatched stored state (older firmware kept it across a switch):
+  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://mesflow.net:443", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase("https://dev.mesflow.net/agent", AgentSource::MANUAL, "https://dev.mesflow.net", nullptr)) == "https://dev.mesflow.net/agent");
+  // Advertised Agents may live on another host: the server vouched for them.
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", "https://mesflow.net")) == "https://deploy.mesflow.net/agent");
+  // ...but only for the server that advertised it (persisted origin), never
+  // after a switch, and never with an unknown origin (pre-origin NVS).
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", "https://dev.mesflow.net")) == "");
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", "")) == "");
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://mesflow.net", nullptr)) == "");
+  CHECK(std::string(effectiveAgentBase("https://deploy.mesflow.net/agent", AgentSource::MESFLOW, "https://MESFLOW.net/", "https://mesflow.net")) == "https://deploy.mesflow.net/agent");
+}
+
 int main() {
-  versions(); origins(); agentBase(); image(); safePoint();
+  versions(); origins(); agentBase(); advertisedAgent(); image(); safePoint(); manualAgentPairing();
   CHECK(!eventAcknowledged(false, true, true, true, true));
   CHECK(!eventAcknowledged(true, true, false, true, true));
   CHECK(!eventAcknowledged(true, true, true, true, false));

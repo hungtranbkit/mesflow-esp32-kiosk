@@ -129,6 +129,7 @@ uint16_t workerCacheCount = 0, operationCacheCount = 0;
 char offlineSnapshotRevision[32] = "old-rev";
 const char* WORKER_CACHE_FILE = "/workers.bin"; const char* OP_CACHE_FILE = "/operations.bin";
 volatile bool otaCheckTaskRunning = false; volatile bool otaInstallInProgress = false;
+uint32_t serverChangeGeneration = 0;  // bumped by applyServerChange() in the firmware
 bool memoryOk = true; bool backgroundMemoryAllowed() { return memoryOk; }
 bool pendingTx = false; bool hasPendingTransaction() { return pendingTx; }
 bool scannerDispatchInProgress = false; uint32_t scannerFrameObservedBytes = 0;
@@ -255,6 +256,25 @@ int main(int argc, char** argv) {
     runLoopUntilIdle(5000);
     assert(catalogDebug.stage.s == "cancelled");
     otaInstallInProgress = false; assert(staleKept());
+  } else if (sc == "server_switch_cancels_running") {
+    // 2026-12-03: a job prepared for the previous MESFlow server must never
+    // publish its catalog for the new one.
+    fault = int(Fault::CANCEL_WAIT); jobMs = 10;
+    assert(startCatalogRefreshAsync(msg));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ++serverChangeGeneration;                           // server switched mid-job
+    runLoopUntilIdle(5000);
+    assert(catalogDebug.stage.s == "cancelled"); assert(staleKept());
+  } else if (sc == "server_switch_discards_ready") {
+    fault = int(Fault::NONE); jobMs = 5; assert(startCatalogRefreshAsync(msg));
+    while (catalogJobOwner.running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (workerThread.joinable()) workerThread.join();
+    ++serverChangeGeneration;                           // switch after the job finished, before apply
+    runLoopUntilIdle(5000);
+    assert(staleKept()); assert(catalogDebug.stage.s == "discarded-stale");
+    // The next job belongs to the new server and is published normally.
+    jobMs = 5; assert(startCatalogRefreshAsync(msg)); runLoopUntilIdle(5000);
+    assert(workerCacheCount == 26);
   } else if (sc == "ota_or_memory_blocks_start") {
     otaCheckTaskRunning = true; assert(!startCatalogRefreshAsync(msg)); otaCheckTaskRunning = false;
     memoryOk = false; assert(!startCatalogRefreshAsync(msg)); memoryOk = true;
@@ -291,7 +311,7 @@ int main(int argc, char** argv) {
 """
 
 SCENARIO_NAMES = ["success", "single_owner", "apply_waits_for_idle", "parse_fail", "oom", "wifi_drop",
-                  "cancel", "ota_or_memory_blocks_start", "task_create_fails", "ready_expires",
+                  "cancel", "server_switch_cancels_running", "server_switch_discards_ready", "ota_or_memory_blocks_start", "task_create_fails", "ready_expires",
                   "repeated_scans_during_refresh"]
 
 

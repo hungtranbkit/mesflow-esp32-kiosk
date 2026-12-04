@@ -59,8 +59,18 @@ class SerialRelease(unittest.TestCase):
         self.root = Path(self.temp.name)
         for d in ("scripts", "tools", "profiles", "esp", "fixtures", "bin"):
             (self.root / d).mkdir()
-        for name in ("scripts/build-ota-release.sh", "tools/make_legacy_ota_zip.py"):
+        for name in ("scripts/build-ota-release.sh", "scripts/toolchain-env.sh", "tools/make_legacy_ota_zip.py"):
             shutil.copy2(ROOT / name, self.root / name)
+        # Synthetic toolchain edge (the real one is covered by test_arduino_toolchain.py):
+        # same CLI surface, always "locked".
+        (self.root / "toolchain").mkdir()
+        (self.root / "toolchain/arduino-toolchain.lock.json").write_text("{}\n")
+        (self.root / "tools/arduino_toolchain.py").write_text(
+            "import sys,pathlib\n"
+            "a=sys.argv[1:]\n"
+            "if a[0]=='env': print(\"export ARDUINO_DIRECTORIES_USER='/nonexistent'\")\n"
+            "elif a[0]=='record': pathlib.Path(a[a.index('--out')+1]).write_text('{}')\n"
+            "else: print('TOOLCHAIN_OK fake' if a[0]=='verify' else 'BUILD_LIBRARIES_OK fake')\n")
         (self.root / "esp/mesflow_app.cpp").write_text('#define FW_VERSION "5.6.9"\n#define FW_BUILD "20261127.0003"\n')
         (self.root / ".gitignore").write_text("dist/\nesp/mesflow_build_profile.h\n")
         for pid, serial_only in (("p-ota", False), ("p-serial", True)):

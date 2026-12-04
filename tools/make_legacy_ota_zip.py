@@ -17,6 +17,8 @@ import hashlib
 import json
 import sys
 import zipfile
+import os
+import time
 from pathlib import Path
 
 
@@ -55,8 +57,13 @@ def convert(release: Path, out_dir: Path) -> list[Path]:
                       "profile_id": pid, "artifact_type": "app", "source_release": release.name}
             out = out_dir / f"{stem}.legacy-ota.zip"
             with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
-                dst.writestr(binary, data)
-                dst.writestr(f"{stem}.manifest.json", json.dumps(legacy, indent=2) + "\n")
+                # Deterministic entries: SOURCE_DATE_EPOCH (commit time) when set.
+                stamp = time.gmtime(max(int(os.environ.get("SOURCE_DATE_EPOCH", "315532800")), 315532800))[:6]
+                for name, payload in ((binary, data), (f"{stem}.manifest.json", json.dumps(legacy, indent=2) + "\n")):
+                    info = zipfile.ZipInfo(name, date_time=stamp)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = 0o644 << 16
+                    dst.writestr(info, payload)
             made.append(out)
     if not made:
         _die("NO_ARTIFACTS")

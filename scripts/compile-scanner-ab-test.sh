@@ -5,7 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="$ROOT/profiles/es3c28p-n16r8-m910-gm65uart1.json"
 HEADER="$ROOT/esp/mesflow_build_profile.h"
 [[ ! -e "$HEADER" ]] || { echo 'Refusing to replace an existing build profile' >&2; exit 1; }
-command -v arduino-cli >/dev/null
+command -v arduino-cli >/dev/null || { echo "arduino-cli is required" >&2; exit 1; }
+source "$ROOT/scripts/toolchain-env.sh"
+mf_toolchain_enter "$ROOT" || exit 3
 SCANNER_AB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/scanner-ab-compile.XXXXXX")"
 trap 'rm -f "$HEADER"; rm -rf "$SCANNER_AB_TMP"' EXIT
 python3 - "$PROFILE" "$HEADER" <<'PY'
