@@ -1,5 +1,13 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-04, code-only PR reconciliation)
+
+- Current main after PR #71 is `e972e51f72deceb4e077b57451631c5829406caa`.
+- PR #52 follow-ups (DNS admission for background jobs, running heap floor, known-length PSRAM catalog body) are not present on main. The PR remains draft pending post-#51 DEV acceptance; this task did not establish that acceptance or any hardware effect. Its code and tests are retained for review. CI run `47335395319` and Operation cache run `47335395940` passed, including the locked release build, DEV scanner A/B compile, and JC4827 compile jobs. Local Python selection: 227 tests and 31 subtests passed; bounded-DNS concurrency plain and TSan executables passed.
+- Reconciled the #52 CI lists against current main, preserving PR #71/main tests and restoring the bounded-DNS concurrency C++ tests (plain + TSan) plus `tools/test_catalog_followups_contract.py`. The PR-specific `PROJECT_CONTEXT.md` device claims were discarded in favor of current main's handoff; no device status, credential, or acceptance claim was added here.
+- The offline-sync stack regression from local commit `c5d35de5f37ed200603a8a75215726c2f233303d` remains a local regression commit/worktree and is not part of main. No deployment, device access, credential access, or production data change occurred in this code task.
+
+
 ## Latest handoff (2026-12-03, locked firmware toolchain #54/#55 — hardware/device lane)
 
 - **Toolchain lock:** `toolchain/arduino-toolchain.lock.json` + `tools/arduino_toolchain.py` + `scripts/toolchain-env.sh`. See `docs/TOOLCHAIN.md`.

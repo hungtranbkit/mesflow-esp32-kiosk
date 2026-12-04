@@ -83,6 +83,13 @@ int main() {
     in.scannerFramePending = true; assert(!applyAllowed(in)); in.scannerFramePending = false;
     in.otaInstalling = true; assert(!applyAllowed(in)); }
 
+  // 8. Running heap floor (re-checked after TLS / per copy chunk).
+  { assert(runningHeapOk(79156, 40000));                        // soak heap_min: continue
+    assert(runningHeapOk(kRunningHeapFloorBytes, kRunningBlockFloorBytes));
+    assert(!runningHeapOk(kRunningHeapFloorBytes - 1, 60000));   // total too low
+    assert(!runningHeapOk(90000, kRunningBlockFloorBytes - 1));  // fragmented
+    static_assert(kRunningHeapFloorBytes < 56UL * 1024UL, "floor sits below the start gate"); }
+
   std::puts("catalog job owner: all tests passed");
   return 0;
 }

@@ -42,7 +42,8 @@ def test_catalog_parses_from_psram_copy_with_file_fallback():
     psram = body.index("MALLOC_CAP_SPIRAM")
     parse_mem = body.index("deserializeJson(doc, static_cast<const char*>(body), bodyRead")
     parse_file = body.index("deserializeJson(doc, input, DeserializationOption::Filter(filter))")
-    free = body.index("heap_caps_free(body)")
+    # last free = after the parse (earlier ones are error-path cleanups)
+    free = body.rindex("if (body) heap_caps_free(body);")
     assert psram < parse_mem < parse_file < free
 
 

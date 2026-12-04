@@ -46,6 +46,21 @@ def test_actual_bounded_resolver_and_transport_policy_executes_on_host():
             "if (true)",
         ),
         (
+            "unclamped-admission-wait",
+            "if (admissionWaitMs > kMaxAdmissionWaitMs) admissionWaitMs = kMaxAdmissionWaitMs;",
+            "",
+        ),
+        (
+            "unbounded-busy-wait",
+            "if (static_cast<uint32_t>(driver.nowMs() - admissionStartedAt) >= admissionWaitMs) {",
+            "if (static_cast<uint32_t>(driver.nowMs() - admissionStartedAt) >= admissionWaitMs + 100000U) {",
+        ),
+        (
+            "background-never-waits-for-busy-worker",
+            "    driver.pauseMs(kAdmissionPollMs);\n",
+            "    driver.markFailure();\n    return false;\n",
+        ),
+        (
             "accept-failed-dns-result",
             "if (!completed || !driver.resultSucceeded(result))",
             "if (!completed)",

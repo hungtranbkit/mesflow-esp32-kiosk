@@ -100,6 +100,36 @@ CopyResult copyBody(Src& src, Dst& dst, long declared, const CopyLimits& limits,
   }
 }
 
+// Download straight into PSRAM (#50 follow-up). Writing the 325 KB body to a
+// LittleFS temp file costs ~80 sector erases per refresh (every 15 min);
+// each flash erase/write suspends the instruction/PSRAM cache on BOTH cores,
+// stalling loopTask. The body is then read back into PSRAM for parsing
+// anyway, so with a known Content-Length it now goes to PSRAM directly.
+// Returns the buffer size to allocate (declared + NUL) or 0 to use the file
+// path: unknown/oversized length, or not enough PSRAM left after `reserve`
+// (JSON document + margin).
+inline size_t memoryBodyCapacity(long declared, uint32_t freePsram, uint32_t reserve,
+                                 size_t maxBytes = kMaxBodyBytes) {
+  if (declared <= 0 || static_cast<unsigned long>(declared) > maxBytes) return 0;
+  const uint64_t need = static_cast<uint64_t>(declared) + 1U;
+  if (static_cast<uint64_t>(freePsram) < need + reserve) return 0;
+  return static_cast<size_t>(need);
+}
+
+// Bounded memory sink: never writes past `capacity - 1` (room for the NUL the
+// parser needs); a short write makes copyBody() return WRITE_FAIL.
+struct MemorySink {
+  uint8_t* buffer = nullptr;
+  size_t capacity = 0;
+  size_t total = 0;
+  size_t write(const uint8_t* data, size_t length) {
+    if (!buffer || capacity == 0 || length > capacity - 1 - total) return 0;
+    for (size_t i = 0; i < length; ++i) buffer[total + i] = data[i];
+    total += length;
+    return length;
+  }
+};
+
 template <class Src, class Dst, class Now, class Kick, class Idle>
 CopyResult copyBody(Src& src, Dst& dst, long declared, const CopyLimits& limits,
                     Now now, Kick kick, Idle idle, uint8_t* buffer, size_t bufferSize,

@@ -93,6 +93,7 @@ int xTaskCreatePinnedToCore(TaskFunction_t fn, const char*, uint32_t, void*, int
 void vTaskDelete(void*) { --tasksRunning; }
 bool psramFound() { return true; }
 struct EspStub { uint32_t getFreePsram() { return 7000000; } uint32_t getFreeHeap() { return 170000; } } ESP;
+uint32_t heap_caps_get_largest_free_block(uint32_t) { return 90000; }
 struct SerialStub { void printf(const char*, ...) {} } Serial;
 bool mainTaskWdtReady = false; void esp_task_wdt_reset() {}
 static std::mutex fsMu; static std::map<std::string, std::string> fs;
