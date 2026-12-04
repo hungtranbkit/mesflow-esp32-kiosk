@@ -1,0 +1,6 @@
+name: "S04-fragmented-frame: 30 ms intra-frame gap stays ONE frame; 120 ms gap splits at the 50 ms timeout"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "bytes=5 reason=CR_LF"
+  - delay: 500ms

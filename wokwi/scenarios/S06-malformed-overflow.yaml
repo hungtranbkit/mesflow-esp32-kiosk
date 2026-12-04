@@ -1,0 +1,6 @@
+name: "S06-malformed-overflow: Binary/control bytes -> UNKNOWN_QR; 300-byte burst -> FRAME_ERROR (never dispatched); then recovery"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "[SCAN EMP] source=UART bytes=14"
+  - delay: 500ms

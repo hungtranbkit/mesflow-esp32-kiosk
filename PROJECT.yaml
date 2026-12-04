@@ -38,6 +38,14 @@ commands:
     working_directory: .
     timeout_seconds: 900
 
+  virtual_qa:
+    # Opt-in, advisory Wokwi simulator QA (wokwi/README.md). Never a CI-required stage,
+    # never a release/flash gate. Without WOKWI_CLI_TOKEN the SIM rows report BLOCKED.
+    command: python3 wokwi/run-wokwi-qa.py
+    working_directory: .
+    timeout_seconds: 3600
+    notes: "Build the simulator image first: MESFLOW_NVS_GEN=<python with esp-idf-nvs-partition-gen> wokwi/build-sim-image.sh. --no-sim runs the offline STATIC/HOST/MOCK checks only."
+
   package:
     command: ./scripts/build-ota-package.sh
     working_directory: .

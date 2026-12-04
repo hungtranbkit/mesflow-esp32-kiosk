@@ -1,0 +1,80 @@
+name: Wokwi virtual QA (manual, opt-in)
+# MANUAL ONLY: never on push/pull_request, so it spends no Actions minutes or
+# Wokwi CI quota unless someone asks. It is advisory: no release, flash or OTA
+# gate reads its result. Free Wokwi plan = 50 simulated min / 30 days and 5 min
+# wall clock per session; the defaults below stay well inside that.
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: "Scenario id prefixes (space separated), e.g. 'S01 S02 S07'. 'all' = every non-opt-in scenario."
+        default: "S01 S02 S04 S07"
+        required: true
+      max_sim_minutes:
+        description: "Quota guard for THIS run (simulated minutes). Scenarios beyond it are BLOCKED, not run."
+        default: "6"
+        required: true
+
+concurrency:
+  group: wokwi-virtual-qa
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  virtual-qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ARDUINO_CORE: esp32:esp32@3.3.11
+      ESP32_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      WOKWI_CLI_VERSION: v0.29.1
+      # sha256 of wokwi-cli-linuxstatic-x64 as published in the GitHub release asset digest
+      WOKWI_CLI_SHA256: 3c9d6da007d008a3822ab468318037285440055132c59fd659d7306e40f14258
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.5.1"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/.cache/mesflow-esp-kiosk
+          key: arduino-toolchain-${{ hashFiles('toolchain/arduino-toolchain.lock.json') }}
+      - name: Install locked toolchain + NVS generator + pinned Wokwi CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          arduino-cli config init --overwrite --additional-urls "$ESP32_INDEX"
+          python3 tools/arduino_toolchain.py install
+          python3 -m venv /tmp/nvsgen && /tmp/nvsgen/bin/pip install -q "esp-idf-nvs-partition-gen==0.1.9"
+          mkdir -p "$HOME/.wokwi/bin"
+          gh release download "$WOKWI_CLI_VERSION" -R wokwi/wokwi-cli -p wokwi-cli-linuxstatic-x64 -O "$HOME/.wokwi/bin/wokwi-cli"
+          echo "$WOKWI_CLI_SHA256  $HOME/.wokwi/bin/wokwi-cli" | sha256sum -c -
+          chmod +x "$HOME/.wokwi/bin/wokwi-cli"; echo "$HOME/.wokwi/bin" >> "$GITHUB_PATH"
+      - name: Build simulator image (SIMULATOR_ONLY_NEVER_FLASH)
+        run: MESFLOW_NVS_GEN=/tmp/nvsgen/bin/python wokwi/build-sim-image.sh
+      - name: Run virtual QA
+        env:
+          WOKWI_CLI_TOKEN: ${{ secrets.WOKWI_CLI_TOKEN }}
+          MESFLOW_WOKWI_MONTHLY_MINUTES: ${{ inputs.max_sim_minutes }}
+          MESFLOW_WOKWI_LEDGER: ${{ runner.temp }}/wokwi-ledger.json
+          MESFLOW_QA_TASK_ID: gha-${{ github.run_id }}
+          MESFLOW_QA_REQUESTED_BY: ${{ github.actor }}
+          SCENARIOS: ${{ inputs.scenarios }}
+        run: |
+          set +e
+          if [ "$SCENARIOS" = all ]; then only=(); else read -ra only <<< "$SCENARIOS"; fi
+          python3 wokwi/run-wokwi-qa.py --out "$RUNNER_TEMP/wokwi-qa" ${only:+--only "${only[@]}"}
+          rc=$?
+          cat "$RUNNER_TEMP/wokwi-qa/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ $rc -eq 2 ]; then echo "::warning::Some checks BLOCKED (token absent or quota guard); see summary"; exit 0; fi
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wokwi-virtual-qa-${{ github.run_id }}
+          path: ${{ runner.temp }}/wokwi-qa
+          retention-days: 14

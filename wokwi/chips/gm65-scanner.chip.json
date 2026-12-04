@@ -1,0 +1,5 @@
+{
+  "name": "GM65 scanner mock (synthetic frames)",
+  "author": "MESFlow QA",
+  "pins": ["TX", "RX", "VCC", "GND"]
+}

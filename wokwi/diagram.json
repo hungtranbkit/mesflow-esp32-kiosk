@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "author": "MESFlow QA (synthetic simulator rig, not a hardware receipt)",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-s3-devkitc-1",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": { "flashSize": "16", "psramSize": "8", "psramType": "octal", "serialInterface": "USB_SERIAL_JTAG" }
+    },
+    {
+      "type": "wokwi-ili9341",
+      "id": "lcd",
+      "top": -40,
+      "left": 260,
+      "attrs": {}
+    },
+    {
+      "type": "chip-gm65-scanner",
+      "id": "gm65",
+      "top": 280,
+      "left": -160,
+      "attrs": { "baud": "9600", "program": "1", "startMs": "20000" }
+    },
+    {
+      "type": "chip-pcf8574-keypad",
+      "id": "keypad",
+      "top": 280,
+      "left": 120,
+      "attrs": { "address": "32", "program": "0", "startMs": "20000" }
+    }
+  ],
+  "connections": [
+    [ "lcd:VCC", "esp:3V3.1", "red", [] ],
+    [ "lcd:GND", "esp:GND.1", "black", [] ],
+    [ "lcd:CS", "esp:10", "orange", [] ],
+    [ "lcd:D/C", "esp:46", "violet", [] ],
+    [ "lcd:MOSI", "esp:11", "blue", [] ],
+    [ "lcd:SCK", "esp:12", "yellow", [] ],
+    [ "lcd:MISO", "esp:13", "green", [] ],
+    [ "lcd:LED", "esp:45", "white", [] ],
+    [ "lcd:RST", "esp:3V3.1", "red", [] ],
+    [ "gm65:TX", "esp:RX", "green", [] ],
+    [ "gm65:VCC", "esp:5V", "red", [] ],
+    [ "gm65:GND", "esp:GND.2", "black", [] ],
+    [ "keypad:SDA", "esp:16", "blue", [] ],
+    [ "keypad:SCL", "esp:15", "yellow", [] ],
+    [ "keypad:VCC", "esp:3V3.2", "red", [] ],
+    [ "keypad:GND", "esp:GND.3", "black", [] ]
+  ],
+  "dependencies": {}
+}

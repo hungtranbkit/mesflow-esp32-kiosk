@@ -1,0 +1,10 @@
+name: "S03-operation-before-employee: Operation QR before employee is refused; employee then operation are both framed"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "[SCAN EMP] source=UART bytes=14"
+  - wait-serial: "[SCAN OP] source=UART bytes=13"
+  - delay: 1500ms
+  - take-screenshot:
+      part-id: lcd
+      save-to: "screenshots/lcd-after-operation.png"

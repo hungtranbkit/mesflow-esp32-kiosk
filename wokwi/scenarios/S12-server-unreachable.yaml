@@ -1,0 +1,9 @@
+name: "S12-server-unreachable: Wi-Fi up (Wokwi-GUEST) but synthetic .invalid server: scan path stays local, no crash"
+version: 1
+author: MESFlow QA
+steps:
+  - wait-serial: "WiFi OK. IP="
+  - wait-serial: "[SCAN EMP] source=UART bytes=14"
+  - delay: 5000ms
+  - write-serial: "status\n"
+  - wait-serial: "Token    : EMPTY"
