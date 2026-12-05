@@ -155,13 +155,15 @@ inline Entry inspect(const uint8_t* frame, size_t stored, uint32_t observed, boo
     // Operation QR: not personal data. Normal view shows the prefix and tail,
     // the debug view the whole printable text.
     printable(frame, n, e.full, sizeof(e.full));
-    if (n <= 16) std::snprintf(e.masked, sizeof(e.masked), "%s", e.full);
-    else {
-      char head[10], tail[10];
-      printable(frame, 8, head, sizeof(head));
-      printable(frame + n - 6, 6, tail, sizeof(tail));
-      std::snprintf(e.masked, sizeof(e.masked), "%s..%s", head, tail);
-    }
+    // Never the whole payload outside debug, however short: prefix, "**" and
+    // at most the last 6 chars (the operation code tail used to tell labels apart).
+    const size_t prefix = starts("WF|OPID|") ? 8 : 6;
+    const size_t rest = n > prefix ? n - prefix : 0;
+    const size_t tailLen = rest <= 4 ? 0 : (rest / 2 < 6 ? rest / 2 : 6);
+    char head[12], tail[10];
+    printable(frame, prefix, head, sizeof(head));
+    printable(frame + n - tailLen, tailLen, tail, sizeof(tail));
+    std::snprintf(e.masked, sizeof(e.masked), "%s**%s", head, tailLen ? tail : "");
     return e;
   }
   // Unknown content may be anything (URL, personal barcode): length/class only.

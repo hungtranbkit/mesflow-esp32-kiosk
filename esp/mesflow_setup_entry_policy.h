@@ -103,10 +103,15 @@ inline Tick tick(Deferred& d, bool otaCheckRunning, uint32_t now) {
   return Tick::KEEP_WAITING;
 }
 
-// The background OTA check must not start while an operator is in a menu that
-// can open the portal, or while an entry is waiting.
-inline bool otaCheckMayStart(bool menuOrOverlayOpen, bool setupEntryDeferred) {
-  return !menuOrOverlayOpen && !setupEntryDeferred;
+// The background OTA check must not start while the setup portal owns Wi-Fi
+// or an entry is waiting. Under an operator menu it is deferred only while
+// the menu is in use: a menu left open for MENU_OTA_DEFER_MAX_MS without input
+// no longer starves update discovery (a later '3' simply waits, bounded).
+constexpr uint32_t MENU_OTA_DEFER_MAX_MS = 5UL * 60UL * 1000UL;
+
+inline bool otaCheckMayStart(bool portalOrEntry, bool menuOpen, uint32_t msSinceLastInput) {
+  if (portalOrEntry) return false;
+  return !(menuOpen && msSinceLastInput < MENU_OTA_DEFER_MAX_MS);
 }
 
 }  // namespace mfsetup

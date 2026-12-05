@@ -8757,9 +8757,10 @@ static void scheduleOtaCheck() {
   if (otaCheckTaskRunning || !rt.bound || WiFi.status() != WL_CONNECTED || !rt.online) return;
   // Operator is in the recovery/maintenance menu (or holding *): a check would
   // hold the OTA reservation and make "Cài đặt Wi-Fi" wait.
-  if (!mfsetup::otaCheckMayStart(recoveryMenuActive || recoveryInfoActive || maintenanceMode ||
-                                 setupPortalActive || wifiSetupHoldActive,
-                                 setupEntryDeferred.active)) return;
+  if (!mfsetup::otaCheckMayStart(setupPortalActive || setupEntryDeferred.active,
+                                 recoveryMenuActive || recoveryInfoActive || maintenanceMode ||
+                                     wifiSetupHoldActive || qrDiagScreen.active,
+                                 lastUserActionAt ? millis() - lastUserActionAt : UINT32_MAX)) return;
   // One background TLS client at a time: never overlap the catalog task.
   if (catalogJobBusy()) return;
   if(!backgroundMemoryAllowed())return;
@@ -10904,6 +10905,7 @@ static void serviceQrDiag() {
 static void openRecoveryMenu() {
   recoveryMenuActive = true;
   recoveryInfoActive = false;
+  lastUserActionAt = millis();   // reached by holding '*', not via handleKeypadKey
   Serial.println("[RECOVERY] Mo menu khoi phuc (giu *).");
   drawRecoveryMenu();
 }
@@ -11326,6 +11328,7 @@ void serviceKeypad() {
     wifiSetupHoldActive = true;
     wifiSetupHoldTriggered = false;
     wifiSetupHoldStartedAt = millis();
+    lastUserActionAt = millis();   // operator input: menus defer the OTA check from here
     keypadEmittedPair = keypadCandidatePair;
     return;
   }

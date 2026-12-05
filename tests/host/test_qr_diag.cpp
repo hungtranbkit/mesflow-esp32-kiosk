@@ -21,7 +21,13 @@ int main() {
   assert(op.validity == Validity::OK && op.cr && !op.lf && std::string(op.full) == "WF|OPID|3584");
   Entry legacy = in("WF|OP|PO-2411-LASER-CUT-OP0012\n");
   assert(legacy.validity == Validity::OK && legacy.lf && std::string(legacy.full) == "WF|OP|PO-2411-LASER-CUT-OP0012");
-  assert(std::string(legacy.masked) == "WF|OP|PO..OP0012");
+  assert(std::string(legacy.masked) == "WF|OP|**OP0012");
+  // Outside debug no operation payload is ever shown whole, however short.
+  assert(std::string(op.masked) == "WF|OPID|**" && std::string(in("WF|OPID|1234567").masked) == "WF|OPID|**567");
+  assert(std::string(in("WF|OP|A-OP01").masked) == "WF|OP|**P01" && std::string(in("WF|OP|X1").masked) == "WF|OP|**");
+  for (const char* q : {"WF|OPID|3584", "WF|OPID|1234567", "WF|OP|A-OP01", "WF|OP|PO-2411-LASER-CUT-OP0012"}) {
+    Entry e = in(q); assert(std::string(e.masked) != q && std::string(e.full) == q);
+  }
   // Short / empty.
   assert(in("WF|EMP|").validity == Validity::TOO_SHORT && std::string(in("WF|EMP|").masked) == "WF|EMP|**");
   assert(in("WF|OPID|").validity == Validity::TOO_SHORT);

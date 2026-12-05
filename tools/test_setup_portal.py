@@ -451,6 +451,10 @@ def test_background_ota_check_defers_while_settings_open():
                  'wifiSetupHoldActive', 'setupEntryDeferred.active'):
         assert flag in guard
     assert body.index('otaCheckMayStart') < body.index('reserveOtaCheck()')
+    # menus reached by holding '*' count as operator input for the deferral window
+    assert 'lastUserActionAt = millis();' in function(SOURCE, 'static void openRecoveryMenu() {')
+    hold = SOURCE[SOURCE.index("  if (stableKey == '*') {\n    wifiSetupHoldActive = true;"):][:400]
+    assert 'lastUserActionAt = millis();' in hold
     start = function(SOURCE, 'void startSetupPortal(const char* reason) {')
     assert 'active workflow or OTA' not in SOURCE      # no silent refusal left
     assert 'WAIT_OTA_CHECK' in start and 'showSetupEntryRefusal' in start

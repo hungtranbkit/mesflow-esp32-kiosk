@@ -34,7 +34,10 @@ int main() {
   assert(tick(d, true, 0xFFFFF000u + WAIT_OTA_CHECK_MAX_MS) == Tick::TIMED_OUT && !d.active);
   d.begin(5, "x"); d.cancel(); assert(tick(d, false, 10) == Tick::IDLE);
 
-  assert(otaCheckMayStart(false, false));
-  assert(!otaCheckMayStart(true, false) && !otaCheckMayStart(false, true));
+  assert(otaCheckMayStart(false, false, 0));
+  assert(!otaCheckMayStart(true, false, 0xFFFFFFFFu));             // portal / waiting entry: always
+  assert(!otaCheckMayStart(false, true, 0));                       // menu in use
+  assert(!otaCheckMayStart(false, true, MENU_OTA_DEFER_MAX_MS - 1));
+  assert(otaCheckMayStart(false, true, MENU_OTA_DEFER_MAX_MS));    // abandoned menu: no starvation
   std::puts("setup entry policy PASS");
 }

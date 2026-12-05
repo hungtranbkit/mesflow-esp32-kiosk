@@ -10,6 +10,7 @@
 #include <mutex>
 #include "mesflow_sleep_ota_gate.h"
 #include "mesflow_setup_entry_policy.h"
+#include "mesflow_qr_diag.h"
 #define assert(c) do { if (!(c)) { std::fprintf(stderr, "BEHAVIOR ASSERTION: %s line %d\n", #c, __LINE__); std::_Exit(77); } } while (false)
 struct DynamicJsonDocument {
   using Value=std::variant<bool,long,std::string>;
@@ -46,6 +47,7 @@ bool catalogJobBusy() { return catalogBusy; }  // #50 background catalog job
 bool recoveryMenuActive=false, recoveryInfoActive=false, maintenanceMode=false;
 bool setupPortalActive=false, wifiSetupHoldActive=false;
 mfsetup::Deferred setupEntryDeferred;
+mfqrdiag::Screen qrDiagScreen;
 std::string agent="https://agent.example";
 const char* otaAgentBase() { return agent.c_str(); }
 const char MESFLOW_ROOT_CA_PEM[]="test-ca";
@@ -119,10 +121,18 @@ int main() {
   // Settings (recovery/maintenance menu, '*' hold, setup portal or a waiting
   // Wi-Fi entry) defers the passive check: option 3 never meets a held gate.
   for (bool* flag : {&recoveryMenuActive, &recoveryInfoActive, &maintenanceMode,
-                     &setupPortalActive, &wifiSetupHoldActive, &setupEntryDeferred.active}) {
-    reset(); *flag=true; scheduleOtaCheck(); assert(taskCreates==0 && !otaSleepGate.ota);
+                     &setupPortalActive, &wifiSetupHoldActive, &setupEntryDeferred.active,
+                     &qrDiagScreen.active}) {
+    reset(); *flag=true; lastUserActionAt=now-10000; scheduleOtaCheck(); assert(taskCreates==0 && !otaSleepGate.ota);
     *flag=false; scheduleOtaCheck(); assert(taskCreates==1);
   }
+  // A menu left open without input stops deferring after 5 min (no starvation);
+  // the setup portal / a waiting entry always defer.
+  { reset(); recoveryMenuActive=true; lastUserActionAt=now;
+    now+=mfsetup::MENU_OTA_DEFER_MAX_MS-1; scheduleOtaCheck(); assert(taskCreates==0);
+    ++now; scheduleOtaCheck(); assert(taskCreates==1); releaseOtaCheck(); recoveryMenuActive=false; }
+  { reset(); setupEntryDeferred.active=true; lastUserActionAt=now; now+=60UL*60UL*1000UL;
+    scheduleOtaCheck(); assert(taskCreates==0); setupEntryDeferred.active=false; }
   // Reconnect consumes the edge while a reservation is held, without touching
   // an in-flight result or its successful/retry cadence after completion.
   for (bool success : {false,true}) {
