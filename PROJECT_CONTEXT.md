@@ -1,5 +1,28 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-05, Golden Baseline A/B migration plan — tracker #36)
+- Docs only: `docs/GOLDEN_BASELINE_AB_MIGRATION.md`. No firmware change, flash, reset, deploy or credential access.
+- Máy 2 (84:C7:BB:79:39:84) differs from the A/B profile `es3c28p-n16r8-m910-gm65uart1` in three regions.
+  - Partition table: huge_app aaae2888 vs default_8MB 1d9cca96. Both were regenerated with core 3.3.11.
+  - Bootloader: IDF v5.4.1 vs 3.3.11 `31b3c1be…`. The new bootloader is byte-identical to the one on OTA-proven :39:6C.
+  - LittleFS: 0x310000/224 blocks vs 0x670000/384 blocks.
+  - NVS and otadata are identical in offset and bytes, so they are not written.
+- The journal is NOT portable: superblock block_count differs, and the host reproduces LFS_ERR_INVAL. Migration therefore requires a drained device.
+- Boot uses `LittleFS.begin(false)` and the OTA self-check needs fsReady, so the migration writes a blank LittleFS.
+  - That image must have name_max 64.
+  - The stock mklittlefs 4.0.2 image (name_max 255) is refused.
+- Locked rebuild of main 4fdf00f is bit-identical to CI: app b5aa52b2.
+- Bundle and evidence: Dell `~/workspace/task-artifacts/esp-ota-golden-20261205/`.
+- QA run on main 4fdf00f, all pass:
+  - firmware OTA pytest 53 + 9 subtests;
+  - host `test_ota_policy` 78/78 and `test_sleep_ota_gate`;
+  - `verify_ota_release` PASS on the CI zip;
+  - mesflow-agent 5888e1d: 61 OTA tests and `tools/esp_ota_smoke` 30/30 with the real 4fdf00f zip.
+- Gates:
+  - Production Agent is 2.24.37 (legacy), so v2 OTA needs a test Agent.
+  - The profile check stays fail-open on purpose for the legacy Agent (`test_legacy_agent_ota.py`).
+  - The shared device_id is still open (#72 / mesflow #87).
+
 ## Latest handoff (2026-12-05, -44 "MA CHUA CO CACHE" root cause — draft PR #74)
 - Branch `fix/legacy-qr-ascii-projection-cache-20261205` @ 0f342c2, draft PR #74. Header-only change in `esp/mesflow_operation_cache.h`: `projectionMatches` + `ambiguousAliases` bit 2 (no cache ABI change).
 - Root cause (bench kiosk on main 97bd6f3): the scanner delivered the printable-ASCII projection of a stored non-ASCII legacy `WF|OP|` QR. The server accepts that alias (MESFlow migration 0059) and `/api/lookup` returned 200. But START is local-first (`startSession` → `offlineLookupOperationAndStart`) and re-resolved the scanned text with exact `strcmp` against the learned UTF-8 QR/code → -44. The old host test asserted NOT_FOUND for the projection; it now asserts parity with the server.
