@@ -28,7 +28,9 @@ def test_bus_is_handed_back_before_loop_touches_i2c_again():
     end = body("static void endLookupKeyCapture(bool capturing) {")
     assert "keypadSamplerStop = true;" in end and "xSemaphoreTake(keypadSamplerDone" in end
     # On a stuck sampler the bus is never shared: keypad disabled until re-probe.
-    assert "keypadSamplerBroken = true;" in end and "keypadAvailable = false;" in end
+    # a slow sampler is still joined before returning (shared keypad/touch bus)
+    assert "keypadSamplerBroken = true;" in end and "xSemaphoreTake(keypadSamplerDone, portMAX_DELAY)" in end
+    assert "return;" not in end[end.index("pdMS_TO_TICKS(2000)"):]
     begin = body("static bool beginLookupKeyCapture(uint32_t generation) {")
     assert "keypadTestActive" in begin and "keypadSamplerBroken" in begin
 

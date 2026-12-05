@@ -11172,13 +11172,14 @@ static bool beginLookupKeyCapture(uint32_t generation) {
 static void endLookupKeyCapture(bool capturing) {
   if (!capturing) return;
   keypadSamplerStop = true;
-  // One scan is 8 short I2C transactions; Wire timeouts bound it well below this.
+  // One scan is 8 short I2C transactions bounded by Wire timeouts, and the
+  // sampler outranks loopTask, so it stops within ~12 ms. ALWAYS join it before
+  // returning: the keypad and touch share this I2C bus, and loopTask must never
+  // touch it while the sampler might still be mid-scan.
   if (xSemaphoreTake(keypadSamplerDone, pdMS_TO_TICKS(2000)) != pdTRUE) {
     keypadSamplerBroken = true;   // never hand the bus out again
-    keypadAvailable = false;      // and do not touch it until the normal re-probe
-    keypadLastProbeAt = millis();
-    Serial.println("[LOOKUP KEYS] sampler did not stop; keypad re-probe scheduled");
-    return;
+    Serial.println("[LOOKUP KEYS] sampler slow to stop; waiting for it, sampler retired");
+    xSemaphoreTake(keypadSamplerDone, portMAX_DELAY);
   }
   keypadCandidatePair = lookupKeyDebounce.candidate;  // continue debounce where the sampler left it
   keypadEmittedPair = lookupKeyDebounce.emitted;
