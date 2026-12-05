@@ -3039,6 +3039,16 @@ static void migrateWifiSlotsInNvs() {
 // Local, person-entered change to ONE Wi-Fi slot (USB `wifi-set {"slot":N}` or
 // the phone setup portal). Writes only that slot + mask/version, read back;
 // on failure RAM and NVS keep the previous values. Never logs the password.
+// JSON "slot" (1..8) -> index 0..7, or -1. Validated BEFORE narrowing so a
+// large value (e.g. 257) can never wrap onto slot 1 (review #77 round 8).
+static int8_t wifiSlotIndexFromJson(long slot) {
+  return (slot >= 1 && slot <= mfwifi::SLOT_COUNT) ? static_cast<int8_t>(slot - 1) : -1;
+}
+// Only a JSON integer counts: 1.9 or "1" is rejected, never truncated (round 9).
+static int8_t wifiSlotIndexFromJson(JsonVariantConst v) {
+  return v.is<long>() ? wifiSlotIndexFromJson(v.as<long>()) : -1;
+}
+
 static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const String& password,
                                    bool open, bool clear, String& error) {
   if (k < 0 || k >= mfwifi::SLOT_COUNT) { error = "Slot must be 1..8"; return false; }
@@ -3079,7 +3089,13 @@ static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const St
     strlcpy(wifiPassBuf(k), oldPass, mfwifi::PASS_CAP);
     wifiProvisioned = oldMask;
     bool rollbackOk = opened;
-    if (opened && !persistWifiSlot(p, k)) rollbackOk = false;
+    // A slot whose old credentials were not verifiably restored keeps its bit
+    // CLEARED (unprovisioned, never joined), never a bit over empty/partial
+    // credentials (review #77 round 10).
+    if (opened && !persistWifiSlot(p, k)) {
+      rollbackOk = false;
+      wifiProvisioned &= static_cast<uint8_t>(~(1u << k));
+    }
     if (opened && !persistWifiMeta(p)) rollbackOk = false;
     error = rollbackOk ? "Wi-Fi slot write failed; previous value kept"
                        : "Wi-Fi slot write failed AND rollback incomplete; re-run before reboot";
@@ -3135,12 +3151,17 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
     // password; the rotation procedure keeps the old one valid until every
     // board is re-provisioned, so a mixed state still connects.)
     bool rollbackOk = opened;
+    uint8_t unrestored = 0;
     for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {   // slots first, mask last (reverse order)
       strlcpy(wifiSsidBuf(target[i]), oldSsid[i], mfwifi::SSID_CAP);
       strlcpy(wifiPassBuf(target[i]), oldPass[i], mfwifi::PASS_CAP);
-      if (opened && !persistWifiSlot(p, target[i])) rollbackOk = false;
+      if (opened && !persistWifiSlot(p, target[i])) {
+        rollbackOk = false;
+        unrestored |= static_cast<uint8_t>(1u << target[i]);
+      }
     }
-    wifiProvisioned = oldMask;
+    // Slots not verifiably restored stay unprovisioned (round 10).
+    wifiProvisioned = static_cast<uint8_t>(oldMask & ~unrestored);
     if (opened && !persistWifiMeta(p)) rollbackOk = false;
     error = rollbackOk ? "Wi-Fi save failed; previous settings kept"
                        : "Wi-Fi save failed AND rollback incomplete; re-run provisioning before reboot";
@@ -4007,7 +4028,7 @@ static void handlePhoneSlotSave() {
   String error;
   bool ok = false;
   if (deserializeJson(doc, setupWeb.arg("plain"))) error = "JSON không hợp lệ";
-  else ok = setWifiSlotFromRequest(static_cast<int8_t>((doc["slot"] | 0) - 1), doc.containsKey("ssid"),
+  else ok = setWifiSlotFromRequest(wifiSlotIndexFromJson(doc["slot"].as<JsonVariantConst>()), doc.containsKey("ssid"),
                                    String(doc["ssid"] | ""), String(doc["password"] | ""),
                                    doc["open"] | false, false, error);
   response["ok"] = ok;
@@ -9126,19 +9147,37 @@ static bool resetWifiSlotsToFactoryLabels() {
   char pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP] = {};
   uint8_t provisioned = 0;
   mfwifi::freshDefaults(ss, pp, provisioned);
+  // RAM snapshot: on any NVS failure the running kiosk keeps its old Wi-Fi
+  // (round 9) instead of factory labels it never persisted.
+  char oldSs[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP], oldPp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP];
+  const uint8_t oldMask = wifiProvisioned;
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    strlcpy(oldSs[k], wifiSsidBuf(k), mfwifi::SSID_CAP);
+    strlcpy(oldPp[k], wifiPassBuf(k), mfwifi::PASS_CAP);
+  }
+  auto restoreRam = [&]() {
+    for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+      strlcpy(wifiSsidBuf(k), oldSs[k], mfwifi::SSID_CAP);
+      strlcpy(wifiPassBuf(k), oldPp[k], mfwifi::PASS_CAP);
+    }
+    wifiProvisioned = oldMask;
+  };
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
     strlcpy(wifiSsidBuf(k), ss[k], mfwifi::SSID_CAP);
     strlcpy(wifiPassBuf(k), pp[k], mfwifi::PASS_CAP);
   }
   wifiProvisioned = provisioned;
   Preferences temp;
-  if (!temp.begin("mesflow_cfg", false)) return false;
+  if (!temp.begin("mesflow_cfg", false)) { restoreRam(); return false; }
   // Bits being cleared go FIRST (then the erased credentials): a power loss
   // can never leave a provisioned bit over an erased password.
   bool ok = persistWifiMeta(temp);
   for (int8_t k = 0; ok && k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(temp, k);
   temp.end();
-  if (!ok) Serial.println("[WIFI] RESET FAILED: NVS write error; stored Wi-Fi may be unchanged");
+  if (!ok) {
+    restoreRam();  // RAM = previous config; NVS may be partly reset (mask cleared first, so never an open join)
+    Serial.println("[WIFI] RESET FAILED: NVS write error; stored Wi-Fi may be partly reset, re-run");
+  }
   return ok;
 }
 
@@ -9461,7 +9500,7 @@ static bool handleConsoleCommand(String line) {
     if (deserializeJson(doc, line.substring(9))) { Serial.println("[WIFI-SET] Invalid JSON."); return true; }
     if (doc.containsKey("slot")) {
       String error;
-      const int8_t k = static_cast<int8_t>((doc["slot"] | 0) - 1);
+      const int8_t k = wifiSlotIndexFromJson(doc["slot"].as<JsonVariantConst>());
       const bool ok = setWifiSlotFromRequest(k, doc.containsKey("ssid"), String(doc["ssid"] | ""),
                                              String(doc["password"] | ""), doc["open"] | false,
                                              doc["clear"] | false, error);
