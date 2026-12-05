@@ -141,18 +141,18 @@ def test_app_only_ota_never_writes_wifi_or_config_namespace():
         assert forbidden not in body
 
 
-def test_group_write_persists_mask_before_slots_and_reports_rollback():
-    # Review #77: never new credentials hidden behind an old mask after power loss.
+def test_group_write_credentials_before_mask_and_reports_rollback():
+    # Review #77: never a provisioned bit over empty credentials after power loss.
     src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
     fn = src[src.index("static bool setFactoryGroupPassword("):]
     fn = fn[:fn.index("\nbool loadDeviceConfig()")]
-    assert fn.index("ok = ok && persistWifiMeta(p);") < fn.index("ok = persistWifiSlot(p, target[i]);")
+    assert fn.index("ok = persistWifiSlot(p, target[i]);") < fn.index("ok = ok && persistWifiMeta(p);")
     assert "rollback incomplete" in fn and "rollbackOk = false" in fn
 
 
-def test_slot_write_mask_first_and_reports_rollback():
+def test_slot_write_credentials_first_and_reports_rollback():
     src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
     fn = src[src.index("static bool setWifiSlotFromRequest("):]
     fn = fn[:fn.index("\n}\n")]
-    assert "opened && persistWifiMeta(p) && persistWifiSlot(p, k)" in fn
+    assert "opened && persistWifiSlot(p, k) && persistWifiMeta(p)" in fn
     assert "rollback incomplete" in fn and "rollbackOk = false" in fn

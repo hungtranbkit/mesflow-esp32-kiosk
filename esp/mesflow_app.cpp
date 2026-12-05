@@ -3033,9 +3033,9 @@ static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const St
   }
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
-  // Same order as the group setter: mask first, then the slot; rollback in
-  // reverse, and an incomplete rollback is reported, never hidden.
-  bool ok = opened && persistWifiMeta(p) && persistWifiSlot(p, k);
+  // Same order as the group setter: credentials first, mask last; an
+  // incomplete rollback is reported, never hidden.
+  bool ok = opened && persistWifiSlot(p, k) && persistWifiMeta(p);
   if (!ok) {
     strlcpy(wifiSsidBuf(k), oldSsid, mfwifi::SSID_CAP);
     strlcpy(wifiPassBuf(k), oldPass, mfwifi::PASS_CAP);
@@ -3082,14 +3082,14 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
   bool ok = opened;
-  // Mask FIRST, then the slots: after a power loss at any point every Kimex
-  // slot is either still under its old mask with old/new credentials (re-
-  // provision: both usable while the old password stays valid during
-  // rotation) or newly marked with old/empty/new credentials (first
-  // provision: at worst a failed join, the state before provisioning).
-  // Never new credentials hidden behind an old mask.
-  ok = ok && persistWifiMeta(p);
+  // Credentials FIRST, provisioned mask LAST. After a power loss at any point:
+  // first provision -> the new slots stay unprovisioned (never joined: the
+  // pre-provisioning state, re-run to finish); re-provision -> the slots keep
+  // their old mask bits and hold the old or new group password, both valid
+  // while the rotation procedure keeps the old one on the APs. Never a bit
+  // set over empty credentials (that would be an open-network attempt).
   for (int8_t i = 0; ok && i < mfwifi::FACTORY_LABEL_COUNT; ++i) ok = persistWifiSlot(p, target[i]);
+  ok = ok && persistWifiMeta(p);
   if (!ok) {
     // Restore RAM and NVS; a rollback write that fails is REPORTED, never
     // hidden, so the USB tool stops and the operator re-runs provisioning.
