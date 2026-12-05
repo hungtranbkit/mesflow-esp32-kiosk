@@ -1,5 +1,24 @@
 # ESP Kiosk project context
 
+## Latest handoff — offline op cache: resolver parity + server working set (2026-12-05)
+- #74 (projection resolver for -44) was MERGED by the owner account at 50c7fe4. Independent review then found further parity defects, now fixed in follow-up **PR #78** (`fix/legacy-qr-casefold-utf8-evidence-20261205` @ baaedbe):
+  - `resolve()` folds ASCII case like the server's `upper()`;
+  - the collision evidence (`mayFoldEqual`) is a locale-independent wildcard-pattern intersection: each non-ASCII run may become any text. It is sound for any locale that keeps ASCII in ASCII (assumes not Turkish). Matching stays exact; a miss goes to the online lookup.
+  - Tests: randomized with a random locale map, 3000 rounds × 2.
+- **PR #75** (`feat/working-set-consumer-20261205` @ a7aee55, base #78) is the thin consumer of MESFlow PR #89's `working_set=1` REPLACE (never DELTA):
+  - `esp/mesflow_working_set.h` validates every field. Strict JSON integers; `generated_at` is ISO UTC with calendar checks; `seq` must be present (null or positive); eligible_total >= selected_total; row id/qr/code/station/alias; duplicate ids.
+  - `acceptCatalogOperations()` decides before any row is staged. A reject fails the job and the previous cache, journal and sessions stay.
+  - Online learn obeys the server's `cacheable` from `/api/lookup`. A present non-boolean value fails closed; the status denylist applies only for older servers.
+  - The lookup streaming filter keeps status/po_status/alias_flags/cacheable. This was a real bug: they had been filtered away.
+  - Tests: `tests/host/test_working_set.cpp`; `tools/test_working_set_accept.py`, which runs the REAL extracted code on real JSON with pinned ArduinoJson 7.4.3 (CI clones v7.4.3) and has mutation checks; a `ws_invalid` scenario in the background-job harness.
+- Verified locally at a7aee55: host 31/31, Python 98 OK (1 expected failure). Locked build `es3c28p-n16r8-m910-hugeapp-serial`: app 1,533,520 B, sha256 9336257d…a9c50b3, globals 92,820 B.
+- Independent Codex review: PASS on #78 (baaedbe) and #75 (a7aee55).
+- NOT flashed. No device change. Next steps:
+  - merge #78 (owner);
+  - retarget #75 to main and merge after its CI;
+  - deploy MESFlow #89 before any opted-in firmware;
+  - flash only through the supported procedure, with device preflight.
+
 ## Latest handoff (2026-12-05, -44 "MA CHUA CO CACHE" root cause — draft PR #74)
 - Branch `fix/legacy-qr-ascii-projection-cache-20261205` @ 0f342c2, draft PR #74. Header-only change in `esp/mesflow_operation_cache.h`: `projectionMatches` + `ambiguousAliases` bit 2 (no cache ABI change).
 - Root cause (bench kiosk on main 97bd6f3): the scanner delivered the printable-ASCII projection of a stored non-ASCII legacy `WF|OP|` QR. The server accepts that alias (MESFlow migration 0059) and `/api/lookup` returned 200. But START is local-first (`startSession` → `offlineLookupOperationAndStart`) and re-resolved the scanned text with exact `strcmp` against the learned UTF-8 QR/code → -44. The old host test asserted NOT_FOUND for the projection; it now asserts parity with the server.
