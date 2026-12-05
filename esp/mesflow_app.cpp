@@ -51,6 +51,7 @@
 #endif
 #include "mesflow_wifi_failover_policy.h"
 #include "mesflow_bind_status.h"
+#include "mesflow_setup_entry_policy.h"
 #include "mesflow_kiosk_sleep_policy.h"
 #include "mesflow_sleep_ota_gate.h"
 #include <esp_sleep.h>
@@ -706,6 +707,8 @@ constexpr uint16_t C_INFO    = 0x64BF; // #60A5FA secondary blue
 void clearRuntimeSelection();
 void startSetupPortal(const char* reason);
 static bool setupPortalEntryAllowed();
+static mfsetup::Entry setupPortalEntryDecision();
+static bool handleSetupEntryWaitKey(char key);
 static void redrawProductionUi();
 static void drawRecoveryMenu();
 static void serviceSetupPortalInput();
@@ -2788,6 +2791,10 @@ WiFiUDP discoveryUdp;
 bool setupPortalActive = false;
 static bool setupCancelRequested = false;
 static bool setupResumePending = false;
+// Wi-Fi setup entry waiting for a read-only OTA check to end (loopTask only).
+static mfsetup::Deferred setupEntryDeferred;
+static uint32_t setupRefusalShownAt = 0;   // visible refusal notice, 0 = none
+extern bool recoveryMenuActive;
 static bool setupKeyReleaseRequired = false;
 static bool setupTouchReleaseRequired = false;
 static bool setupTouchTracking = false;
@@ -4046,24 +4053,47 @@ static void handlePhoneConfigCancel() {
   setupCancelRequested = true;  // stop the server only after this callback unwinds
 }
 
+static void redrawSetupEntryOwner() {
+  if (recoveryMenuActive) drawRecoveryMenu();
+  else if (maintenanceMode) drawMaintenanceScreen();
+  else redrawProductionUi();
+}
+
+// Never refuse silently: the operator sees why "Cài đặt Wi-Fi" did not open.
+static void showSetupEntryRefusal(mfsetup::Entry entry) {
+  Serial.printf("[SETUP PORTAL] REFUSED: %s\n", mfsetup::name(entry));
+  drawSimple("CHƯA MỞ ĐƯỢC WI-FI", mfsetup::reasonText(entry), "THỬ LẠI SAU", "", C_ERR);
+  setupRefusalShownAt = millis() | 1u;
+}
+
+static void deferSetupEntry(const char* reason) {
+  if (!setupEntryDeferred.active) {
+    setupEntryDeferred.begin(millis(), reason);
+    Serial.printf("[SETUP PORTAL] WAIT: OTA check in flight; opens when it ends (max %lus) reason=%s\n",
+                  static_cast<unsigned long>(mfsetup::WAIT_OTA_CHECK_MAX_MS / 1000UL), reason);
+  }
+  setupRefusalShownAt = 0;
+  drawSimple("ĐANG MỞ CÀI ĐẶT WI-FI", "CHỜ VÀI GIÂY", "", "# HỦY", C_INFO);
+}
+
 void startSetupPortal(const char* reason) {
   if (setupPortalActive) return;
-  if (!setupPortalEntryAllowed()) {
-    Serial.println("[SETUP PORTAL] REFUSED: active workflow or OTA");
-    if (recoveryMenuActive) drawRecoveryMenu();
-    else if (maintenanceMode) drawMaintenanceScreen();
-    else redrawProductionUi();
-    return;
-  }
+  const mfsetup::Entry entry = setupPortalEntryDecision();
+  if (entry == mfsetup::Entry::WAIT_OTA_CHECK) { deferSetupEntry(reason); return; }
+  if (entry != mfsetup::Entry::ALLOW) { setupEntryDeferred.cancel(); showSetupEntryRefusal(entry); return; }
   portENTER_CRITICAL(&otaSleepMux);
   const bool reserved = otaSleepGate.beginSetup();
   portEXIT_CRITICAL(&otaSleepMux);
   if (!reserved) {
-    if (recoveryMenuActive) drawRecoveryMenu();
-    else if (maintenanceMode) drawMaintenanceScreen();
-    else redrawProductionUi();
+    // Raced with a check that just reserved the gate: wait for it as well.
+    if (otaCheckTaskRunning) { deferSetupEntry(reason); return; }
+    setupEntryDeferred.cancel();
+    showSetupEntryRefusal(mfsetup::Entry::REFUSE_OTA_INSTALL);
     return;
   }
+  setupEntryDeferred.cancel();
+  setupRefusalShownAt = 0;
+  Serial.printf("[SETUP PORTAL] OPEN reason=%s\n", reason);
   setupPortalActive = true;
   setupResumePending = false;
   setupCancelRequested = false;
@@ -8709,6 +8739,11 @@ static void scheduleOtaCheck() {
     return;
   }
   if (otaCheckTaskRunning || !rt.bound || WiFi.status() != WL_CONNECTED || !rt.online) return;
+  // Operator is in the recovery/maintenance menu (or holding *): a check would
+  // hold the OTA reservation and make "Cài đặt Wi-Fi" wait.
+  if (!mfsetup::otaCheckMayStart(recoveryMenuActive || recoveryInfoActive || maintenanceMode ||
+                                 setupPortalActive || wifiSetupHoldActive,
+                                 setupEntryDeferred.active)) return;
   // One background TLS client at a time: never overlap the catalog task.
   if (catalogJobBusy()) return;
   if(!backgroundMemoryAllowed())return;
@@ -10833,6 +10868,7 @@ void handleKeypadKey(char key) {
   Serial.printf("[KEYPAD] phim='%c' state=%s\n", key, stateName(uiState));
 
   if (keypadTestActive) { handleKeypadTestKey(key); return; }
+  if (handleSetupEntryWaitKey(key)) return;
   if (recoveryMenuActive) { handleRecoveryMenuKey(key); return; }
 
   if (maintenanceMode) {
@@ -11119,15 +11155,26 @@ void serviceKeypad() {
   }
 }
 
-static bool setupPortalEntryAllowed() {
+static mfsetup::Entry setupPortalEntryDecision() {
   // A durable offline queue may wait; an in-flight workflow may not be interrupted.
-  return (uiState == UiState::READY || uiState == UiState::OFFLINE) &&
-      !rt.hasWorker && !rt.hasOperation && rt.activeSessionId == 0 && openOpCount == 0 &&
-      !hasPendingTransaction() && !deferredFinishReset && !pendingWebCommandReady &&
-      scannerFrameLength == 0 && !keypadTestActive && !keypadCalibrationRequested &&
-      !keypadCalibrationInProgress && !otaInstallInProgress && !otaCheckTaskRunning &&
-      !otaAvailableSince;
+  // A read-only OTA check is waited out (mesflow_setup_entry_policy.h).
+  mfsetup::Inputs in;
+  in.readyOrOffline = uiState == UiState::READY || uiState == UiState::OFFLINE;
+  in.workflowActive = rt.hasWorker || rt.hasOperation || rt.activeSessionId != 0 || openOpCount != 0 ||
+      deferredFinishReset || pendingWebCommandReady;
+  in.pendingTransaction = hasPendingTransaction();
+  in.scannerFrame = scannerFrameLength != 0;
+  in.keypadService = keypadTestActive || keypadCalibrationRequested || keypadCalibrationInProgress;
+  in.otaInstall = otaInstallInProgress;
+  in.otaUpdateStaged = otaAvailableSince != 0;
+  in.otaCheckRunning = otaCheckTaskRunning;
+  portENTER_CRITICAL(&otaSleepMux);
+  in.otaReservationHeld = otaSleepGate.ota || otaSleepGate.sleeping || otaSleepGate.setup;
+  portEXIT_CRITICAL(&otaSleepMux);
+  return mfsetup::decide(in);
 }
+
+static bool setupPortalEntryAllowed() { return setupPortalEntryDecision() == mfsetup::Entry::ALLOW; }
 
 static void cancelSetupPortal() {
   if (!setupPortalActive) return;
@@ -11160,6 +11207,42 @@ static void cancelSetupPortal() {
   otaSleepGate.endSetup();
   portEXIT_CRITICAL(&otaSleepMux);
   Serial.println("[SETUP PORTAL] CANCEL: configuration unchanged");
+}
+
+// Keypad while a setup entry waits or its refusal notice shows. Any key
+// dismisses the notice (and then acts normally). While waiting, only a cancel
+// key acts and nothing reaches the menu or production. Returns true if consumed.
+static bool handleSetupEntryWaitKey(char key) {
+  setupRefusalShownAt = 0;
+  if (!setupEntryDeferred.active) return false;
+  if (key == '#' || key == '*' || key == '4') {
+    setupEntryDeferred.cancel();
+    Serial.println("[SETUP PORTAL] WAIT cancelled by operator");
+    redrawSetupEntryOwner();
+  }
+  return true;
+}
+
+// loopTask: open a waiting setup entry once the OTA check ends; expire the
+// refusal notice back to the screen that asked (menu, maintenance, production).
+static void serviceSetupEntry() {
+  switch (mfsetup::tick(setupEntryDeferred, otaCheckTaskRunning, millis())) {
+    case mfsetup::Tick::RETRY_ENTRY: {
+      const char* reason = setupEntryDeferred.reason;
+      Serial.println("[SETUP PORTAL] OTA check ended; retrying entry");
+      startSetupPortal(reason);   // re-evaluates every safety guard
+      break;
+    }
+    case mfsetup::Tick::TIMED_OUT:
+      showSetupEntryRefusal(mfsetup::Entry::WAIT_OTA_CHECK);
+      break;
+    default: break;
+  }
+  if (setupRefusalShownAt && !setupPortalActive &&
+      millis() - setupRefusalShownAt >= mfsetup::REFUSAL_NOTICE_MS) {
+    setupRefusalShownAt = 0;
+    redrawSetupEntryOwner();
+  }
 }
 
 static void serviceSetupPortalInput() {
@@ -11770,6 +11853,8 @@ void loop() {
     serviceSetupPortalInput();
     return;  // including the cancel tick: no production touch/key/scan fall-through
   }
+  serviceSetupEntry();
+  if (setupPortalActive) return;
   if (maintenanceMode) {
     readSerialCommands();   // USB only; restricted to 'maintenance exit'/status/help
     serviceKeypad();

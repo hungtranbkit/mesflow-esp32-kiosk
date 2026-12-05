@@ -26,6 +26,8 @@ jobs:
           /tmp/test_keypad_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_bind_status.cpp -o /tmp/test_bind_status
           /tmp/test_bind_status
+          g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_setup_entry_policy.cpp -o /tmp/test_setup_entry_policy
+          /tmp/test_setup_entry_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_maintenance_policy.cpp -o /tmp/test_maintenance_policy
           /tmp/test_maintenance_policy
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_server_credential_policy.cpp -o /tmp/test_server_credential_policy
