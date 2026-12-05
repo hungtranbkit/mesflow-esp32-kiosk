@@ -56,9 +56,12 @@ int main() {
                            "WF|OP|6391 - GH KH\x01NG TAY", "WF|OPID|6391 - GH KHNG TAY", "6391 - GH KHNG TAY"})
     assert(mfoc::resolve(cache,3,"CUT",near)<0);
   {
-    // A stored ASCII label never gains a projection alias (no fuzzy matching).
+    // A stored ASCII label never gains a projection alias (no fuzzy matching),
+    // but it IS matched case-insensitively, exactly like the server's upper().
     mfoc::Operation plain[]={row(83010,"WF|OP|PLAIN-01","P01")};
-    assert(mfoc::resolve(plain,1,"CUT","WF|OP|plain-01")<0);
+    assert(mfoc::resolve(plain,1,"CUT","WF|OP|plain-01")==0);
+    assert(mfoc::resolve(plain,1,"CUT","WF|OP|p01")==0);
+    assert(mfoc::resolve(plain,1,"CUT","WF|OP|PLAIN-0")<0 && mfoc::resolve(plain,1,"CUT","WF|OP|PLAIN 01")<0);
     // Two damaged labels with one projection: both refused, even when the
     // partner fell outside the bounded RAM cache (noteCollisions on overflow).
     auto x=row(83011,"WF|OP|BÀN 70X70","B1"), y=row(83012,"WF|OP|BẢN 70X70","B2");
@@ -150,6 +153,36 @@ int main() {
           const bool serverAmbiguous=serverResolve(all,form).size()>1;
           assert(serverAmbiguous==bool(retained.ambiguousAliases & bit));
         }
+      }
+    }
+  }
+  {
+    // Randomized RESOLVE parity: every row in RAM with collision evidence as
+    // the cache builds it; for random WF|OP| scans resolve() must give the
+    // server's answer -- the unique row, AMBIGUOUS, or NOT_FOUND.
+    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9"};
+    std::mt19937 rng(5);
+    for(int round=0; round<600; ++round){
+      std::vector<mfoc::Operation> all;
+      const int n=1+rng()%5;
+      for(int i=0;i<n;++i){
+        std::string a="WF|OP|", c;
+        for(int k=0,len=1+rng()%3;k<len;++k) a+=parts[rng()%8];
+        for(int k=0,len=1+rng()%3;k<len;++k) c+=parts[rng()%8];
+        all.push_back(row(91000+i,(rng()%4? a : "WF|OPID|"+std::to_string(91000+i)).c_str(),c.c_str()));
+      }
+      for(auto& r:all) for(const auto& o:all) mfoc::noteCollisions(r,o);
+      for(int q=0;q<6;++q){
+        std::string scan="WF|OP|";
+        for(int k=0,len=1+rng()%3;k<len;++k) scan+=parts[rng()%8];
+        if(q==0) scan=all[0].qr; else if(q==1) scan=std::string("WF|OP|")+all[0].code;
+        else if(q==2) scan=proj(all[0].qr);
+        if(!mfoc::legacyQr(scan.c_str())) continue;
+        const auto ids=serverResolve(all,scan);
+        const int got=mfoc::resolve(all.data(),all.size(),"CUT",scan.c_str());
+        if(ids.empty()) assert(got==mfoc::NOT_FOUND);
+        else if(ids.size()>1) assert(got==mfoc::AMBIGUOUS);
+        else assert(got>=0 && all[got].operationId==*ids.begin());
       }
     }
   }

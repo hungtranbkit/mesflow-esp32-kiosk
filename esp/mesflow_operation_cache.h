@@ -60,8 +60,16 @@ inline int operationId(const char* qr) {
 inline bool legacyQr(const char* qr) {
   return qr && !std::strncmp(qr, "WF|OP|", 6) && qr[6];
 }
+// The server compares QR and code case-insensitively (upper()); so do we.
+inline char foldAscii(char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c; }
+inline bool equalsFold(const char* a, const char* b) {
+  if (!a || !b) return false;
+  for (; *a && *b; ++a, ++b)
+    if (foldAscii(*a) != foldAscii(*b)) return false;
+  return !*a && !*b;
+}
 inline bool codeMatches(const Operation& o, const char* qr) {
-  return legacyQr(qr) && o.code[0] && !std::strcmp(o.code, qr + 6);
+  return legacyQr(qr) && o.code[0] && equalsFold(o.code, qr + 6);
 }
 // Server parity with MESFlow qr_identity.resolve_operation_id (migration 0059):
 // some GM65 configurations turn each UTF-8 multibyte character of a legacy
@@ -77,7 +85,6 @@ inline bool printableAscii(const char* s) {
   }
   return true;
 }
-inline char foldAscii(char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c; }
 // Projection of `a` equals projection of `b` (case-folded ASCII).
 inline bool projectionsEqual(const char* a, const char* b) {
   if (!a || !b) return false;
@@ -94,16 +101,10 @@ inline bool projectionMatches(const Operation& o, const char* qr) {
   return legacyQr(qr) && printableAscii(qr) && damagedLegacyQr(o.qr) && projectionsEqual(o.qr, qr);
 }
 inline bool aliasMatches(const Operation& o, const char* qr) {
-  return legacyQr(qr) && (!std::strcmp(o.qr, qr) || codeMatches(o, qr) || projectionMatches(o, qr));
+  return legacyQr(qr) && (equalsFold(o.qr, qr) || codeMatches(o, qr) || projectionMatches(o, qr));
 }
 inline bool sameId(const Operation& a, const Operation& b) {
   return a.operationId > 0 && a.operationId == b.operationId;
-}
-inline bool equalsFold(const char* a, const char* b) {
-  if (!a || !b) return false;
-  for (; *a && *b; ++a, ++b)
-    if (foldAscii(*a) != foldAscii(*b)) return false;
-  return !*a && !*b;
 }
 // Printable-ASCII projection of `src` (bytes outside 0x20..0x7E removed).
 template<size_t N> void projectInto(char (&dst)[N], const char* src) {
@@ -153,7 +154,7 @@ inline int resolve(const Operation* rows, size_t count, const char* station, con
     const auto& o = rows[i];
     if (std::strcmp(o.station, station)) continue;
     if (id ? o.operationId != id : !aliasMatches(o, qr)) continue;
-    if (!id && (((o.ambiguousAliases & 1) && !std::strcmp(o.qr, qr)) ||
+    if (!id && (((o.ambiguousAliases & 1) && equalsFold(o.qr, qr)) ||
                 ((o.ambiguousAliases & 2) && codeMatches(o, qr)) ||
                 ((o.ambiguousAliases & 4) && projectionMatches(o, qr)))) return AMBIGUOUS;
     if (found >= 0 && !sameId(rows[found], o)) return AMBIGUOUS;
