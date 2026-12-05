@@ -64,6 +64,29 @@ class OperationCacheFirmware(unittest.TestCase):
         self.assertTrue('operation["code"] | operation["operation_code"] | "",' in SOURCE, 'cache must consume raw server code')
         self.assertNotIn('rt.operationId, rt.operationCode,', SOURCE)
 
+    def test_server_working_set_consumer_is_thin_and_backward_compatible(self):
+        job = between("static void runCatalogJob(", "static mfcatjob::Owner catalogJobOwner;")
+        # Request: opt in with OUR capacity, never a base (always REPLACE).
+        self.assertIn('/api/kiosk/offline-snapshot?working_set=1&capacity=', SOURCE)
+        self.assertNotIn('since_seq', SOURCE)
+        self.assertIn('char url[sizeof(SERVER_BASE) + 80]', SOURCE)
+        # Same canonical row keys as the legacy array, plus server alias evidence.
+        for key in ("id", "qr", "code", "station_code", "name", "po", "part", "alias_flags"):
+            self.assertIn(f'filter["working_set"]["upserts"][0]["{key}"] = true;', job)
+        # Legacy keys stay filtered so an old server keeps working.
+        self.assertIn('filter["operations"][0]["qr"] = true;', job)
+        self.assertIn(': doc["operations"].as<JsonArray>();', job)
+        # Anything but REPLACE is refused before the cache is touched.
+        refuse = job.index('"fail-working-set-mode"')
+        self.assertLess(refuse, job.index('for (JsonObject x : operations)'))
+        self.assertIn('strcmp(workingSet["mode"] | "", "REPLACE") != 0', job)
+        # Server evidence only ADDS ambiguity, limited to the mfoc bits.
+        self.assertIn('incoming.ambiguousAliases |= static_cast<uint32_t>(x["alias_flags"] | 0) & 7U;', job)
+        # Capacity is still enforced locally; the server bound is not trusted.
+        self.assertIn('if (operationCacheCount < operationCacheCapacity) operationCache[operationCacheCount++] = incoming;', job)
+        # Staged replace path unchanged (journal/sessions are separate files).
+        self.assertIn('saveArray(OP_CACHE_STAGED_FILE, operationCache, operationCacheCount)', job)
+
     def test_existing_replay_uses_persisted_identity_only(self):
         replay = between("bool syncOneOfflineEvent(){", "bool convertPendingTransactionToOfflineQueue")
         self.assertIn('x["operation_qr"]=e.operationQr', replay)

@@ -4542,7 +4542,7 @@ static const char* OP_CACHE_STAGED_FILE = "/operations.bin.staged";
 constexpr uint8_t kCatalogJobLogLines = 16;
 constexpr size_t kCatalogJobLogLen = 120;
 struct CatalogJobInput {
-  char url[sizeof(SERVER_BASE) + 40] = "";
+  char url[sizeof(SERVER_BASE) + 80] = "";  // path + working-set query
   char stationCode[sizeof(STATION_CODE)] = "";
   char deviceId[sizeof(DEVICE_ID)] = "";
   char deviceUuid[sizeof(DEVICE_UUID)] = "";
@@ -4745,6 +4745,20 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   filter["operations"][0]["name"] = true;
   filter["operations"][0]["po"] = true;
   filter["operations"][0]["part"] = true;
+  // Server-owned working set (MESFlow kiosk_working_set). Same row keys plus
+  // the server's alias evidence; older servers simply omit the object.
+  filter["working_set"]["mode"] = true;
+  filter["working_set"]["seq"] = true;
+  filter["working_set"]["revision"] = true;
+  filter["working_set"]["eligible_total"] = true;
+  filter["working_set"]["upserts"][0]["id"] = true;
+  filter["working_set"]["upserts"][0]["code"] = true;
+  filter["working_set"]["upserts"][0]["station_code"] = true;
+  filter["working_set"]["upserts"][0]["qr"] = true;
+  filter["working_set"]["upserts"][0]["name"] = true;
+  filter["working_set"]["upserts"][0]["po"] = true;
+  filter["working_set"]["upserts"][0]["part"] = true;
+  filter["working_set"]["upserts"][0]["alias_flags"] = true;
 
   const size_t jsonCapacity = (psramFound() && ESP.getFreePsram() > 128U * 1024U)
                                 ? 384U * 1024U : 96U * 1024U;
@@ -4802,7 +4816,22 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   if (catalogCancelled(in)) { catalogJobFail(out, "cancelled", "Huy cap nhat catalog"); return; }
 
   JsonArray workers = doc["workers"].as<JsonArray>();
-  JsonArray operations = doc["operations"].as<JsonArray>();
+  // Thin consumer: this firmware never presents a base, so a working-set
+  // server always answers REPLACE with at most our capacity, already chosen
+  // and ordered by the server. Anything else is refused (keep old cache).
+  JsonObject workingSet = doc["working_set"].as<JsonObject>();
+  const bool serverWorkingSet = !workingSet.isNull();
+  if (serverWorkingSet && strcmp(workingSet["mode"] | "", "REPLACE") != 0) {
+    LittleFS.remove(tempPath);
+    catalogJobFail(out, "fail-working-set-mode", "Working set khong phai REPLACE");
+    return;
+  }
+  JsonArray operations = serverWorkingSet ? workingSet["upserts"].as<JsonArray>()
+                                          : doc["operations"].as<JsonArray>();
+  if (serverWorkingSet)
+    catalogJobLog(out, "CATDBG working_set seq=%u eligible=%u selected=%u cap=%u",
+                  static_cast<unsigned>(workingSet["seq"] | 0), static_cast<unsigned>(workingSet["eligible_total"] | 0),
+                  static_cast<unsigned>(operations.size()), static_cast<unsigned>(in.operationCapacity));
   safeCopy(out.revision, sizeof(out.revision), doc["revision"] | "unknown");
   out.workersJson = workers.size();
   out.operationsJson = operations.size();
@@ -4850,6 +4879,8 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
     safeCopy(incoming.po, sizeof(incoming.po), x["po"] | "");
     safeCopy(incoming.part, sizeof(incoming.part), x["part"] | "");
     incoming.cachedEpoch = epoch;
+    // Server evidence covers rows we never receive (bit semantics = mfoc).
+    incoming.ambiguousAliases |= static_cast<uint32_t>(x["alias_flags"] | 0) & 7U;
     // Inspect even overflow rows: dropping a duplicate must not make a legacy
     // alias appear unique in the bounded cache.
     for (uint16_t i = 0; i < operationCacheCount; ++i) {
@@ -4911,7 +4942,9 @@ static bool prepareCatalogJob(CatalogJobInput& in, CatalogJobOutput& out, void (
   String base = String(SERVER_BASE);
   base.trim();
   while (base.endsWith("/")) base.remove(base.length() - 1);
-  safeCopy(in.url, sizeof(in.url), (base + "/api/kiosk/offline-snapshot").c_str());
+  // Ask the server for exactly what fits: it chooses and orders the rows.
+  safeCopy(in.url, sizeof(in.url), (base + "/api/kiosk/offline-snapshot?working_set=1&capacity=" +
+                                    String(static_cast<unsigned>(operationCacheCapacity))).c_str());
   safeCopy(in.stationCode, sizeof(in.stationCode), STATION_CODE);
   safeCopy(in.deviceId, sizeof(in.deviceId), DEVICE_ID);
   safeCopy(in.deviceUuid, sizeof(in.deviceUuid), DEVICE_UUID);
