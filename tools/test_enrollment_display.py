@@ -50,6 +50,8 @@ unsigned bootId = 1;
 std::string String(unsigned value, int = 10) { return std::to_string(value); }
 int esp_reset_reason() { return 1; }
 const void* inactiveOtaPartition() { return nullptr; }
+#include "mesflow_bind_status.h"
+mfbind::Block bindBlock = mfbind::Block::NONE;  // display-only bind refusal (#bind-visible)
 bool enrollmentPending = true, suppressNetworkUiErrors = false;
 char enrollmentCode[7] = "74C150";
 bool credentialSaveOk = true, credentialSaved = false, posted = true;
