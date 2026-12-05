@@ -117,3 +117,25 @@ def test_kimex_group_is_post_only_and_never_echoes_password():
     assert 'response["password"]' not in handler and "setupWeb.arg(\"password\")" not in handler
     page = source.split("static String setupPage() {", 1)[1].split("\n}\n", 1)[0]
     assert "Cấu hình 4 WiFi Kimex" in page and "p.value=''" in page
+
+
+def test_kimex_usb_command_is_usb_only_and_silent():
+    source = SOURCE.read_text()
+    remote = source.split("static String executeRemoteCommand(", 1)[1].split("\nstatic ", 1)[0]
+    assert "wifi-kimex-set" not in remote and "wifi-set" not in remote
+    command = source.split('if (cmd.startsWith("wifi-kimex-set ")) {', 1)[1].split('if (cmd.startsWith("wifi-set "))', 1)[0]
+    assert "setFactoryGroupPassword(pw, error)" in command
+    for line in command.splitlines():
+        if "printf" in line or "println" in line:
+            assert "pw" not in line.replace("[WIFI-KIMEX]", ""), line
+
+
+def test_app_only_ota_never_writes_wifi_or_config_namespace():
+    source = SOURCE.read_text()
+    start = source.rindex("\n", 0, source.index("Update.begin(otaExpectedSize, U_FLASH)"))
+    fn_start = source.rindex("\nbool ", 0, start) if "\nbool " in source[:start] else 0
+    fn_start = max(fn_start, source.rindex("\nstatic ", 0, start))
+    body = source[fn_start:source.index("\n}\n", start)]
+    assert "U_SPIFFS" not in body
+    for forbidden in ('"mesflow_cfg"', "wifi_ssid", "wifi_pass", "wifi_prov", ".clear()", "nvs_erase"):
+        assert forbidden not in body

@@ -4093,7 +4093,10 @@ void startSetupPortal(const char* reason) {
   }
   setupWeb.begin();
 
-  drawSimple("CÀI ĐẶT WI-FI", setupApSsid, "MỞ 192.168.4.1", "KHÔNG LƯU KHI QUAY LẠI", C_INFO);
+  // Protected AP; its access key is shown only on this local screen.
+  char setupKeyLine[40];
+  snprintf(setupKeyLine, sizeof(setupKeyLine), "MK: %s", SETUP_AP_PASSWORD);
+  drawSimple("CÀI ĐẶT WI-FI", setupApSsid, setupKeyLine, "MỞ 192.168.4.1", C_INFO);
   tft.fillRoundRect(SETUP_BACK_X, SETUP_BACK_Y, SETUP_BACK_W, SETUP_BACK_H, 6, C_PANEL);
   tft.drawRoundRect(SETUP_BACK_X, SETUP_BACK_Y, SETUP_BACK_W, SETUP_BACK_H, 6, C_TEXT);
   drawCenteredTextFit("#: Quay lại", SETUP_BACK_X, SETUP_BACK_Y, SETUP_BACK_W,
@@ -8829,6 +8832,7 @@ static void consolePrintHelp() {
   Serial.println("wifi-scan                 : quet cac WiFi 2.4 GHz quanh kiosk");
   Serial.println("wifi-set {json}           : luu primary va toi da hai fallback (USB)");
   Serial.println("wifi-set {\"slot\":N,...}  : nhap mat khau cho slot N=1..8 (giu SSID neu bo trong; open:true = mang mo)");
+  Serial.println("wifi-kimex-set {json}     : 1 mat khau cho 4 WiFi Kimex (USB; dung tools/usb_wifi_group_install.py)");
   Serial.println("clear-token               : xoa kiosk token, giu WiFi/server");
   Serial.println("clear-config              : xoa WiFi/server/device/token, giu du lieu offline");
   Serial.println("clear-cache               : xoa worker/operation cache, giu queue/session");
@@ -9172,6 +9176,17 @@ static bool handleConsoleCommand(String line) {
                     static_cast<long>(WiFi.RSSI(i)), static_cast<long>(WiFi.channel(i)),
                     WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? " OPEN" : "");
     WiFi.scanDelete();
+    return true;
+  }
+  // USB only (not in the LAN console). Input is logged as a byte count only.
+  if (cmd.startsWith("wifi-kimex-set ")) {
+    DynamicJsonDocument doc(256);
+    if (deserializeJson(doc, line.substring(15))) { Serial.println("[WIFI-KIMEX] REFUSED: invalid JSON"); return true; }
+    String pw = doc["password"] | "", error;
+    const bool ok = setFactoryGroupPassword(pw, error);
+    for (size_t i = 0; i < pw.length(); ++i) pw.setCharAt(i, '\0');
+    if (ok) Serial.println("[WIFI-KIMEX] OK: 4 Kimex networks saved; reboot to apply.");
+    else Serial.printf("[WIFI-KIMEX] REFUSED: %s\n", error.c_str());
     return true;
   }
   if (cmd.startsWith("wifi-set ")) {
