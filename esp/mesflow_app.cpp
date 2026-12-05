@@ -8896,9 +8896,10 @@ static bool resetWifiSlotsToFactoryLabels() {
   wifiProvisioned = provisioned;
   Preferences temp;
   if (!temp.begin("mesflow_cfg", false)) return false;
-  bool ok = true;
-  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(temp, k) && ok;
-  ok = persistWifiMeta(temp) && ok;
+  // Bits being cleared go FIRST (then the erased credentials): a power loss
+  // can never leave a provisioned bit over an erased password.
+  bool ok = persistWifiMeta(temp);
+  for (int8_t k = 0; ok && k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(temp, k);
   temp.end();
   if (!ok) Serial.println("[WIFI] RESET FAILED: NVS write error; stored Wi-Fi may be unchanged");
   return ok;

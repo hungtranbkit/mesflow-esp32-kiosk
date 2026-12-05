@@ -157,3 +157,12 @@ def test_slot_write_credentials_first_and_reports_rollback():
     assert "clearingBit ? (persistWifiMeta(p) && persistWifiSlot(p, k))" in fn
     assert ": (persistWifiSlot(p, k) && persistWifiMeta(p))" in fn
     assert "rollback incomplete" in fn and "rollbackOk = false" in fn
+
+
+
+def test_reset_clears_mask_before_erasing_credentials():
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    fn = src[src.index("static bool resetWifiSlotsToFactoryLabels() {"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert fn.index("bool ok = persistWifiMeta(temp);") < fn.index("ok = persistWifiSlot(temp, k);")
+    assert "return ok;" in fn
