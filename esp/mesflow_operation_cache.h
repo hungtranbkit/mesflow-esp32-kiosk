@@ -31,7 +31,7 @@ struct Operation {
   uint32_t cachedEpoch = 0;
   int32_t operationId = 0;
   char code[96] = "";
-  uint32_t ambiguousAliases = 0; // bit 0: stored QR; bit 1: code QR
+  uint32_t ambiguousAliases = 0; // bit 0: stored QR; bit 1: code QR; bit 2: ASCII projection
   uint32_t checksum = 0;
 };
 static_assert(sizeof(LegacyOperation) == 292, "v1 cache ABI changed");
@@ -63,8 +63,38 @@ inline bool legacyQr(const char* qr) {
 inline bool codeMatches(const Operation& o, const char* qr) {
   return legacyQr(qr) && o.code[0] && !std::strcmp(o.code, qr + 6);
 }
+// Server parity with MESFlow qr_identity.resolve_operation_id (migration 0059):
+// some GM65 configurations turn each UTF-8 multibyte character of a legacy
+// label into control bytes, which the UART reader drops. What arrives is the
+// printable-ASCII projection of the stored QR. The server accepts exactly that
+// projection (bytes outside 0x20..0x7E removed, ASCII case folded) of a stored
+// NON-ASCII `WF|OP|` QR, and fails closed on any collision. Never fuzzy.
+inline bool printableAscii(const char* s) {
+  if (!s) return false;
+  for (; *s; ++s) {
+    const unsigned char c = static_cast<unsigned char>(*s);
+    if (c < 0x20 || c > 0x7e) return false;
+  }
+  return true;
+}
+inline char foldAscii(char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c; }
+// Projection of `a` equals projection of `b` (case-folded ASCII).
+inline bool projectionsEqual(const char* a, const char* b) {
+  if (!a || !b) return false;
+  for (;;) {
+    while (*a && (static_cast<unsigned char>(*a) < 0x20 || static_cast<unsigned char>(*a) > 0x7e)) ++a;
+    while (*b && (static_cast<unsigned char>(*b) < 0x20 || static_cast<unsigned char>(*b) > 0x7e)) ++b;
+    if (!*a || !*b) return !*a && !*b;
+    if (foldAscii(*a) != foldAscii(*b)) return false;
+    ++a; ++b;
+  }
+}
+inline bool damagedLegacyQr(const char* qr) { return legacyQr(qr) && !printableAscii(qr); }
+inline bool projectionMatches(const Operation& o, const char* qr) {
+  return legacyQr(qr) && printableAscii(qr) && damagedLegacyQr(o.qr) && projectionsEqual(o.qr, qr);
+}
 inline bool aliasMatches(const Operation& o, const char* qr) {
-  return legacyQr(qr) && (!std::strcmp(o.qr, qr) || codeMatches(o, qr));
+  return legacyQr(qr) && (!std::strcmp(o.qr, qr) || codeMatches(o, qr) || projectionMatches(o, qr));
 }
 inline bool sameId(const Operation& a, const Operation& b) {
   return a.operationId > 0 && a.operationId == b.operationId;
@@ -78,6 +108,13 @@ inline void noteCollisions(Operation& retained, const Operation& other) {
       ((!std::strcmp(retained.code, other.code)) ||
        codeMatches(retained, other.qr)))
     retained.ambiguousAliases |= 2;
+  // bit 2: the ASCII projection of a damaged legacy QR is shared with another
+  // row (its exact QR, its code alias or its own projection). The server
+  // refuses such a scan on the union, so the cache must too.
+  if (damagedLegacyQr(retained.qr) &&
+      ((legacyQr(other.qr) && projectionsEqual(retained.qr, other.qr)) ||
+       (other.code[0] && projectionsEqual(retained.qr + 6, other.code))))
+    retained.ambiguousAliases |= 4;
 }
 inline int resolve(const Operation* rows, size_t count, const char* station, const char* qr) {
   if (!station || !station[0] || !qr) return NOT_FOUND;
@@ -89,7 +126,8 @@ inline int resolve(const Operation* rows, size_t count, const char* station, con
     if (std::strcmp(o.station, station)) continue;
     if (id ? o.operationId != id : !aliasMatches(o, qr)) continue;
     if (!id && (((o.ambiguousAliases & 1) && !std::strcmp(o.qr, qr)) ||
-                ((o.ambiguousAliases & 2) && codeMatches(o, qr)))) return AMBIGUOUS;
+                ((o.ambiguousAliases & 2) && codeMatches(o, qr)) ||
+                ((o.ambiguousAliases & 4) && projectionMatches(o, qr)))) return AMBIGUOUS;
     if (found >= 0 && !sameId(rows[found], o)) return AMBIGUOUS;
     if (found < 0) found = static_cast<int>(i);
   }
