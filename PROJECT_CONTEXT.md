@@ -1,5 +1,12 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-05, -44 "MA CHUA CO CACHE" root cause — draft PR #74)
+- Branch `fix/legacy-qr-ascii-projection-cache-20261205` @ 0f342c2, draft PR #74. Header-only change in `esp/mesflow_operation_cache.h`: `projectionMatches` + `ambiguousAliases` bit 2 (no cache ABI change).
+- Root cause (bench kiosk on main 97bd6f3): the scanner delivered the printable-ASCII projection of a stored non-ASCII legacy `WF|OP|` QR. The server accepts that alias (MESFlow migration 0059) and `/api/lookup` returned 200. But START is local-first (`startSession` → `offlineLookupOperationAndStart`) and re-resolved the scanned text with exact `strcmp` against the learned UTF-8 QR/code → -44. The old host test asserted NOT_FOUND for the projection; it now asserts parity with the server.
+- Verified: 30/30 standalone host C++ tests, 96 Python firmware tests OK, locked hugeapp-serial build OK (app 1,526,912 B, sha256 31c1bb3e…b672b6be). The new test fails on main. PR CI `cache-tests` passes. NOT flashed, NOT released.
+- Open, not in #74: the server snapshot sends all eligible ops (1185 on the test VPS, ~336 KB) in `po.code,o.code` order and firmware keeps the first 320 (`MAX_CACHED_OPERATIONS`). 865 ops are never offline-cacheable; online scans are learned one at a time. The owner's target architecture is a server-owned, capacity-aware, versioned working set (MESFlow side); no code exists for it yet.
+- Firmware exact/code matching is still case-sensitive while the server is case-insensitive (fails closed; left as is).
+
 ## Latest handoff (2026-12-04, PR reconciliation and current-main release candidate)
 - Current main is `e972e51f72deceb4e077b57451631c5829406caa` (PR #71 merged; CI passed). The stack fix `2d7934aa3a66cd6a922e628e0d0a4049ef853c1f` is already present on main.
 - Flashed build `5a342f1588` had a `loopTask` canary panic after offline sync. Its old POST path used 384 B URL + 2,048 B JSON stack arrays and a copied `String`; current `httpPostJson()` uses checked bounded internal heap. Captured ELF was unavailable for symbolication.
