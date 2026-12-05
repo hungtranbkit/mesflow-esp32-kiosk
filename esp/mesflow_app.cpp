@@ -52,6 +52,7 @@
 #include "mesflow_wifi_failover_policy.h"
 #include "mesflow_bind_status.h"
 #include "mesflow_setup_entry_policy.h"
+#include "mesflow_lookup_key_buffer.h"
 #include "mesflow_kiosk_sleep_policy.h"
 #include "mesflow_sleep_ota_gate.h"
 #include <esp_sleep.h>
@@ -709,6 +710,10 @@ void startSetupPortal(const char* reason);
 static bool setupPortalEntryAllowed();
 static mfsetup::Entry setupPortalEntryDecision();
 static bool handleSetupEntryWaitKey(char key);
+static bool beginLookupKeyCapture(uint32_t generation);
+static void endLookupKeyCapture(bool capturing);
+static void applyLookupKeys(uint32_t generation, bool lookupOk);
+static uint32_t lookupKeyGeneration = 0;   // one per employee lookup (loopTask)
 static void redrawProductionUi();
 static void drawRecoveryMenu();
 static void serviceSetupPortalInput();
@@ -7200,13 +7205,16 @@ void setUi(UiState next) {
     case UiState::READY: drawReady(); break;
     case UiState::LOOKUP_WORKER:
       // Giữ nguyên màn QUÉT THẺ trong lúc lookup; có kết quả thì chuyển thẳng sang nhân viên.
+      // The footer shows at once that the badge was received (lookup ~2.5 s).
       redrawHeaderOnly = true;
+      drawFooter("ĐANG KIỂM TRA THẺ...");
       break;
     case UiState::WORKER_OK: drawWorker(); break;
 
     case UiState::LOOKUP_OPERATION:
       // Giu man hinh nhan vien trong luc lookup Operation.
       redrawHeaderOnly = true;
+      drawFooter("ĐANG KIỂM TRA MÃ...");
       break;
 
     case UiState::OPERATION_OK:
@@ -9676,7 +9684,19 @@ void handleSerialLine(String line) {
         return;
       }
       clearRuntimeSelection();
-      if (!lookupQr(line.c_str(), true)) return;   // fills openOps (server + unsynced local) and picks the screen
+      // The lookup blocks loopTask (~2.5 s measured). Keys typed meanwhile are
+      // captured by the keypad sampler and replayed only into this scan's
+      // quantity screen (mesflow_lookup_key_buffer.h).
+      const uint32_t keyGeneration = ++lookupKeyGeneration;
+      const uint32_t lookupStartedAt = millis();
+      const bool capturing = beginLookupKeyCapture(keyGeneration);
+      const bool lookupOk = lookupQr(line.c_str(), true);   // fills openOps (server + unsynced local) and picks the screen
+      endLookupKeyCapture(capturing);
+      Serial.printf("[LOOKUP TIMING] employee lookup_ms=%lu ok=%d ui=%s\n",
+                    static_cast<unsigned long>(millis() - lookupStartedAt), lookupOk ? 1 : 0,
+                    stateName(uiState));
+      applyLookupKeys(keyGeneration, lookupOk);
+      if (!lookupOk) return;
       mfls::recordWorkflowOutcome(lastScan.workflowOutcome, true);
     }
     if (rt.activeSessionId != 0) {
@@ -11002,6 +11022,90 @@ static void serviceKeypadPresence() {
   // started exclusively by an explicit maintenance/serial request.
   if (keypadMappingReady && keypadWantsCalibration && strcmp(keypadCalibrationReason, "UNKNOWN_KEY_PAIR") != 0) keypadWantsCalibration = false;
 #endif
+}
+
+// ---- Keypad sampler for the blocking employee lookup -----------------------
+// loopTask hands the I2C bus to this task for exactly the lookup window and
+// takes it back (waiting for the task to finish its scan) before touching I2C
+// again. Never runs concurrently with any other keypad/touch I2C access.
+static mflkb::Buffer lookupKeys;
+static mflkb::Debounce lookupKeyDebounce;
+static TaskHandle_t keypadSamplerHandle = nullptr;
+static SemaphoreHandle_t keypadSamplerStart = nullptr, keypadSamplerDone = nullptr;
+static volatile bool keypadSamplerStop = false;
+static bool keypadSamplerBroken = false;
+
+static void keypadSamplerWorker(void*) {
+  for (;;) {
+    xSemaphoreTake(keypadSamplerStart, portMAX_DELAY);
+    while (!keypadSamplerStop) {
+      const int pair = scanKeypadPair();
+      const char key = lookupKeyDebounce.sample(pair, millis(), [](int p) {
+        return keypadPairToKey(static_cast<uint8_t>(p));
+      });
+      if (key) lookupKeys.push(key);
+      vTaskDelay(pdMS_TO_TICKS(12));
+    }
+    xSemaphoreGive(keypadSamplerDone);
+  }
+}
+
+static bool beginLookupKeyCapture(uint32_t generation) {
+  if (!keypadAvailable || !keypadMappingReady || keypadTestActive || keypadSamplerBroken) return false;
+  if (!keypadSamplerHandle) {
+    keypadSamplerStart = xSemaphoreCreateBinary();
+    keypadSamplerDone = xSemaphoreCreateBinary();
+    if (!keypadSamplerStart || !keypadSamplerDone ||
+        xTaskCreatePinnedToCore(keypadSamplerWorker, "mesflow-keys", 4096, nullptr, 2,
+                                &keypadSamplerHandle, 1) != pdPASS) {
+      keypadSamplerBroken = true;
+      Serial.println("[LOOKUP KEYS] sampler unavailable; keys during lookup are not captured");
+      return false;
+    }
+  }
+  lookupKeys.begin(generation);
+  lookupKeyDebounce.candidate = keypadCandidatePair;   // a key still held from before is not new
+  lookupKeyDebounce.emitted = keypadEmittedPair;
+  lookupKeyDebounce.since = millis();
+  keypadSamplerStop = false;
+  xSemaphoreGive(keypadSamplerStart);
+  return true;
+}
+
+static void endLookupKeyCapture(bool capturing) {
+  if (!capturing) return;
+  keypadSamplerStop = true;
+  // One scan is 8 short I2C transactions; Wire timeouts bound it well below this.
+  if (xSemaphoreTake(keypadSamplerDone, pdMS_TO_TICKS(2000)) != pdTRUE) {
+    keypadSamplerBroken = true;   // never hand the bus out again
+    keypadAvailable = false;      // and do not touch it until the normal re-probe
+    keypadLastProbeAt = millis();
+    Serial.println("[LOOKUP KEYS] sampler did not stop; keypad re-probe scheduled");
+    return;
+  }
+  keypadCandidatePair = lookupKeyDebounce.candidate;  // continue debounce where the sampler left it
+  keypadEmittedPair = lookupKeyDebounce.emitted;
+  keypadCandidateSince = millis();
+}
+
+static void applyLookupKeys(uint32_t generation, bool lookupOk) {
+  mflkb::Outcome outcome;
+  outcome.generation = generation;
+  outcome.lookupOk = lookupOk;
+  outcome.quantityScreen = uiState == UiState::INPUT_GOOD;
+  outcome.sessionSelected = rt.hasWorker && rt.activeSessionId != 0;
+  const mflkb::Verdict verdict = mflkb::decide(lookupKeys, outcome);
+  if (lookupKeys.hasInput())
+    Serial.printf("[LOOKUP KEYS] verdict=%s digits=%u confirm_ignored=%u other_ignored=%u overflow=%d\n",
+                  mflkb::name(verdict), static_cast<unsigned>(lookupKeys.count),
+                  static_cast<unsigned>(lookupKeys.submitDropped),
+                  static_cast<unsigned>(lookupKeys.otherDropped), lookupKeys.overflow ? 1 : 0);
+  if (verdict == mflkb::Verdict::APPLY) {
+    // Same path as typing after the screen appeared; '#' is never replayed.
+    keypadBufferState = static_cast<uint8_t>(uiState);
+    for (uint8_t i = 0; i < lookupKeys.count; ++i) handleKeypadKey(lookupKeys.digits[i]);
+  }
+  lookupKeys.begin(0);   // exactly once
 }
 
 void serviceKeypad() {
