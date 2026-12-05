@@ -1,5 +1,6 @@
 // Execute production poll, scheduler, worker cleanup and reconnect reset code.
 #include <cstdint>
+#include <initializer_list>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <variant>
 #include <mutex>
 #include "mesflow_sleep_ota_gate.h"
+#include "mesflow_setup_entry_policy.h"
 #define assert(c) do { if (!(c)) { std::fprintf(stderr, "BEHAVIOR ASSERTION: %s line %d\n", #c, __LINE__); std::_Exit(77); } } while (false)
 struct DynamicJsonDocument {
   using Value=std::variant<bool,long,std::string>;
@@ -40,6 +42,10 @@ uint32_t lastUserActionAt=0;
 bool backgroundMemoryAllowed() { return memoryAllowed; }
 bool catalogBusy=false;
 bool catalogJobBusy() { return catalogBusy; }  // #50 background catalog job
+// Operator menus / setup entry: the OTA check must not start under them.
+bool recoveryMenuActive=false, recoveryInfoActive=false, maintenanceMode=false;
+bool setupPortalActive=false, wifiSetupHoldActive=false;
+mfsetup::Deferred setupEntryDeferred;
 std::string agent="https://agent.example";
 const char* otaAgentBase() { return agent.c_str(); }
 const char MESFLOW_ROOT_CA_PEM[]="test-ca";
@@ -110,6 +116,13 @@ int main() {
   // #50: never start a second background TLS client while the catalog job runs.
   { reset(); catalogBusy=true; scheduleOtaCheck(); assert(taskCreates==0 && !otaSleepGate.ota);
     catalogBusy=false; scheduleOtaCheck(); assert(taskCreates==1); }
+  // Settings (recovery/maintenance menu, '*' hold, setup portal or a waiting
+  // Wi-Fi entry) defers the passive check: option 3 never meets a held gate.
+  for (bool* flag : {&recoveryMenuActive, &recoveryInfoActive, &maintenanceMode,
+                     &setupPortalActive, &wifiSetupHoldActive, &setupEntryDeferred.active}) {
+    reset(); *flag=true; scheduleOtaCheck(); assert(taskCreates==0 && !otaSleepGate.ota);
+    *flag=false; scheduleOtaCheck(); assert(taskCreates==1);
+  }
   // Reconnect consumes the edge while a reservation is held, without touching
   // an in-flight result or its successful/retry cadence after completion.
   for (bool success : {false,true}) {

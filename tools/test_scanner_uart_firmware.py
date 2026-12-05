@@ -41,10 +41,12 @@ def extracted(source):
         "static void printScannerAbReport()",
         "static void quarantineScannerAbTail()",
         "static bool serviceScannerAbCapture() {",
+        "struct QrDiagFinish {",
         "void dispatchScannerFrame(const char* reason)",
         "void readScannerCommands() {",
     ]
-    result = "\n".join(function(source, signature) for signature in signatures)
+    result = "\n".join(function(source, signature) + (";" if signature.startswith("struct ") else "")
+                       for signature in signatures)
     begin = source.index('  {\n    Preferences p; p.begin("mesflow_cfg", true);\n    const uint32_t stored')
     end = source.index("  delay(100);", begin)
     return result + "\nvoid loadSavedScannerForTest() {\n" + source[begin:end] + "}\n"

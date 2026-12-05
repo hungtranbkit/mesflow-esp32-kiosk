@@ -11,6 +11,7 @@
 #include "mesflow_last_scan_policy.h"
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_ab.h"
+#include "mesflow_qr_diag.h"
 mfscanab::Capture scannerAbCapture;
 bool scannerAbDraining=false;
 uint32_t scannerAbDrainAt=0;
@@ -144,7 +145,12 @@ uint32_t otaScanRefusedAt = 0, scannerHttpGeneration = 0;
 enum class UiState { READY, OTHER };
 UiState uiState = UiState::READY;
 struct Runtime { bool hasWorker = false, hasOperation = false; int activeSessionId = 0; } rt;
-struct LastScan { mfls::Result result = mfls::Result::NONE; mfls::Summary summary; } lastScan;
+struct LastScan { mfls::Result result = mfls::Result::NONE; mfls::Summary summary; int httpStatus = 0; uint32_t lookupMs = 0; } lastScan;
+mfqrdiag::Ring qrDiagRing;
+mfqrdiag::Screen qrDiagScreen;
+uint32_t qrDiagFinishSeq = 0;
+unsigned qrDiagDraws = 0;
+void drawQrDiagScreen() { ++qrDiagDraws; }
 struct LastScanCompletion {
   bool active = false;
   uint32_t startedAt = 0, previousHttpGeneration = 0;
@@ -333,6 +339,19 @@ int main() {
   assert(scannerUartPolicy.streak == 0 && scannerUartPolicy.recoveries == 0);
   assert(nvsWrites == 1); // Duplicate evidence must not cause repeated flash writes.
   clockMs += 3001; frame(qr); assert(businessCalls == 2);
+  // QR diagnostic ring: every frame recorded (badge masked); with the screen
+  // open a valid QR is captured DIAG_ONLY and never reaches the workflow.
+  assert(qrDiagRing.count() >= 3 && qrDiagRing.at(0)->finished && !qrDiagRing.at(0)->diagOnly);
+  reset(); qrDiagScreen.open(clockMs);
+  const unsigned drawsBefore = qrDiagDraws;
+  frame("WF|OPID|3584"); frame("WF|EMP|NV0042");
+  assert(businessCalls == 0 && qrDiagDraws >= drawsBefore + 2);
+  assert(qrDiagRing.at(0)->diagOnly && std::string(qrDiagRing.at(0)->result) == "DIAG_ONLY");
+  assert(std::string(qrDiagRing.at(0)->masked) == "WF|EMP|**42" && !qrDiagRing.at(0)->full[0]);
+  assert(std::string(qrDiagRing.at(1)->full) == "WF|OPID|3584" && qrDiagRing.at(1)->cr);
+  assert(logs.find("NV0042") == std::string::npos);
+  qrDiagScreen.close(); clockMs += 3001; frame("WF|OPID|3584");
+  assert(businessCalls == 1 && !qrDiagRing.at(0)->diagOnly && qrDiagRing.at(0)->finished);
   reset(); burst(); frame("not a QR");
   assert(!scannerUartPolicy.confirmed && scannerUartPolicy.streak == 1 && businessCalls == 0);
   assert(lastScan.result == mfls::Result::UNKNOWN && lastScan.summary.kind == mfls::Kind::OTHER);
