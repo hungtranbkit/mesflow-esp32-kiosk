@@ -166,3 +166,12 @@ def test_reset_clears_mask_before_erasing_credentials():
     fn = fn[:fn.index("\n}\n")]
     assert fn.index("bool ok = persistWifiMeta(temp);") < fn.index("ok = persistWifiSlot(temp, k);")
     assert "return ok;" in fn
+
+
+
+def test_slot_json_validated_before_narrowing():
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    assert 'static_cast<int8_t>((doc["slot"]' not in src
+    assert src.count('wifiSlotIndexFromJson(doc["slot"] | 0L)') == 2
+    fn = src[src.index("static int8_t wifiSlotIndexFromJson(long slot) {"):]
+    assert "slot >= 1 && slot <= mfwifi::SLOT_COUNT" in fn[:fn.index("\n}\n")]

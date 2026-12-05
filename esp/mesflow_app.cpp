@@ -3005,6 +3005,12 @@ static void migrateWifiSlotsInNvs() {
 // Local, person-entered change to ONE Wi-Fi slot (USB `wifi-set {"slot":N}` or
 // the phone setup portal). Writes only that slot + mask/version, read back;
 // on failure RAM and NVS keep the previous values. Never logs the password.
+// JSON "slot" (1..8) -> index 0..7, or -1. Validated BEFORE narrowing so a
+// large value (e.g. 257) can never wrap onto slot 1 (review #77 round 8).
+static int8_t wifiSlotIndexFromJson(long slot) {
+  return (slot >= 1 && slot <= mfwifi::SLOT_COUNT) ? static_cast<int8_t>(slot - 1) : -1;
+}
+
 static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const String& password,
                                    bool open, bool clear, String& error) {
   if (k < 0 || k >= mfwifi::SLOT_COUNT) { error = "Slot must be 1..8"; return false; }
@@ -3970,7 +3976,7 @@ static void handlePhoneSlotSave() {
   String error;
   bool ok = false;
   if (deserializeJson(doc, setupWeb.arg("plain"))) error = "JSON không hợp lệ";
-  else ok = setWifiSlotFromRequest(static_cast<int8_t>((doc["slot"] | 0) - 1), doc.containsKey("ssid"),
+  else ok = setWifiSlotFromRequest(wifiSlotIndexFromJson(doc["slot"] | 0L), doc.containsKey("ssid"),
                                    String(doc["ssid"] | ""), String(doc["password"] | ""),
                                    doc["open"] | false, false, error);
   response["ok"] = ok;
@@ -9224,7 +9230,7 @@ static bool handleConsoleCommand(String line) {
     if (deserializeJson(doc, line.substring(9))) { Serial.println("[WIFI-SET] Invalid JSON."); return true; }
     if (doc.containsKey("slot")) {
       String error;
-      const int8_t k = static_cast<int8_t>((doc["slot"] | 0) - 1);
+      const int8_t k = wifiSlotIndexFromJson(doc["slot"] | 0L);
       const bool ok = setWifiSlotFromRequest(k, doc.containsKey("ssid"), String(doc["ssid"] | ""),
                                              String(doc["password"] | ""), doc["open"] | false,
                                              doc["clear"] | false, error);
