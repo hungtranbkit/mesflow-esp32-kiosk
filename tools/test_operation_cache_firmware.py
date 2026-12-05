@@ -95,6 +95,12 @@ class OperationCacheFirmware(unittest.TestCase):
         self.assertIn('mfws::checkMeta(meta, in.operationCapacity, in.lastGeneratedAt)', helper)
         self.assertIn('mfws::checkRow(r, in.stationCode, sizeof(CachedOperation::qr))', helper)
         self.assertIn('mfws::hasDuplicate(ids, n)', helper)
+        # Integers are type-checked, never coerced (320.5 must not pass as 320).
+        self.assertIn("v.is<long>() ? v.as<long>() : invalid", helper)
+        for field in ('workingSet["schema"]', 'workingSet["capacity"]', 'workingSet["selected_total"]',
+                      'x["id"]', 'x["alias_flags"]'):
+            self.assertIn(f"strictInt({field},", helper)
+            self.assertNotIn(f"{field} | ", helper)
         self.assertIn('catalogJobFail(out, "fail-working-set-invalid", why);', helper)
         call = job.index('if (serverWorkingSet && !validateWorkingSetReplace(')
         self.assertLess(call, job.index('CachedOperation* operationCache = out.operations;'))

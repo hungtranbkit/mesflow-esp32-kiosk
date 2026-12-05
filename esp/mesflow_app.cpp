@@ -4950,12 +4950,15 @@ bool __attribute__((noinline)) validateWorkingSetReplace(
     // Whole-or-nothing: validate metadata and EVERY row before anything is
     // staged. A rejected REPLACE keeps the previous cache (and never touches
     // the journal or offline sessions, which live in other files).
+    // Integers must BE JSON integers: 320.5 or "320" is rejected, never
+    // truncated/coerced into a valid-looking value.
+    auto strictInt = [](JsonVariantConst v, long invalid) { return v.is<long>() ? v.as<long>() : invalid; };
     mfws::Meta meta;
     meta.mode = workingSet["mode"] | "";
-    meta.schema = workingSet["schema"] | 0L;
+    meta.schema = strictInt(workingSet["schema"], 0L);
     meta.revision = workingSet["revision"] | "";
-    meta.capacity = workingSet["capacity"] | -1L;
-    meta.selectedTotal = workingSet["selected_total"] | -1L;
+    meta.capacity = strictInt(workingSet["capacity"], -1L);
+    meta.selectedTotal = strictInt(workingSet["selected_total"], -1L);
     meta.rows = operations.isNull() ? 0 : operations.size();
     meta.generatedAt = doc["generated_at"] | "";
     mfws::Verdict verdict = operations.isNull() ? mfws::Verdict::COUNT_MISMATCH
@@ -4967,12 +4970,12 @@ bool __attribute__((noinline)) validateWorkingSetReplace(
       size_t n = 0;
       for (JsonObject x : operations) {
         mfws::Row r;
-        r.id = x["id"] | 0L;
+        r.id = strictInt(x["id"], 0L);
         r.qr = x["qr"] | "";
         r.code = x["code"] | "";
         r.station = x["station_code"] | "";
         r.hasAlias = x["alias_flags"].is<long>();
-        r.alias = x["alias_flags"] | -1L;
+        r.alias = strictInt(x["alias_flags"], -1L);
         verdict = mfws::checkRow(r, in.stationCode, sizeof(CachedOperation::qr));
         if (verdict != mfws::Verdict::OK) break;
         ids[n++] = static_cast<int32_t>(r.id);
