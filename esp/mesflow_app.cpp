@@ -3010,6 +3010,10 @@ static void migrateWifiSlotsInNvs() {
 static int8_t wifiSlotIndexFromJson(long slot) {
   return (slot >= 1 && slot <= mfwifi::SLOT_COUNT) ? static_cast<int8_t>(slot - 1) : -1;
 }
+// Only a JSON integer counts: 1.9 or "1" is rejected, never truncated (round 9).
+static int8_t wifiSlotIndexFromJson(JsonVariantConst v) {
+  return v.is<long>() ? wifiSlotIndexFromJson(v.as<long>()) : -1;
+}
 
 static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const String& password,
                                    bool open, bool clear, String& error) {
@@ -3976,7 +3980,7 @@ static void handlePhoneSlotSave() {
   String error;
   bool ok = false;
   if (deserializeJson(doc, setupWeb.arg("plain"))) error = "JSON không hợp lệ";
-  else ok = setWifiSlotFromRequest(wifiSlotIndexFromJson(doc["slot"] | 0L), doc.containsKey("ssid"),
+  else ok = setWifiSlotFromRequest(wifiSlotIndexFromJson(doc["slot"].as<JsonVariantConst>()), doc.containsKey("ssid"),
                                    String(doc["ssid"] | ""), String(doc["password"] | ""),
                                    doc["open"] | false, false, error);
   response["ok"] = ok;
@@ -8895,19 +8899,37 @@ static bool resetWifiSlotsToFactoryLabels() {
   char pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP] = {};
   uint8_t provisioned = 0;
   mfwifi::freshDefaults(ss, pp, provisioned);
+  // RAM snapshot: on any NVS failure the running kiosk keeps its old Wi-Fi
+  // (round 9) instead of factory labels it never persisted.
+  char oldSs[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP], oldPp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP];
+  const uint8_t oldMask = wifiProvisioned;
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    strlcpy(oldSs[k], wifiSsidBuf(k), mfwifi::SSID_CAP);
+    strlcpy(oldPp[k], wifiPassBuf(k), mfwifi::PASS_CAP);
+  }
+  auto restoreRam = [&]() {
+    for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+      strlcpy(wifiSsidBuf(k), oldSs[k], mfwifi::SSID_CAP);
+      strlcpy(wifiPassBuf(k), oldPp[k], mfwifi::PASS_CAP);
+    }
+    wifiProvisioned = oldMask;
+  };
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
     strlcpy(wifiSsidBuf(k), ss[k], mfwifi::SSID_CAP);
     strlcpy(wifiPassBuf(k), pp[k], mfwifi::PASS_CAP);
   }
   wifiProvisioned = provisioned;
   Preferences temp;
-  if (!temp.begin("mesflow_cfg", false)) return false;
+  if (!temp.begin("mesflow_cfg", false)) { restoreRam(); return false; }
   // Bits being cleared go FIRST (then the erased credentials): a power loss
   // can never leave a provisioned bit over an erased password.
   bool ok = persistWifiMeta(temp);
   for (int8_t k = 0; ok && k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(temp, k);
   temp.end();
-  if (!ok) Serial.println("[WIFI] RESET FAILED: NVS write error; stored Wi-Fi may be unchanged");
+  if (!ok) {
+    restoreRam();  // RAM = previous config; NVS may be partly reset (mask cleared first, so never an open join)
+    Serial.println("[WIFI] RESET FAILED: NVS write error; stored Wi-Fi may be partly reset, re-run");
+  }
   return ok;
 }
 
@@ -9230,7 +9252,7 @@ static bool handleConsoleCommand(String line) {
     if (deserializeJson(doc, line.substring(9))) { Serial.println("[WIFI-SET] Invalid JSON."); return true; }
     if (doc.containsKey("slot")) {
       String error;
-      const int8_t k = wifiSlotIndexFromJson(doc["slot"] | 0L);
+      const int8_t k = wifiSlotIndexFromJson(doc["slot"].as<JsonVariantConst>());
       const bool ok = setWifiSlotFromRequest(k, doc.containsKey("ssid"), String(doc["ssid"] | ""),
                                              String(doc["password"] | ""), doc["open"] | false,
                                              doc["clear"] | false, error);

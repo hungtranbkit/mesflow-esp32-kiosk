@@ -172,6 +172,15 @@ def test_reset_clears_mask_before_erasing_credentials():
 def test_slot_json_validated_before_narrowing():
     src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
     assert 'static_cast<int8_t>((doc["slot"]' not in src
-    assert src.count('wifiSlotIndexFromJson(doc["slot"] | 0L)') == 2
+    assert src.count('wifiSlotIndexFromJson(doc["slot"].as<JsonVariantConst>())') == 2
+    assert 'v.is<long>() ? wifiSlotIndexFromJson(v.as<long>()) : -1' in src
     fn = src[src.index("static int8_t wifiSlotIndexFromJson(long slot) {"):]
     assert "slot >= 1 && slot <= mfwifi::SLOT_COUNT" in fn[:fn.index("\n}\n")]
+
+
+
+def test_reset_failure_restores_ram():
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    fn = src[src.index("static bool resetWifiSlotsToFactoryLabels() {"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert fn.count("restoreRam();") == 2  # begin failure + write failure
