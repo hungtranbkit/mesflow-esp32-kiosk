@@ -197,6 +197,20 @@ int main() {
   assert(!findCachedOperation(shortQr.c_str()));
   assert(findCachedOperation(fullQr.c_str())->operationId==83001);
 
+  // Incident 2026-12-05: online /api/lookup answered 200 for an ASCII-projected
+  // legacy frame and taught the cache the server's stored UTF-8 QR. The
+  // local-first START must resolve the very same scan to that row instead of
+  // -44 "MA CHUA CO CACHE", and journal the canonical immutable identity.
+  reset(); learn(83020,"WF|OP|9001 - DEMO CHAIR ( GHẾ CÓ TAY ) OP01","9001-CHAIR-OP01");
+  assert(offlineLookupOperationAndStart("WF|OP|9001 - DEMO CHAIR ( GH C TAY ) OP01"));
+  assert(events.size()==1 && !strcmp(events[0].operationQr,"WF|OPID|83020"));
+  assert(offlineLookupOperationAndStart("WF|OP|9001 - DEMO CHAIR ( GH C TAY ) OP01"));
+  assert(events.size()==1);  // second scan selects the open work, no second START
+  reset(); learn(83020,"WF|OP|9001 - DEMO CHAIR ( GHẾ CÓ TAY ) OP01","9001-CHAIR-OP01");
+  learn(83021,"WF|OP|9001 - DEMO CHAIR ( GHÉ CỎ TAY ) OP01","9001-CHAIR-OP01B");
+  assert(!offlineLookupOperationAndStart("WF|OP|9001 - DEMO CHAIR ( GH C TAY ) OP01"));
+  assert(events.empty() && sequence==0);
+
   // Multiple v1 records are all migrated; corrupt entries and incomplete tails
   // are skipped without altering the source file or unrelated stored data.
   reset(); old.cachedEpoch=123; sealObject(old); put(OP_CACHE_FILE,old);
