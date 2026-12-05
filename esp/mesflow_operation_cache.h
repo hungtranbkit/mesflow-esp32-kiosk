@@ -69,18 +69,34 @@ inline bool equalsFold(const char* a, const char* b) {
   return !*a && !*b;
 }
 // Over-approximation of the server's upper(a) == upper(b) for UTF-8 text
-// (PostgreSQL upper() also folds non-ASCII letters, e.g. Vietnamese). ASCII
-// bytes compare case-folded; a non-ASCII byte matches any non-ASCII byte at
-// the same offset (case pairs of Latin letters share their UTF-8 length).
-// Used ONLY for collision evidence, where "maybe equal" fails closed
-// (AMBIGUOUS -> the server decides). Matching itself never uses it.
+// (PostgreSQL upper() also folds non-ASCII letters, e.g. Vietnamese, and may
+// change their UTF-8 length). Both strings are read as tokens: an ASCII byte
+// (case-folded); U+0131 'ı' and U+017F 'ſ' as 'I' / 'S' (the only simple
+// uppercase mappings from non-ASCII into ASCII); and any other maximal run of
+// non-ASCII bytes as ONE wildcard token. upper() keeps each character's class
+// (ASCII / non-ASCII) apart from those two, so equal upper() implies equal
+// token sequences. Used ONLY for collision evidence, where "maybe equal"
+// fails closed (AMBIGUOUS -> the server decides). Matching never uses it.
+inline int foldToken(const char*& p) {
+  const unsigned char c = static_cast<unsigned char>(*p);
+  if (!c) return 0;
+  if (c < 0x80) { ++p; return foldAscii(static_cast<char>(c)); }
+  auto asciiAlias = [](const char* q) -> int {
+    if (static_cast<unsigned char>(q[0]) == 0xC4 && static_cast<unsigned char>(q[1]) == 0xB1) return 'I';
+    if (static_cast<unsigned char>(q[0]) == 0xC5 && static_cast<unsigned char>(q[1]) == 0xBF) return 'S';
+    return 0;
+  };
+  if (const int alias = asciiAlias(p)) { p += 2; return alias; }
+  while (static_cast<unsigned char>(*p) >= 0x80 && !asciiAlias(p)) ++p;  // one run
+  return 0x100;
+}
 inline bool mayFoldEqual(const char* a, const char* b) {
   if (!a || !b) return false;
-  for (; *a && *b; ++a, ++b) {
-    const bool ha = static_cast<unsigned char>(*a) >= 0x80, hb = static_cast<unsigned char>(*b) >= 0x80;
-    if (ha != hb || (!ha && foldAscii(*a) != foldAscii(*b))) return false;
+  for (;;) {
+    const int ta = foldToken(a), tb = foldToken(b);
+    if (ta != tb) return false;
+    if (!ta) return true;
   }
-  return !*a && !*b;
 }
 inline bool codeMatches(const Operation& o, const char* qr) {
   return legacyQr(qr) && o.code[0] && equalsFold(o.code, qr + 6);

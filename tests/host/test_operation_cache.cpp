@@ -21,7 +21,8 @@ static mfoc::Operation row(int id, const char* qr, const char* code="OP01", cons
 // std::string so it shares no code with mfoc. Returns the candidate ids.
 // PostgreSQL upper(): ASCII plus the lower-case UTF-8 letters the tests use.
 static std::string up(std::string s){
-  for(const auto& [lo,hi]:{std::pair<std::string,std::string>{"ã","Ã"},{"ê","Ê"}})
+  // incl. length-changing / into-ASCII simple mappings: ɐ->Ɐ (2->3 bytes), ı->I, ſ->S
+  for(const auto& [lo,hi]:{std::pair<std::string,std::string>{"ã","Ã"},{"ê","Ê"},{"ɐ","Ɐ"},{"ı","I"},{"ſ","S"}})
     for(size_t p=0;(p=s.find(lo,p))!=std::string::npos;p+=hi.size()) s.replace(p,lo.size(),hi);
   for(auto& c:s) if(c>='a'&&c<='z') c-=32;
   return s;}
@@ -137,15 +138,15 @@ int main() {
     // Randomized parity: for every retained row R and every other row O kept
     // OUTSIDE RAM, the flags from noteCollisions must make each scannable
     // form of R ambiguous exactly when the server would see >1 candidate.
-    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","-","ã","ê"};
+    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","-","ã","ê","ı","I","ſ","s","ɐ","Ɐ"};
     std::mt19937 rng(20261205);
     for(int round=0; round<400; ++round){
       std::vector<mfoc::Operation> all;
       const int n=2+rng()%5;
       for(int i=0;i<n;++i){
         std::string a="WF|OP|", c;
-        for(int k=0,len=1+rng()%4;k<len;++k) a+=parts[rng()%11];
-        for(int k=0,len=1+rng()%4;k<len;++k) c+=parts[rng()%11];
+        for(int k=0,len=1+rng()%4;k<len;++k) a+=parts[rng()%17];
+        for(int k=0,len=1+rng()%4;k<len;++k) c+=parts[rng()%17];
         const bool idLabel=rng()%3==0;
         const std::string q=idLabel? "WF|OPID|"+std::to_string(90000+i) : a;
         all.push_back(row(90000+i,q.c_str(),c.c_str()));
@@ -170,21 +171,21 @@ int main() {
     // Randomized RESOLVE parity: every row in RAM with collision evidence as
     // the cache builds it; for random WF|OP| scans resolve() must give the
     // server's answer -- the unique row, AMBIGUOUS, or NOT_FOUND.
-    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","ã","ê"};
+    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","ã","ê","ı","I","ſ","ɐ","Ɐ"};
     std::mt19937 rng(5);
     for(int round=0; round<600; ++round){
       std::vector<mfoc::Operation> all;
       const int n=1+rng()%5;
       for(int i=0;i<n;++i){
         std::string a="WF|OP|", c;
-        for(int k=0,len=1+rng()%3;k<len;++k) a+=parts[rng()%10];
-        for(int k=0,len=1+rng()%3;k<len;++k) c+=parts[rng()%10];
+        for(int k=0,len=1+rng()%3;k<len;++k) a+=parts[rng()%15];
+        for(int k=0,len=1+rng()%3;k<len;++k) c+=parts[rng()%15];
         all.push_back(row(91000+i,(rng()%4? a : "WF|OPID|"+std::to_string(91000+i)).c_str(),c.c_str()));
       }
       for(auto& r:all) for(const auto& o:all) mfoc::noteCollisions(r,o);
       for(int q=0;q<6;++q){
         std::string scan="WF|OP|";
-        for(int k=0,len=1+rng()%3;k<len;++k) scan+=parts[rng()%10];
+        for(int k=0,len=1+rng()%3;k<len;++k) scan+=parts[rng()%15];
         if(q==0) scan=all[0].qr; else if(q==1) scan=std::string("WF|OP|")+all[0].code;
         else if(q==2) scan=proj(all[0].qr);
         if(!mfoc::legacyQr(scan.c_str())) continue;
@@ -213,6 +214,13 @@ int main() {
     mfoc::Operation one[]={row(83032,"WF|OP|GHẾ A1","U3")};
     assert(mfoc::resolve(one,1,"CUT","WF|OP|ghế a1")==mfoc::NOT_FOUND);  // miss -> online lookup
     assert(mfoc::resolve(one,1,"CUT","WF|OP|ghé a1")==mfoc::NOT_FOUND);  // other accent: never matched
+    // Review r3: upper() mapping into ASCII (ı->I) or changing UTF-8 length (ɐ->Ɐ).
+    mfoc::Operation t[]={row(83033,"WF|OP|ıX","T1"),row(83034,"WF|OP|IX","T2"),
+                         row(83035,"WF|OP|ɐ1","T3"),row(83036,"WF|OP|Ɐ1","T4")};
+    for(auto& r:t) for(const auto& o:t) mfoc::noteCollisions(r,o);
+    for(const auto& r:t) assert(r.ambiguousAliases & 1);
+    assert(mfoc::resolve(t,4,"CUT","WF|OP|IX")==mfoc::AMBIGUOUS);
+    assert(mfoc::resolve(t,4,"CUT","WF|OP|ɐ1")==mfoc::AMBIGUOUS);
   }
   char small[4]; assert(!mfoc::copyIdentity(small,"LONG")); assert(small[0]=='\0');
   std::puts("operation cache identity and migration: PASS");
