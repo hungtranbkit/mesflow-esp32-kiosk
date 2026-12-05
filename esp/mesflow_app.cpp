@@ -4971,6 +4971,8 @@ bool __attribute__((noinline)) validateWorkingSetReplace(
     meta.revision = workingSet["revision"] | "";
     meta.capacity = strictInt(workingSet["capacity"], -1L);
     meta.selectedTotal = strictInt(workingSet["selected_total"], -1L);
+    meta.seqValid = workingSet["seq"].isNull() || strictInt(workingSet["seq"], 0L) > 0;  // REPLACE-only => null
+    meta.eligibleTotal = strictInt(workingSet["eligible_total"], -1L);
     meta.rows = operations.isNull() ? 0 : operations.size();
     meta.generatedAt = doc["generated_at"] | "";
     mfws::Verdict verdict = operations.isNull() ? mfws::Verdict::COUNT_MISMATCH
@@ -7634,6 +7636,11 @@ bool lookupQr(const char* qr, bool expectingWorker) {
   filter["operation"]["operation_code"] = true;
   filter["operation"]["operation_name"] = true;
   filter["operation"]["operation_qr"] = true;
+  // Server-owned cache policy for an online-learned row (newer servers).
+  filter["operation"]["status"] = true;
+  filter["operation"]["po_status"] = true;
+  filter["operation"]["alias_flags"] = true;
+  filter["operation"]["cacheable"] = true;
   const char* sessionFields[] = {
       "id", "session_group_id", "start_time", "operation_id",
       "operation_code", "operation_name", "operation_qr", "po", "part"};
@@ -7706,8 +7713,9 @@ bool lookupQr(const char* qr, bool expectingWorker) {
   JsonObject operation = response["operation"];
   // Never learn (or keep) a terminal operation, nor one whose PO is not
   // running: offline START must not resurrect it. Older servers omit status.
+  const int cacheable = operation["cacheable"].is<bool>() ? (operation["cacheable"].as<bool>() ? 1 : 0) : -1;
   if (!mfws::learnable(operation["status"] | static_cast<const char*>(nullptr),
-                       operation["po_status"] | static_cast<const char*>(nullptr))) {
+                       operation["po_status"] | static_cast<const char*>(nullptr), cacheable)) {
     forgetCachedOperation(operation["id"] | 0);
     setError(409, "CONG DOAN DA DONG");
     emitActionEvent("OPERATION_REJECTED", "API_RESULT", "REJECTED", 409, millis() - actionStartedAt, rt.lastError);

@@ -115,6 +115,12 @@ class OperationCacheFirmware(unittest.TestCase):
         # Online learn: refuse+forget terminal ops, keep server alias evidence.
         lookup = SOURCE.split('JsonObject operation = response["operation"];', 1)[1][:1600]
         self.assertLess(lookup.index('mfws::learnable('), lookup.index('cacheOperationNow('))
+        # The streaming filter must KEEP the policy fields, or they read as absent.
+        lookup_fn = SOURCE.split("bool lookupQr(const char* qr, bool expectingWorker) {", 1)[1]
+        lookup_fn = lookup_fn[:lookup_fn.index('JsonObject operation = response["operation"];')]
+        for key in ("status", "po_status", "alias_flags", "cacheable"):
+            self.assertIn(f'filter["operation"]["{key}"] = true;', lookup_fn)
+        self.assertIn('operation["cacheable"].is<bool>()', lookup)
         self.assertIn('forgetCachedOperation(operation["id"] | 0);', lookup)
         self.assertIn('static_cast<uint32_t>(operation["alias_flags"] | 0)', lookup)
         # Staged replace path unchanged (journal/sessions are separate files).

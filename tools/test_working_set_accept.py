@@ -59,10 +59,10 @@ static std::string row(int id, const char* extra = "", const char* alias = "\"al
   char b[256]; std::snprintf(b, sizeof b, "{\"id\":%d,\"qr\":\"WF|OP|S-%d\",\"code\":\"S-%d\",\"station_code\":\"CUT\",%s%s}",
                              id, id, id, alias, extra); return b; }
 static std::string ws(const std::string& rows, int selected, const char* cap = "3", const char* mode = "REPLACE",
-                      const char* ts = TS) {
+                      const char* ts = TS, const char* seq = "null", const char* eligible = "1185") {
   return std::string("{\"generated_at\":\"") + ts + "\",\"employees\":[],\"working_set\":{\"schema\":1,\"mode\":\"" + mode +
          "\",\"revision\":\"r1\",\"capacity\":" + cap + ",\"selected_total\":" + std::to_string(selected) +
-         ",\"upserts\":[" + rows + "]}}";
+         ",\"seq\":" + seq + ",\"eligible_total\":" + eligible + ",\"upserts\":[" + rows + "]}}";
 }
 static size_t lastRows = 0;
 static bool accept(const std::string& body, CatalogJobInput in, std::string* stage = nullptr, std::string* gen = nullptr) {
@@ -101,6 +101,10 @@ int main() {
   assert(!accept(ws(row(1) + "," + row(2, "", "\"alias_flags\":1.5") + "," + row(3), 3), in));
   assert(!accept(ws(three, 3, "3", "REPLACE", "garbage"), in));
   assert(!accept(ws(three, 3, "3", "REPLACE", "2026-99-99T88:88:88+00:00"), in));
+  assert(!accept(ws(three, 3, "3", "REPLACE", "2026-02-31T03:00:00+00:00"), in));
+  assert(accept(ws(three, 3, "3", "REPLACE", TS, "12"), in));                       // DELTA-capable server seq
+  for (const char* seq : {"0", "-1", "1.5", "\"7\""}) assert(!accept(ws(three, 3, "3", "REPLACE", TS, seq), in));
+  for (const char* el : {"2", "\"9\"", "3.5", "null"}) assert(!accept(ws(three, 3, "3", "REPLACE", TS, "null", el), in));
   std::snprintf(in.lastGeneratedAt, sizeof in.lastGeneratedAt, "%s", "2026-12-05T04:00:00+00:00");
   assert(!accept(ws(three, 3), in, &st) && st == "fail-working-set-invalid");       // stale
   std::snprintf(in.lastGeneratedAt, sizeof in.lastGeneratedAt, "%s", "2026-12-05T02:00:00+00:00");

@@ -28,6 +28,7 @@ enum class Verdict : uint8_t {
   BAD_STATION,        // row for another station
   BAD_ALIAS,          // alias_flags missing or outside 0..7
   DUPLICATE_ID,
+  BAD_COUNTERS,       // seq not null/positive integer, or eligible_total < selected_total
 };
 
 inline const char* name(Verdict v) {
@@ -48,6 +49,7 @@ inline const char* name(Verdict v) {
     case Verdict::BAD_STATION: return "BAD_STATION";
     case Verdict::BAD_ALIAS: return "BAD_ALIAS";
     case Verdict::DUPLICATE_ID: return "DUPLICATE_ID";
+    case Verdict::BAD_COUNTERS: return "BAD_COUNTERS";
   }
   return "?";
 }
@@ -60,6 +62,8 @@ struct Meta {
   long selectedTotal = -1;
   size_t rows = 0;
   const char* generatedAt = nullptr;  // ISO-8601 UTC from the same server clock
+  bool seqValid = true;               // null (REPLACE-only client) or a positive integer
+  long eligibleTotal = -1;            // integer >= selected_total
 };
 
 // A server that was asked for a working set and answers with the key must
@@ -83,9 +87,11 @@ inline bool isoUtcKey(const char* t, char (&key)[27]) {
       !digits(t + 17, 2) || std::strcmp(t + n - 6, "+00:00") != 0)
     return false;
   auto num2 = [t](size_t at) { return (t[at] - '0') * 10 + (t[at + 1] - '0'); };
-  const int month = num2(5), day = num2(8);
-  if (month < 1 || month > 12 || day < 1 || day > 31 || num2(11) > 23 || num2(14) > 59 || num2(17) > 59)
-    return false;
+  const int year = num2(0) * 100 + num2(2), month = num2(5), day = num2(8);
+  if (month < 1 || month > 12 || day < 1 || num2(11) > 23 || num2(14) > 59 || num2(17) > 59) return false;
+  static const uint8_t kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+  if (day > kDays[month - 1] + (month == 2 && leap ? 1 : 0)) return false;
   const size_t fracLen = n - 6 - 19;  // chars between seconds and offset
   char frac[7] = "000000";
   if (fracLen) {
@@ -107,6 +113,7 @@ inline Verdict checkMeta(const Meta& m, uint16_t localCapacity, const char* last
   if (m.capacity != static_cast<long>(localCapacity)) return Verdict::CAPACITY_MISMATCH;
   if (m.rows > localCapacity) return Verdict::OVER_CAPACITY;
   if (m.selectedTotal < 0 || static_cast<size_t>(m.selectedTotal) != m.rows) return Verdict::COUNT_MISMATCH;
+  if (!m.seqValid || m.eligibleTotal < m.selectedTotal) return Verdict::BAD_COUNTERS;
   char now[27], last[27];
   if (!isoUtcKey(m.generatedAt, now)) return Verdict::BAD_GENERATED_AT;
   // Only payloads we validated are remembered, so `last` parses; if it ever
@@ -142,9 +149,12 @@ inline bool hasDuplicate(int32_t* ids, size_t n) {
   return std::adjacent_find(ids, ids + n) != ids + n;
 }
 
-// Online learn (/api/lookup): never cache a terminal operation, nor one whose
-// PO is not running. Missing fields (older server) keep legacy behaviour.
-inline bool learnable(const char* opStatus, const char* poStatus) {
+// Online learn (/api/lookup). `cacheable` is the SERVER's verdict (same rule
+// as its working set): 1 / 0, or -1 when an older server omits it. Then the
+// statuses decide: never a terminal op, nor one whose PO is not running.
+// No fields at all (oldest server): legacy behaviour.
+inline bool learnable(const char* opStatus, const char* poStatus, int cacheable = -1) {
+  if (cacheable >= 0) return cacheable == 1;
   if (opStatus && (!std::strcmp(opStatus, "COMPLETED") || !std::strcmp(opStatus, "CANCELLED"))) return false;
   if (poStatus && poStatus[0] && std::strcmp(poStatus, "IN_PROGRESS") != 0) return false;
   return true;

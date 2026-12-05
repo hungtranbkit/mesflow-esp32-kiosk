@@ -8,6 +8,7 @@ using mfws::Verdict;
 static mfws::Meta good(size_t rows) {
   mfws::Meta m; m.mode = "REPLACE"; m.schema = 1; m.revision = "abc123"; m.capacity = 320;
   m.selectedTotal = static_cast<long>(rows); m.rows = rows; m.generatedAt = "2026-12-05T03:00:00.000000+00:00";
+  m.eligibleTotal = static_cast<long>(rows) + 7;
   return m;
 }
 static mfws::Row row(long id) {
@@ -19,6 +20,12 @@ int main() {
   assert(mfws::checkMeta(good(0), 320, last) == Verdict::OK);        // zero eligible = valid empty REPLACE
   assert(mfws::checkMeta(good(5), 320, "") == Verdict::OK);          // first payload after boot
   auto m = good(5); m.mode = "DELTA";        assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_MODE);
+  m = good(5); m.seqValid = false;           assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_COUNTERS);
+  m = good(5); m.eligibleTotal = 4;          assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_COUNTERS);
+  m = good(5); m.eligibleTotal = -1;         assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_COUNTERS);   // missing/non-integer
+  m = good(5); m.eligibleTotal = 5;          assert(mfws::checkMeta(m, 320, last) == Verdict::OK);
+  m = good(5); m.generatedAt = "2028-02-29T03:00:00+00:00"; assert(mfws::checkMeta(m, 320, last) == Verdict::OK);  // leap day
+  m = good(5); m.generatedAt = "2000-02-29T03:00:00+00:00"; assert(mfws::checkMeta(m, 320, "") == Verdict::OK);
   m = good(5); m.mode = nullptr;             assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_MODE);
   m = good(5); m.schema = 2;                 assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_SCHEMA);
   m = good(5); m.revision = "";              assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_REVISION);
@@ -35,7 +42,8 @@ int main() {
                           "2026-12-05 03:00:00+00:00", "2026-12-05T03:00:00.+00:00", "2026-12-05T03:00:00.1234567+00:00",
                           "2026-12-05T03:0x:00+00:00", "2026-99-99T88:88:88+00:00", "2026-00-05T03:00:00+00:00",
                           "2026-12-00T03:00:00+00:00", "2026-12-32T03:00:00+00:00", "2026-12-05T24:00:00+00:00",
-                          "2026-12-05T23:60:00+00:00", "2026-12-05T23:59:60+00:00"}) {
+                          "2026-12-05T23:60:00+00:00", "2026-12-05T23:59:60+00:00", "2026-02-29T03:00:00+00:00",
+                          "2026-02-31T03:00:00+00:00", "2026-04-31T03:00:00+00:00", "2100-02-29T03:00:00+00:00"}) {
     m.generatedAt = bad;                     assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_GENERATED_AT);
   }
   m.generatedAt = nullptr;                   assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_GENERATED_AT);   // missing
@@ -70,5 +78,8 @@ int main() {
   assert(!mfws::learnable("COMPLETED", "IN_PROGRESS") && !mfws::learnable("CANCELLED", "IN_PROGRESS"));
   assert(!mfws::learnable("PLANNED", "PAUSED"));
   assert(mfws::learnable(nullptr, nullptr));   // older server: legacy behaviour
+  // Server verdict wins over any status reasoning (PAUSED, OPEN, future states).
+  assert(!mfws::learnable("PAUSED", "IN_PROGRESS", 0) && !mfws::learnable("SOMETHING_NEW", "IN_PROGRESS", 0));
+  assert(mfws::learnable("PLANNED", "IN_PROGRESS", 1) && !mfws::learnable(nullptr, nullptr, 0));
   std::puts("working set REPLACE validation: PASS");
 }
