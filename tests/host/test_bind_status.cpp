@@ -12,7 +12,7 @@ int main() {
                        "Nếu mất token, quản trị viên phải cấp lại qua /kiosk-management.";
   assert(classify(403, "FORBIDDEN", active) == Block::REAPPROVAL);
   assert(std::strcmp(title(Block::REAPPROVAL), "CẦN DUYỆT LẠI") == 0);
-  assert(std::strstr(instruction(Block::REAPPROVAL), "Chờ duyệt"));
+  assert(std::strstr(instruction(Block::REAPPROVAL), "Thu hồi & ĐK lại"));
   // Other production refusals of /api/kiosk/connect.
   assert(classify(403, "FORBIDDEN", "Kiosk 'x' đang ở trạng thái DISABLED -- chỉ quản trị viên mới có thể kích hoạt lại.") == Block::LOCKED);
   assert(classify(403, "FORBIDDEN", "Kiosk 'x' chưa được đăng ký. Đăng ký và duyệt qua /kiosk-management trước khi sử dụng.") == Block::NOT_REGISTERED);
@@ -48,6 +48,11 @@ int main() {
     assert(classify(403, "FORBIDDEN", m) == Block::REFUSED_OTHER);
     assert(!heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", m)));
   }
+  // Review #81 round 2: an explicit re-approval refusal on heartbeat re-binds (shows the screen).
+  assert(heartbeatRevokesBinding(403, classify(403, "KIOSK_REAPPROVAL_REQUIRED", "")));
+  assert(heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", active)));
+  assert(!heartbeatRevokesBinding(401, Block::REAPPROVAL) && !heartbeatRevokesBinding(403, Block::REFUSED_OTHER));
+  assert(std::strstr(instruction(Block::REAPPROVAL), "Thu hồi & ĐK lại") != nullptr);
   // Review #81 P2: explicit unknown-identity codes.
   for (const char* code : {"KIOSK_NOT_REGISTERED", "KIOSK_NOT_FOUND", "KIOSK_UNKNOWN"}) {
     assert(classify(403, code, "") == Block::NOT_REGISTERED && heartbeatRevokesBinding(403, Block::NOT_REGISTERED));

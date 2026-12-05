@@ -73,7 +73,7 @@ inline const char* title(Block b) {
 inline const char* instruction(Block b) {
   switch (b) {
     case Block::REAPPROVAL:
-      return "QL: Trạm kiosk > đặt Chờ duyệt";
+      return "QL: Thu hồi & ĐK lại, duyệt mã";
     case Block::LOCKED:
       return "QL: Trạm kiosk > mở khóa";
     case Block::NOT_REGISTERED:
@@ -84,12 +84,16 @@ inline const char* instruction(Block b) {
   }
 }
 
-// A heartbeat 403 that names the identity state (PENDING/DISABLED/unknown)
+// A heartbeat 403 that names the identity state (PENDING/DISABLED/unknown/needs re-approval)
 // means the stored token no longer works: drop the in-RAM bound flag so the
 // background bind runs and shows the enrollment code or the block screen.
 // A generic 403 (or one that cannot be classified) never unbinds a kiosk.
 inline bool heartbeatRevokesBinding(int httpStatus, Block b) {
-  return httpStatus == 403 && (b == Block::LOCKED || b == Block::NOT_REGISTERED);
+  // REAPPROVAL too (review #81 round 2): the server says the stored token is no
+  // longer accepted; keeping rt.bound would leave the kiosk silently unusable.
+  // Classification is exact (codes / exact server texts), so a generic 403
+  // still never unbinds.
+  return httpStatus == 403 && (b == Block::LOCKED || b == Block::NOT_REGISTERED || b == Block::REAPPROVAL);
 }
 
 // A scan while blocked must never be silently dropped: it is answered by the
