@@ -4971,7 +4971,12 @@ bool __attribute__((noinline)) validateWorkingSetReplace(
     meta.revision = workingSet["revision"] | "";
     meta.capacity = strictInt(workingSet["capacity"], -1L);
     meta.selectedTotal = strictInt(workingSet["selected_total"], -1L);
-    meta.seqValid = workingSet["seq"].isNull() || strictInt(workingSet["seq"], 0L) > 0;  // REPLACE-only => null
+    // `seq` must be PRESENT: null (REPLACE-only client) or a positive integer.
+    // ArduinoJson reports a missing member as null, so test the key itself.
+    bool seqPresent = false;
+    for (JsonPair kv : workingSet)
+      if (!strcmp(kv.key().c_str(), "seq")) { seqPresent = true; break; }
+    meta.seqValid = seqPresent && (workingSet["seq"].isNull() || strictInt(workingSet["seq"], 0L) > 0);
     meta.eligibleTotal = strictInt(workingSet["eligible_total"], -1L);
     meta.rows = operations.isNull() ? 0 : operations.size();
     meta.generatedAt = doc["generated_at"] | "";

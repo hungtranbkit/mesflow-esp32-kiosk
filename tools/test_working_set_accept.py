@@ -104,6 +104,12 @@ int main() {
   assert(!accept(ws(three, 3, "3", "REPLACE", "2026-02-31T03:00:00+00:00"), in));
   assert(accept(ws(three, 3, "3", "REPLACE", TS, "12"), in));                       // DELTA-capable server seq
   for (const char* seq : {"0", "-1", "1.5", "\"7\""}) assert(!accept(ws(three, 3, "3", "REPLACE", TS, seq), in));
+  {  // seq key missing entirely (not null) is rejected
+    std::string body = ws(three, 3);
+    const std::string key = "\"seq\":null,";
+    body.erase(body.find(key), key.size());
+    assert(!accept(body, in));
+  }
   for (const char* el : {"2", "\"9\"", "3.5", "null"}) assert(!accept(ws(three, 3, "3", "REPLACE", TS, "null", el), in));
   std::snprintf(in.lastGeneratedAt, sizeof in.lastGeneratedAt, "%s", "2026-12-05T04:00:00+00:00");
   assert(!accept(ws(three, 3), in, &st) && st == "fail-working-set-invalid");       // stale
