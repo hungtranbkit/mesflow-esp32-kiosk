@@ -25,6 +25,21 @@ The firmware has 8 Wi-Fi slots (see `esp/mesflow_wifi_failover_policy.h`). Slots
    It prints only SSID names and slot numbers. The other slots, device ID, station, server and binding must be unchanged, or the tool stops. Without `--reboot`, the networks apply at the next restart. `--reboot` is refused unless the kiosk is idle (Pending NO, OfflineQ 0).
 4. Repeat for the next board with its own `--mac`.
 
+### Several boards in one run: right after flashing, no Setup UI
+```sh
+python3 -I tools/usb_wifi_group_batch.py --config ~/private/kimex-wifi.json \
+    --mac 84:C7:BB:79:39:6C --mac B8:1F:3F:C4:40:D0 --reboot
+```
+- **Preflight:** every listed board must be on its own free USB port, run the 8-slot firmware and answer `status`. If any board fails, nothing is written to any board.
+- **Per board, decided from SSID names only:**
+  - all 4 Kimex slots already have a password → `SKIP_ALREADY_PROVISIONED`;
+  - none have one → `GROUP_SET` (atomic);
+  - some have one → `SLOT_SET` for the missing slots only, so a password someone already entered is kept.
+  - `--reprovision` overwrites the 4 Kimex slots even when they are set.
+- **Verify:** `status` is re-read. Every other slot plus Device, Station, Server and Bound must be unchanged.
+- **Receipts:** a redacted JSON receipt per board (SSID names and `[NO PASS]` flags only) goes to `~/esp-wifi-receipts/<time>/` (dir 0700, files 0600).
+- **Exit code:** 0 when every board is OK or skipped. 1 when a board stopped (its receipt has the reason; the other boards still ran). 2 when stopped before any write.
+
 Output starting with `STOP:` means nothing more was done. Read the reason. The firmware rolls back a failed save itself.
 
 ## Local fallback: phone setup portal, protected
