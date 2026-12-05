@@ -33,6 +33,14 @@ int main() {
     assert(title(b)[0] && instruction(b)[0] && std::strcmp(name(b), "NONE") != 0);
     assert(!std::strstr(instruction(b), "→"));  // glyph not in the LCD font
   }
+  // Heartbeat 403 with an identity state unbinds (RAM) so bind can re-enroll.
+  const char* pending = "Kiosk 'e5dedadc' đang ở trạng thái PENDING -- liên hệ quản trị viên.";
+  assert(classify(403, "FORBIDDEN", pending) == Block::LOCKED);
+  assert(heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", pending)));
+  assert(heartbeatRevokesBinding(403, Block::NOT_REGISTERED));
+  assert(!heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", "CSRF origin refused")));  // generic 403
+  assert(!heartbeatRevokesBinding(403, Block::NONE));
+  assert(!heartbeatRevokesBinding(500, Block::LOCKED));
   std::puts("test_bind_status: OK");
   return 0;
 }

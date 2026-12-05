@@ -56,3 +56,12 @@ def test_status_reports_block_and_never_auto_changes_identity():
     assert 'out += "BindBlock: "' in SRC and 'Serial.printf("BindBlock: %s\\n"' in SRC
     hdr = (Path(__file__).resolve().parents[1] / "esp" / "mesflow_bind_status.h").read_text(encoding="utf-8")
     assert "Preferences" not in hdr and "putString" not in hdr  # display-only policy
+
+
+def test_heartbeat_403_identity_state_unbinds_in_ram_only():
+    i = SRC.index("identity not ACTIVE on server; re-bind")
+    blk = SRC[i - 400:i + 120]
+    assert "mfbind::heartbeatRevokesBinding(status, mfbind::classify(status" in blk
+    assert "rt.bound = false;" in blk and "responseJsonValid" in blk
+    for forbidden in ("putString", "clear-token", "kioskToken[0]", "Preferences"):
+        assert forbidden not in blk

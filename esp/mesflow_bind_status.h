@@ -69,6 +69,14 @@ inline const char* instruction(Block b) {
   }
 }
 
+// A heartbeat 403 that names the identity state (PENDING/DISABLED/unknown)
+// means the stored token no longer works: drop the in-RAM bound flag so the
+// background bind runs and shows the enrollment code or the block screen.
+// A generic 403 (or one that cannot be classified) never unbinds a kiosk.
+inline bool heartbeatRevokesBinding(int httpStatus, Block b) {
+  return httpStatus == 403 && (b == Block::LOCKED || b == Block::NOT_REGISTERED);
+}
+
 // A scan while blocked must never be silently dropped: it is answered by the
 // block screen. Transport failures keep the existing retry behaviour.
 inline bool scanAnsweredByBlockScreen(bool bound, Block b) { return !bound && b != Block::NONE; }

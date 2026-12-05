@@ -8214,6 +8214,13 @@ bool sendHeartbeat() {
   if (status == 401 || status == 409) {
     rt.bound = false;
   }
+  // Production answers a PENDING/DISABLED identity with 403: without this the
+  // kiosk kept "Bound YES" forever and never showed the enrollment code.
+  if (rt.bound && responseJsonValid &&
+      mfbind::heartbeatRevokesBinding(status, mfbind::classify(status, response["error"] | "", response["message"] | ""))) {
+    rt.bound = false;  // RAM only: token/NVS untouched; background bind re-enrolls
+    Serial.println("[heartbeat] identity not ACTIVE on server; re-bind to show approval state");
+  }
   return false;
 }
 
