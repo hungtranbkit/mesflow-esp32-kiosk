@@ -2,25 +2,101 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
+
+using namespace mfwifi;
+
+static char ss[SLOT_COUNT][SSID_CAP];
+static char pp[SLOT_COUNT][PASS_CAP];
+
+static void setRow(int k, const char* s, const char* p) {
+  strcpy(ss[k], s);
+  strcpy(pp[k], p);
+}
 
 int main() {
-  const bool configured[3] = {true, true, true};
-  const int32_t goodPriority[3] = {-65, -48, -35};
-  assert(mfwifi::chooseKnownNetwork(configured, goodPriority) == 0);
+  static_assert(SLOT_COUNT >= 5, "at least five network slots");
+  static_assert(SLOT_COUNT <= 8, "provisioned mask is 8 bits");
 
-  const int32_t strongest[3] = {-92, -75, -71};
-  assert(mfwifi::chooseKnownNetwork(configured, strongest) == 2);
+  // --- Failover choice across all slots (unchanged rules, more slots). ---
+  bool all[SLOT_COUNT] = {true, true, true, true, true, true, true, true};
+  int32_t goodPriority[SLOT_COUNT] = {-65, -48, -35, -40, -127, -127, -127, -127};
+  assert(chooseKnownNetwork(all, goodPriority) == 0);
+  int32_t strongest[SLOT_COUNT] = {-92, -75, -71, -127, -127, -73, -127, -127};
+  assert(chooseKnownNetwork(all, strongest) == 2);
+  int32_t onlyHigh[SLOT_COUNT] = {-127, -127, -127, -127, -127, -127, -60, -127};
+  assert(chooseKnownNetwork(all, onlyHigh) == 6);
+  int32_t noneVisible[SLOT_COUNT] = {-127, -127, -127, -127, -127, -127, -127, -127};
+  assert(chooseKnownNetwork(all, noneVisible) == -1);
 
-  const int32_t noneVisible[3] = {-127, -127, -127};
-  assert(mfwifi::chooseKnownNetwork(configured, noneVisible) == -1);
+  // 4+ configured profiles: a visible but unprovisioned slot is never chosen.
+  bool sparse[SLOT_COUNT] = {true, false, true, true, false, true, true, false};
+  int32_t unprovisionedStrongest[SLOT_COUNT] = {-127, -30, -127, -127, -20, -85, -127, -127};
+  assert(chooseKnownNetwork(sparse, unprovisionedStrongest) == 5);
+  assert(nextConfiguredNetwork(sparse, 0) == 2);
+  assert(nextConfiguredNetwork(sparse, 3) == 5);
+  assert(nextConfiguredNetwork(sparse, 6) == 0);   // wraps around all 8 slots
+  assert(nextConfiguredNetwork(sparse, 99) == 2);  // out-of-range current -> from 0
+  bool empty[SLOT_COUNT] = {};
+  assert(chooseKnownNetwork(empty, strongest) == -1);
+  assert(nextConfiguredNetwork(empty, 0) == -1);
 
-  const bool sparse[3] = {false, true, false};
-  assert(mfwifi::nextConfiguredNetwork(sparse, 0) == 1);
-  assert(mfwifi::nextConfiguredNetwork(sparse, 1) == 1);
-  assert(mfwifi::nextConfiguredNetwork(sparse, 2) == 1);
+  // --- Fresh device: labels only, no password anywhere, nothing usable. ---
+  uint8_t prov = 0xFF;
+  freshDefaults(ss, pp, prov);
+  assert(prov == 0);
+  assert(ss[0][0] == '\0');  // primary empty -> setup portal
+  assert(!strcmp(ss[3], "KIMEXVN-OFFICE") && !strcmp(ss[4], "KIMEX VN"));
+  assert(!strcmp(ss[5], "Kimex - Viet Nam") && !strcmp(ss[6], "KIMEX-FACTORY"));
+  assert(!strcmp(ss[7], TEST_NETWORK_LABEL));
+  assert(ss[1][0] == '\0' && ss[2][0] == '\0');  // labels never in legacy slots
+  for (int k = 0; k < SLOT_COUNT; ++k) {
+    assert(pp[k][0] == '\0');
+    assert(!slotUsable(ss[k], prov, k));  // unprovisioned labels are skipped
+  }
 
-  const bool empty[3] = {false, false, false};
-  assert(mfwifi::chooseKnownNetwork(empty, strongest) == -1);
-  assert(mfwifi::nextConfiguredNetwork(empty, 0) == -1);
-  puts("wifi failover policy: PASS");
+  // --- Legacy 3-slot migration (Máy 2 shape): slots 0-2 kept byte-exact. ---
+  memset(ss, 0, sizeof(ss)); memset(pp, 0, sizeof(pp));
+  setRow(0, "fixture-primary", "fixture-pass-1");
+  setRow(1, "fixture-fallback", "fixture-pass-2");
+  setRow(5, "stale-junk", "stale-pass");  // pre-v2 keys never existed; must be cleared
+  prov = 0xFF;
+  migrateLegacy(ss, pp, prov);
+  assert(!strcmp(ss[0], "fixture-primary") && !strcmp(pp[0], "fixture-pass-1"));
+  assert(!strcmp(ss[1], "fixture-fallback") && !strcmp(pp[1], "fixture-pass-2"));
+  assert(ss[2][0] == '\0' && pp[2][0] == '\0');
+  assert(!strcmp(ss[3], "KIMEXVN-OFFICE") && !strcmp(ss[6], "KIMEX-FACTORY"));
+  assert(ss[7][0] == '\0');  // test label is only a fresh-device default
+  assert(prov == 0);
+  assert(slotUsable(ss[0], prov, 0) && slotUsable(ss[1], prov, 1));
+  assert(!slotUsable(ss[2], prov, 2));
+  for (int k = 3; k < SLOT_COUNT; ++k) assert(!slotUsable(ss[k], prov, k) && pp[k][0] == '\0');
+
+  // A label already configured by a person (with its password) is not duplicated.
+  memset(ss, 0, sizeof(ss)); memset(pp, 0, sizeof(pp));
+  setRow(0, "KIMEX VN", "fixture-entered");
+  setRow(1, "a", "x"); setRow(2, "b", "y");
+  migrateLegacy(ss, pp, prov);
+  assert(findSsid(ss, "KIMEX VN") == 0 && !strcmp(pp[0], "fixture-entered"));
+  assert(!strcmp(ss[3], "KIMEXVN-OFFICE") && !strcmp(ss[4], "Kimex - Viet Nam") && !strcmp(ss[5], "KIMEX-FACTORY"));
+  assert(ss[6][0] == '\0' && ss[7][0] == '\0');
+  // Idempotent: running the label step again adds nothing.
+  assert(addLabels(ss, pp, prov, FACTORY_LABELS, FACTORY_LABEL_COUNT) == 0);
+
+  // --- Provisioning a label slot (password entered locally) makes it usable. ---
+  prov |= static_cast<uint8_t>(1u << 4);
+  assert(slotUsable(ss[4], prov, 4));
+  assert(!slotUsable(ss[3], prov, 3));
+  assert(!slotUsable(ss[4], prov, SLOT_COUNT));
+  assert(!slotUsable(ss[4], prov, -1));
+
+  // Labels never overwrite an occupied slot even when slots 3+ are full.
+  memset(ss, 0, sizeof(ss)); memset(pp, 0, sizeof(pp));
+  for (int k = 0; k < SLOT_COUNT; ++k) { snprintf(ss[k], SSID_CAP, "user-%d", k); strcpy(pp[k], "fixture-pw"); }
+  prov = 0xF8;
+  assert(addLabels(ss, pp, prov, FACTORY_LABELS, FACTORY_LABEL_COUNT) == 0);
+  for (int k = 0; k < SLOT_COUNT; ++k) assert(!strcmp(pp[k], "fixture-pw"));
+  assert(prov == 0xF8);
+
+  puts("wifi failover policy (8 slots, labels, legacy migration): PASS");
 }
