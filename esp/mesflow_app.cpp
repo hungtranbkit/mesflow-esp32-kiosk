@@ -119,17 +119,28 @@ using PsramJsonDocument = BasicJsonDocument<PsramJsonAllocator>;
 // ============================================================
 
 // -------------------- RUNTIME CONFIG -------------------------
-// Defaults are used only on first boot. They are overwritten by NVS after
-// phone setup or LAN provisioning from MESFlow Admin Center.
-char WIFI_SSID[33]       = "panda";
-char WIFI_PASSWORD[65]   = "12345678a";
-// Optional fallback networks remain in mesflow_cfg and do not alter the
-// server, station, device identity, approval token, or OTA configuration.
-char WIFI_SSID2[33]      = "";
-char WIFI_PASSWORD2[65]  = "";
-char WIFI_SSID3[33]      = "";
-char WIFI_PASSWORD3[65]  = "";
+// No Wi-Fi password is compiled in. A fresh device gets the public factory
+// SSID labels (mesflow_wifi_failover_policy.h) as UNPROVISIONED slots; a
+// person enters each password locally (phone portal or USB `wifi-set`).
+// Slot 0 = WIFI_SSID/WIFI_PASSWORD (primary). Slots 1..5 live in
+// WIFI_EXTRA_*; none of them alters server, identity, token or OTA config.
+char WIFI_SSID[33]       = "";
+char WIFI_PASSWORD[65]   = "";
+char WIFI_EXTRA_SSID[mfwifi::SLOT_COUNT - 1][33] = {};
+char WIFI_EXTRA_PASSWORD[mfwifi::SLOT_COUNT - 1][65] = {};
+uint8_t wifiProvisioned = 0;  // bit k: slot k has a person-entered password/open choice
 int8_t wifiSlot = 0;
+static char* wifiSsidBuf(int8_t k) { return k == 0 ? WIFI_SSID : WIFI_EXTRA_SSID[k - 1]; }
+static char* wifiPassBuf(int8_t k) { return k == 0 ? WIFI_PASSWORD : WIFI_EXTRA_PASSWORD[k - 1]; }
+static bool wifiSlotUsable(int8_t k) {
+  return k >= 0 && k < mfwifi::SLOT_COUNT && mfwifi::slotUsable(wifiSsidBuf(k), wifiProvisioned, k);
+}
+// NVS keys: slot 0 "wifi_ssid"/"wifi_pass", slot k>0 "wifi_ssid<k+1>"/"wifi_pass<k+1>".
+static void wifiSlotKeys(int8_t k, char* ssidKey, char* passKey) {
+  if (k == 0) { strcpy(ssidKey, "wifi_ssid"); strcpy(passKey, "wifi_pass"); return; }
+  snprintf(ssidKey, 16, "wifi_ssid%d", k + 1);
+  snprintf(passKey, 16, "wifi_pass%d", k + 1);
+}
 char SERVER_BASE[192]    = "";  // Bat buoc cau hinh qua Setup Portal/NVS; khong co fallback hardcode
 // Deploy Agent is the OTA control plane of THIS kiosk's MESFlow instance.
 // No compiled default: the URL is advertised by the kiosk's own MESFlow over
@@ -2955,10 +2966,89 @@ static void loadDisplayNumberConfig() {
       ? record : mfidentity::DisplayNumberRecord{};
 }
 
+// putString() returns the number of characters written, i.e. 0 for an empty
+// string that WAS stored (#57: empty Wi-Fi slots 2/3 made every save "fail").
+// Success is proven by read-back instead.
+static bool putVerifiedString(Preferences& p, const char* key, const char* value) {
+  p.putString(key, value);
+  return p.isKey(key) && p.getString(key, "\x01") == value;
+}
+
+// Writes one slot's SSID + password (read back). Touches no other key.
+static bool persistWifiSlot(Preferences& p, int8_t k) {
+  char sk[16], pk[16]; wifiSlotKeys(k, sk, pk);
+  bool ok = putVerifiedString(p, sk, wifiSsidBuf(k));
+  return ok & putVerifiedString(p, pk, wifiPassBuf(k));  // empty password is valid for open Wi-Fi
+}
+// Provisioned mask, then the schema version LAST: a partial write is retried.
+static bool persistWifiMeta(Preferences& p) {
+  p.putUChar("wifi_prov", wifiProvisioned);
+  if (p.getUChar("wifi_prov", 0xFF) != wifiProvisioned) return false;
+  p.putUChar("wifi_ver", mfwifi::SLOT_SCHEMA_VERSION);
+  return p.getUChar("wifi_ver", 0) == mfwifi::SLOT_SCHEMA_VERSION;
+}
+
+// Legacy -> v2: writes ONLY the new slot keys (3+), the mask and the version.
+// Slots 0-2 and every other key stay byte-identical. If it fails, RAM still
+// holds the migrated view and the next boot retries (idempotent).
+static void migrateWifiSlotsInNvs() {
+  Preferences p;
+  const bool opened = p.begin("mesflow_cfg", false);
+  bool ok = opened;
+  for (int8_t k = mfwifi::LEGACY_SLOT_COUNT; ok && k < mfwifi::SLOT_COUNT; ++k) ok &= persistWifiSlot(p, k);
+  if (ok) ok = persistWifiMeta(p);
+  if (opened) p.end();
+  Serial.printf("[WIFI] Migrated 3-slot config to %d slots (schema %u): %s\n", mfwifi::SLOT_COUNT,
+                mfwifi::SLOT_SCHEMA_VERSION, ok ? "OK" : "WRITE FAILED, retry next boot");
+}
+
+// Local, person-entered change to ONE Wi-Fi slot (USB `wifi-set {"slot":N}` or
+// the phone setup portal). Writes only that slot + mask/version, read back;
+// on failure RAM and NVS keep the previous values. Never logs the password.
+static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const String& password,
+                                   bool open, bool clear, String& error) {
+  if (k < 0 || k >= mfwifi::SLOT_COUNT) { error = "Slot must be 1..8"; return false; }
+  ssid.trim();
+  char oldSsid[mfwifi::SSID_CAP], oldPass[mfwifi::PASS_CAP];
+  strlcpy(oldSsid, wifiSsidBuf(k), sizeof(oldSsid));
+  strlcpy(oldPass, wifiPassBuf(k), sizeof(oldPass));
+  const uint8_t oldMask = wifiProvisioned;
+  const uint8_t bit = static_cast<uint8_t>(1u << k);
+  if (clear) {
+    if (k == 0) { error = "Slot 1 is the primary; set it with ssid+password"; return false; }
+    wifiSsidBuf(k)[0] = wifiPassBuf(k)[0] = '\0';
+    wifiProvisioned &= static_cast<uint8_t>(~bit);
+  } else {
+    if (!hasSsid || !ssid.length()) ssid = oldSsid;  // password entry for the existing label
+    if (!ssid.length() || ssid.length() >= mfwifi::SSID_CAP) { error = "SSID is empty or too long"; return false; }
+    if (open ? password.length() != 0 : (password.length() < 8 || password.length() >= mfwifi::PASS_CAP)) {
+      error = open ? "open:true requires an empty password" : "Password must be 8..64 characters (or open:true)";
+      return false;
+    }
+    for (int8_t j = 0; j < mfwifi::SLOT_COUNT; ++j)
+      if (j != k && ssid == wifiSsidBuf(j)) { error = "SSID already in slot " + String(j + 1); return false; }
+    strlcpy(wifiSsidBuf(k), ssid.c_str(), mfwifi::SSID_CAP);
+    strlcpy(wifiPassBuf(k), password.c_str(), mfwifi::PASS_CAP);
+    wifiProvisioned |= bit;
+  }
+  Preferences p;
+  const bool opened = p.begin("mesflow_cfg", false);
+  bool ok = opened && persistWifiSlot(p, k) && persistWifiMeta(p);
+  if (!ok) {
+    strlcpy(wifiSsidBuf(k), oldSsid, mfwifi::SSID_CAP);
+    strlcpy(wifiPassBuf(k), oldPass, mfwifi::PASS_CAP);
+    wifiProvisioned = oldMask;
+    if (opened) { persistWifiSlot(p, k); persistWifiMeta(p); }
+    error = "Wi-Fi slot write failed; previous value kept";
+  }
+  if (opened) p.end();
+  return ok;
+}
+
 bool loadDeviceConfig() {
   prefs.begin("mesflow_cfg", true);
-  String ssid = prefs.getString("wifi_ssid", WIFI_SSID);
-  String pass = prefs.getString("wifi_pass", WIFI_PASSWORD);
+  String ssid = prefs.getString("wifi_ssid", "");
+  String pass = prefs.getString("wifi_pass", "");
   String server = prefs.getString("server", "");
   String otaAgent = prefs.getString("ota_agent", "");
   String agentOrigin = prefs.getString("agent_origin", "");
@@ -2966,18 +3056,28 @@ bool loadDeviceConfig() {
   String deviceId = prefs.getString("device_id", DEVICE_ID);
   String deviceName = prefs.getString("device_name", DEVICE_NAME);
   String station = prefs.getString("station", STATION_CODE);
-  String ssid2 = prefs.getString("wifi_ssid2", "");
-  String pass2 = prefs.getString("wifi_pass2", "");
-  String ssid3 = prefs.getString("wifi_ssid3", "");
-  String pass3 = prefs.getString("wifi_pass3", "");
+  // Wi-Fi slots: fresh device -> factory labels; legacy 3-slot NVS (no
+  // wifi_ver) -> keep slots 0-2 as stored, add labels in slots 3+.
+  char ss[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP] = {};
+  char pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP] = {};
+  const bool wifiStored = prefs.isKey("wifi_ssid");
+  const uint8_t wifiVer = prefs.getUChar("wifi_ver", 0);
+  uint8_t provisioned = prefs.getUChar("wifi_prov", 0);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    char sk[16], pk[16]; wifiSlotKeys(k, sk, pk);
+    copyConfigValue(ss[k], sizeof(ss[k]), k == 0 ? ssid : prefs.getString(sk, ""));
+    copyConfigValue(pp[k], sizeof(pp[k]), k == 0 ? pass : prefs.getString(pk, ""));
+  }
   prefs.end();
-
-  copyConfigValue(WIFI_SSID2, sizeof(WIFI_SSID2), ssid2);
-  copyConfigValue(WIFI_PASSWORD2, sizeof(WIFI_PASSWORD2), pass2);
-  copyConfigValue(WIFI_SSID3, sizeof(WIFI_SSID3), ssid3);
-  copyConfigValue(WIFI_PASSWORD3, sizeof(WIFI_PASSWORD3), pass3);
-  copyConfigValue(WIFI_SSID, sizeof(WIFI_SSID), ssid);
-  copyConfigValue(WIFI_PASSWORD, sizeof(WIFI_PASSWORD), pass);
+  const bool migrate = wifiStored && wifiVer < mfwifi::SLOT_SCHEMA_VERSION;
+  if (!wifiStored) mfwifi::freshDefaults(ss, pp, provisioned);
+  else if (migrate) mfwifi::migrateLegacy(ss, pp, provisioned);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    strlcpy(wifiSsidBuf(k), ss[k], mfwifi::SSID_CAP);
+    strlcpy(wifiPassBuf(k), pp[k], mfwifi::PASS_CAP);
+  }
+  wifiProvisioned = provisioned;
+  if (migrate) migrateWifiSlotsInNvs();
   copyConfigValue(SERVER_BASE, sizeof(SERVER_BASE), server);
   migrateOtaConfig(otaAgent);
   copyConfigValue(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), otaAgent);
@@ -2990,24 +3090,12 @@ bool loadDeviceConfig() {
   return WIFI_SSID[0] != '\0';
 }
 
-// putString() returns the number of characters written, i.e. 0 for an empty
-// string that WAS stored (#57: empty Wi-Fi slots 2/3 made every save "fail").
-// Success is proven by read-back instead.
-static bool putVerifiedString(Preferences& p, const char* key, const char* value) {
-  p.putString(key, value);
-  return p.isKey(key) && p.getString(key, "\x01") == value;
-}
-
 bool saveDeviceConfig() {
   if (!SERVER_BASE[0]) return false;
   if (!prefs.begin("mesflow_cfg", false)) return false;
   bool ok = true;
-  ok &= putVerifiedString(prefs, "wifi_ssid", WIFI_SSID);
-  ok &= putVerifiedString(prefs, "wifi_pass", WIFI_PASSWORD);  // empty password is valid for open Wi-Fi
-  ok &= putVerifiedString(prefs, "wifi_ssid2", WIFI_SSID2);
-  ok &= putVerifiedString(prefs, "wifi_pass2", WIFI_PASSWORD2);
-  ok &= putVerifiedString(prefs, "wifi_ssid3", WIFI_SSID3);
-  ok &= putVerifiedString(prefs, "wifi_pass3", WIFI_PASSWORD3);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) ok &= persistWifiSlot(prefs, k);
+  ok = ok && persistWifiMeta(prefs);
   // The server, its Agent and the data origin change only through
   // commitServerSwitch(); this function never moves the kiosk to another server.
   String stored = prefs.getString("server", "");
@@ -3170,13 +3258,17 @@ static bool handleUsbProvisionConfig(const String& encoded) {
   // Read the durable primary settings and fail closed on any non-default mismatch.
   Preferences cfg;
   if (!cfg.begin("mesflow_cfg", false)) return false;
-  String oldSsid=cfg.getString("wifi_ssid", "panda");
-  String oldPass=cfg.getString("wifi_pass", "12345678a");
+  String oldSsid=cfg.getString("wifi_ssid", "");
+  String oldPass=cfg.getString("wifi_pass", "");
   String oldServer=cfg.getString("server", "");
   String oldStation=cfg.getString("station", "LASER-01");
   String oldId=cfg.getString("device_id", "ESP32-KIOSK-001");
-  if (!mfusb::configValueUnchangedOrFactoryDefault(oldSsid.c_str(),ssid.c_str(),"panda") ||
-      !mfusb::configValueUnchangedOrFactoryDefault(oldPass.c_str(),password.c_str(),"12345678a") ||
+  // Older firmware compiled the test network in as the primary, so a primary
+  // still on that SSID is factory state. No password literal is kept or compared.
+  const bool legacyFactoryWifi = oldSsid == mfwifi::TEST_NETWORK_LABEL;
+  if ((!legacyFactoryWifi &&
+       (!mfusb::configValueUnchangedOrFactoryDefault(oldSsid.c_str(),ssid.c_str(),"") ||
+        !mfusb::configValueUnchangedOrFactoryDefault(oldPass.c_str(),password.c_str(),""))) ||
       !mfusb::configValueUnchangedOrFactoryDefault(oldServer.c_str(),server.c_str(),"") ||
       !mfusb::configValueUnchangedOrFactoryDefault(oldStation.c_str(),station.c_str(),"LASER-01") ||
       !mfusb::configValueUnchangedOrFactoryDefault(oldId.c_str(),desiredId,"ESP32-KIOSK-001")) {
@@ -3696,11 +3788,22 @@ static String setupPage() {
   page += F("</style></head><body><div class='card'><h1>MESFlow Kiosk Setup</h1>");
   page += F("<div class='sub'>Cấu hình Wi-Fi bằng điện thoại. ESP32 AP: ");
   page += htmlEscape(setupApSsid); page += F(" · IP 192.168.4.1</div>");
+  // Slot picker: SSID names only (never a password). Slot 1 keeps the legacy
+  // primary save; slots 2..8 go to /api/config/slot (password or open required).
+  page += F("<label for='slot'>Vị trí Wi-Fi (1 = chính)</label><select id='slot' onchange='pickSlot()'>");
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    page += F("<option value='"); page += String(k + 1); page += F("' data-ssid='");
+    page += htmlEscape(wifiSsidBuf(k)); page += F("'>"); page += String(k + 1); page += F(": ");
+    page += wifiSsidBuf(k)[0] ? htmlEscape(wifiSsidBuf(k)) : String("(trống)");
+    if (wifiSsidBuf(k)[0] && !wifiSlotUsable(k)) page += F(" — chưa có mật khẩu");
+    page += F("</option>");
+  }
+  page += F("</select>");
   page += F("<button type='button' onclick='scanWifi()'>Quét Wi-Fi gần đây</button>");
   page += F("<label for='ssid'>Wi-Fi SSID</label><select id='ssid'><option>");
   page += htmlEscape(WIFI_SSID); page += F("</option></select>");
   page += F("<label for='pass'>Mật khẩu Wi-Fi</label><input id='pass' type='password' autocomplete='new-password'>");
-  page += F("<div class='hint'>Để trống để giữ mật khẩu của Wi-Fi hiện tại. Quay lại giữ nguyên cấu hình.</div>");
+  page += F("<div class='hint'>Vị trí 1: để trống để giữ mật khẩu hiện tại. Vị trí 2-8: nhập mật khẩu (hoặc chọn mạng không mật khẩu). Quay lại giữ nguyên cấu hình.</div>");
   page += F("<label class='open-network'><input id='open' type='checkbox'> Mạng không mật khẩu</label>");
   page += F("<button type='button' onclick='saveCfg()'>Lưu, kiểm tra và khởi động lại</button>");
   page += F("<button type='button' class='secondary' onclick='cancelSetup()'>Quay lại, không lưu</button>");
@@ -3709,7 +3812,9 @@ static String setupPage() {
   page += setupCancelNonce;
   page += F("'}});let j=await r.json();s.textContent=j.message}catch(x){s.textContent='Nhấn # trên máy để quay lại.'}}");
   page += F("async function scanWifi(){let s=document.getElementById('status');s.textContent='Đang quét...';try{let r=await fetch('/api/wifi/scan');let j=await r.json();let e=document.getElementById('ssid');e.innerHTML='';j.networks.forEach(n=>{let o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm)'+(n.secure?' 🔒':'');e.appendChild(o)});s.textContent='Đã tìm thấy '+j.networks.length+' mạng.'}catch(x){s.textContent='Lỗi quét Wi-Fi: '+x}}");
-  page += F("async function saveCfg(){let s=document.getElementById('status');s.textContent='Đang lưu...';let b={ssid:document.getElementById('ssid').value,password:document.getElementById('open').checked?'':document.getElementById('pass').value,preserve_password:!document.getElementById('open').checked};try{let r=await fetch('/api/config/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});let j=await r.json();s.textContent=j.message||JSON.stringify(j)}catch(x){s.textContent='Lỗi lưu: '+x}}");
+  page += F("function pickSlot(){let o=document.getElementById('slot').selectedOptions[0],e=document.getElementById('ssid');e.innerHTML='';let n=document.createElement('option');n.value=o.dataset.ssid;n.textContent=o.dataset.ssid||'(chọn sau khi quét)';e.appendChild(n)}");
+  page += F("async function saveSlot(n,s){let o=document.getElementById('open').checked,b={slot:n,ssid:document.getElementById('ssid').value,password:o?'':document.getElementById('pass').value,open:o};try{let r=await fetch('/api/config/slot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});let j=await r.json();s.textContent=j.message}catch(x){s.textContent='Lỗi lưu: '+x}}");
+  page += F("async function saveCfg(){let s=document.getElementById('status');s.textContent='Đang lưu...';let n=+document.getElementById('slot').value;if(n>1)return saveSlot(n,s);let b={ssid:document.getElementById('ssid').value,password:document.getElementById('open').checked?'':document.getElementById('pass').value,preserve_password:!document.getElementById('open').checked};try{let r=await fetch('/api/config/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});let j=await r.json();s.textContent=j.message||JSON.stringify(j)}catch(x){s.textContent='Lỗi lưu: '+x}}");
   page += F("</script></body></html>");
   return page;
 }
@@ -3783,6 +3888,22 @@ static bool applyConfigJson(JsonDocument& doc, bool allowWifi, String& error) {
   if (!saveDeviceConfig()) { error = "Không ghi được cấu hình vào NVS"; return false; }
   saveCurrentCredential();
   return true;
+}
+
+static void handlePhoneSlotSave() {
+  DynamicJsonDocument doc(1024);
+  DynamicJsonDocument response(256);
+  String error;
+  bool ok = false;
+  if (deserializeJson(doc, setupWeb.arg("plain"))) error = "JSON không hợp lệ";
+  else ok = setWifiSlotFromRequest(static_cast<int8_t>((doc["slot"] | 0) - 1), doc.containsKey("ssid"),
+                                   String(doc["ssid"] | ""), String(doc["password"] | ""),
+                                   doc["open"] | false, false, error);
+  response["ok"] = ok;
+  response["message"] = ok ? "Đã lưu vị trí Wi-Fi. ESP32 sẽ khởi động lại sau 2 giây." : error;
+  String body; serializeJson(response, body);
+  setupWeb.send(ok ? 200 : 400, "application/json", body);
+  if (ok) { delay(1200); ESP.restart(); }
 }
 
 static void handlePhoneConfigSave() {
@@ -3895,6 +4016,7 @@ void startSetupPortal(const char* reason) {
     });
     setupWeb.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
     setupWeb.on("/api/config/save", HTTP_POST, handlePhoneConfigSave);
+    setupWeb.on("/api/config/slot", HTTP_POST, handlePhoneSlotSave);
     setupWeb.on("/api/config/cancel", HTTP_POST, handlePhoneConfigCancel);
     setupWeb.on("/generate_204", HTTP_ANY, sendSetupRedirect);
     setupWeb.on("/hotspot-detect.html", HTTP_ANY, sendSetupRedirect);
@@ -7284,13 +7406,18 @@ void urlEncode(const char* input, char* output, size_t outputSize) {
 // ============================================================
 // API operations
 // ============================================================
-static const char* wifiSlotSsid(int8_t i) {
-  return i == 0 ? WIFI_SSID : (i == 1 ? WIFI_SSID2 : WIFI_SSID3);
+// Unusable slots (empty, or a factory label without a person-entered
+// password) read as "" so every caller below skips them.
+static const char* wifiSlotSsid(int8_t i) { return wifiSlotUsable(i) ? wifiSsidBuf(i) : ""; }
+static const char* wifiSlotPass(int8_t i) { return wifiSlotUsable(i) ? wifiPassBuf(i) : ""; }
+static void wifiUsableSlots(bool configured[mfwifi::SLOT_COUNT]) {
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) configured[k] = wifiSlotUsable(k);
 }
-static const char* wifiSlotPass(int8_t i) {
-  return i == 0 ? WIFI_PASSWORD : (i == 1 ? WIFI_PASSWORD2 : WIFI_PASSWORD3);
+static bool wifiExtraNetworks() {
+  for (int8_t k = 1; k < mfwifi::SLOT_COUNT; ++k) if (wifiSlotUsable(k)) return true;
+  return false;
 }
-static bool wifiExtraNetworks() { return WIFI_SSID2[0] || WIFI_SSID3[0]; }
+static bool wifiAnyUsable() { return wifiSlotUsable(0) || wifiExtraNetworks(); }
 static uint32_t wifiPreferredCheckAt = 0;
 
 static bool wifiDriverSsidIs(const char* ssid) {
@@ -7300,7 +7427,7 @@ static bool wifiDriverSsidIs(const char* ssid) {
 }
 
 static void wifiBeginSlot(int8_t slot) {
-  if (slot < 0 || slot > 2 || !wifiSlotSsid(slot)[0]) return;
+  if (slot < 0 || slot >= mfwifi::SLOT_COUNT || !wifiSlotSsid(slot)[0]) return;
   wifiSlot = slot;
   wifiPreferredCheckAt = millis();
   Serial.printf("[NETWORK] Connecting configured WiFi priority %d\n", slot + 1);
@@ -7318,16 +7445,18 @@ static void wifiBeginSlot(int8_t slot) {
 
 static void wifiSyncSlotFromDriver() {
   const String now = WiFi.SSID();
-  for (int8_t k = 0; k < 3; ++k) {
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
     if (wifiSlotSsid(k)[0] && now == wifiSlotSsid(k)) { wifiSlot = k; return; }
   }
 }
 
 static int8_t pickKnownNetwork(int16_t n) {
-  int32_t best[3] = {-127, -127, -127};
-  bool configured[3] = {WIFI_SSID[0] != '\0', WIFI_SSID2[0] != '\0', WIFI_SSID3[0] != '\0'};
+  int32_t best[mfwifi::SLOT_COUNT];
+  bool configured[mfwifi::SLOT_COUNT];
+  wifiUsableSlots(configured);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) best[k] = -127;
   for (int16_t i = 0; i < n; ++i) {
-    for (int8_t k = 0; k < 3; ++k) {
+    for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
       if (configured[k] && WiFi.SSID(i) == wifiSlotSsid(k) && WiFi.RSSI(i) > best[k])
         best[k] = WiFi.RSSI(i);
     }
@@ -7349,7 +7478,7 @@ bool connectWifi() {
     WiFi.scanDelete();
     if (pick >= 0) first = pick;
   }
-  for (int8_t k = 0; k < 3 && WiFi.status() != WL_CONNECTED; ++k) {
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT && WiFi.status() != WL_CONNECTED; ++k) {
     const int8_t slot = k == 0 ? first : (k <= first ? k - 1 : k);
     if (!wifiSlotSsid(slot)[0]) continue;
     wifiBeginSlot(slot);
@@ -8581,9 +8710,11 @@ static void consolePrintStatus() {
   Serial.printf("Station  : %s\n", STATION_CODE);
   Serial.printf("Server   : %s\n", SERVER_BASE);
   Serial.printf("WiFi     : %s\n", WiFi.status() == WL_CONNECTED ? "CONNECTED" : "DISCONNECTED");
-  Serial.printf("WiFi 1/2/3: %s | %s | %s (active priority %d)\n",
-                WIFI_SSID[0] ? WIFI_SSID : "<NOT SET>", WIFI_SSID2[0] ? WIFI_SSID2 : "-",
-                WIFI_SSID3[0] ? WIFI_SSID3 : "-", wifiSlot + 1);
+  // SSID names only; a label without a person-entered password shows [NO PASS].
+  Serial.printf("WiFi slots (active priority %d, schema %u):\n", wifiSlot + 1, mfwifi::SLOT_SCHEMA_VERSION);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k)
+    Serial.printf("  %d: %s%s\n", k + 1, wifiSsidBuf(k)[0] ? wifiSsidBuf(k) : (k ? "-" : "<NOT SET>"),
+                  wifiSsidBuf(k)[0] && !wifiSlotUsable(k) ? " [NO PASS]" : "");
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("IP       : %s\n", WiFi.localIP().toString().c_str());
     Serial.printf("RSSI     : %d dBm\n", WiFi.RSSI());
@@ -8630,6 +8761,7 @@ static void consolePrintHelp() {
   Serial.println("config                    : xem cau hinh (khong hien password/token)");
   Serial.println("wifi-scan                 : quet cac WiFi 2.4 GHz quanh kiosk");
   Serial.println("wifi-set {json}           : luu primary va toi da hai fallback (USB)");
+  Serial.println("wifi-set {\"slot\":N,...}  : nhap mat khau cho slot N=1..8 (giu SSID neu bo trong; open:true = mang mo)");
   Serial.println("clear-token               : xoa kiosk token, giu WiFi/server");
   Serial.println("clear-config              : xoa WiFi/server/device/token, giu du lieu offline");
   Serial.println("clear-cache               : xoa worker/operation cache, giu queue/session");
@@ -8656,34 +8788,34 @@ static void clearNamespace(const char* name) {
 }
 
 
+// Clears every stored Wi-Fi password: primary empty (setup portal on boot),
+// factory labels back in slots 3+ unprovisioned. Only Wi-Fi keys are written.
+static void resetWifiSlotsToFactoryLabels() {
+  char ss[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP] = {};
+  char pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP] = {};
+  uint8_t provisioned = 0;
+  mfwifi::freshDefaults(ss, pp, provisioned);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    strlcpy(wifiSsidBuf(k), ss[k], mfwifi::SSID_CAP);
+    strlcpy(wifiPassBuf(k), pp[k], mfwifi::PASS_CAP);
+  }
+  wifiProvisioned = provisioned;
+  Preferences temp;
+  if (!temp.begin("mesflow_cfg", false)) return;
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) persistWifiSlot(temp, k);
+  persistWifiMeta(temp);
+  temp.end();
+}
+
 static void forceSetupOnNextBoot() {
   // An empty key must be stored. Merely removing it would make loadDeviceConfig()
   // fall back to the firmware's development SSID.
-  Preferences temp;
-  temp.begin("mesflow_cfg", false);
-  temp.putString("wifi_ssid", "");
-  temp.putString("wifi_pass", "");
-  temp.putString("wifi_ssid2", "");
-  temp.putString("wifi_pass2", "");
-  temp.putString("wifi_ssid3", "");
-  temp.putString("wifi_pass3", "");
-  temp.end();
+  resetWifiSlotsToFactoryLabels();
 }
 
 static void consoleClearWifi() {
   Serial.println("[CONSOLE] Dang xoa WiFi...");
-  Preferences temp;
-  temp.begin("mesflow_cfg", false);
-  temp.putString("wifi_ssid", "");
-  temp.putString("wifi_pass", "");
-  temp.putString("wifi_ssid2", "");
-  temp.putString("wifi_pass2", "");
-  temp.putString("wifi_ssid3", "");
-  temp.putString("wifi_pass3", "");
-  temp.end();
-  WIFI_SSID[0] = '\0';
-  WIFI_PASSWORD[0] = '\0';
-  WIFI_SSID2[0] = WIFI_PASSWORD2[0] = WIFI_SSID3[0] = WIFI_PASSWORD3[0] = '\0';
+  resetWifiSlotsToFactoryLabels();
   Serial.println("[CONSOLE] Da xoa WiFi. Reboot vao Setup Portal.");
   delay(700);
   ESP.restart();
@@ -8978,31 +9110,43 @@ static bool handleConsoleCommand(String line) {
   if (cmd.startsWith("wifi-set ")) {
     DynamicJsonDocument doc(512);
     if (deserializeJson(doc, line.substring(9))) { Serial.println("[WIFI-SET] Invalid JSON."); return true; }
+    if (doc.containsKey("slot")) {
+      String error;
+      const int8_t k = static_cast<int8_t>((doc["slot"] | 0) - 1);
+      const bool ok = setWifiSlotFromRequest(k, doc.containsKey("ssid"), String(doc["ssid"] | ""),
+                                             String(doc["password"] | ""), doc["open"] | false,
+                                             doc["clear"] | false, error);
+      if (ok) Serial.printf("[WIFI-SET] Saved slot %d=%s%s; reboot to apply.\n", k + 1,
+                            wifiSsidBuf(k)[0] ? wifiSsidBuf(k) : "<empty>",
+                            wifiSsidBuf(k)[0] && !wifiSlotUsable(k) ? " [NO PASS]" : "");
+      else Serial.printf("[WIFI-SET] %s\n", error.c_str());
+      return true;
+    }
     String ssid = doc["ssid"] | "";
     String pass = doc["password"] | "";
-    String ssid2 = doc.containsKey("fallback_ssid") ? String(doc["fallback_ssid"] | "") : String(WIFI_SSID2);
-    String pass2 = doc.containsKey("fallback_ssid") ? String(doc["fallback_password"] | "") : String(WIFI_PASSWORD2);
-    String ssid3 = doc.containsKey("fallback2_ssid") ? String(doc["fallback2_ssid"] | "") : String(WIFI_SSID3);
-    String pass3 = doc.containsKey("fallback2_ssid") ? String(doc["fallback2_password"] | "") : String(WIFI_PASSWORD3);
+    String ssid2 = doc.containsKey("fallback_ssid") ? String(doc["fallback_ssid"] | "") : String(wifiSsidBuf(1));
+    String pass2 = doc.containsKey("fallback_ssid") ? String(doc["fallback_password"] | "") : String(wifiPassBuf(1));
+    String ssid3 = doc.containsKey("fallback2_ssid") ? String(doc["fallback2_ssid"] | "") : String(wifiSsidBuf(2));
+    String pass3 = doc.containsKey("fallback2_ssid") ? String(doc["fallback2_password"] | "") : String(wifiPassBuf(2));
     if (ssid.length() >= sizeof(WIFI_SSID) || pass.length() >= sizeof(WIFI_PASSWORD) ||
-        ssid2.length() >= sizeof(WIFI_SSID2) || pass2.length() >= sizeof(WIFI_PASSWORD2) ||
-        ssid3.length() >= sizeof(WIFI_SSID3) || pass3.length() >= sizeof(WIFI_PASSWORD3)) {
+        ssid2.length() >= mfwifi::SSID_CAP || pass2.length() >= mfwifi::PASS_CAP ||
+        ssid3.length() >= mfwifi::SSID_CAP || pass3.length() >= mfwifi::PASS_CAP) {
       Serial.println("[WIFI-SET] One or more network values are too long."); return true;
     }
     if (!SERVER_BASE[0]) { Serial.println("[WIFI-SET] Server URL is not configured; no values saved."); return true; }
     if (doc.containsKey("fallback_ssid")) {
-      copyConfigValue(WIFI_SSID2, sizeof(WIFI_SSID2), ssid2);
-      copyConfigValue(WIFI_PASSWORD2, sizeof(WIFI_PASSWORD2), pass2);
+      copyConfigValue(wifiSsidBuf(1), mfwifi::SSID_CAP, ssid2);
+      copyConfigValue(wifiPassBuf(1), mfwifi::PASS_CAP, pass2);
     }
     if (doc.containsKey("fallback2_ssid")) {
-      copyConfigValue(WIFI_SSID3, sizeof(WIFI_SSID3), ssid3);
-      copyConfigValue(WIFI_PASSWORD3, sizeof(WIFI_PASSWORD3), pass3);
+      copyConfigValue(wifiSsidBuf(2), mfwifi::SSID_CAP, ssid3);
+      copyConfigValue(wifiPassBuf(2), mfwifi::PASS_CAP, pass3);
     }
     copyConfigValue(WIFI_SSID, sizeof(WIFI_SSID), ssid);
     copyConfigValue(WIFI_PASSWORD, sizeof(WIFI_PASSWORD), pass);
     if (!saveDeviceConfig()) { Serial.println("[WIFI-SET] Config save failed."); return true; }
     Serial.printf("[WIFI-SET] Saved 1=%s 2=%s 3=%s; reboot to apply.\n", WIFI_SSID,
-                  WIFI_SSID2[0] ? WIFI_SSID2 : "<none>", WIFI_SSID3[0] ? WIFI_SSID3 : "<none>");
+                  wifiSsidBuf(1)[0] ? wifiSsidBuf(1) : "<none>", wifiSsidBuf(2)[0] ? wifiSsidBuf(2) : "<none>");
     return true;
   }
   if (cmd == "restart" || cmd == "reboot") {
@@ -10890,10 +11034,11 @@ void maintainConnection() {
       WiFi.scanDelete();
       int8_t target = pick;
       if (target < 0 || target == wifiSlot) {
-        const bool configured[3] = {WIFI_SSID[0] != '\0', WIFI_SSID2[0] != '\0', WIFI_SSID3[0] != '\0'};
+        bool configured[mfwifi::SLOT_COUNT];
+        wifiUsableSlots(configured);
         target = mfwifi::nextConfiguredNetwork(configured, wifiSlot);
       }
-      if (target >= 0 && target < 3 && wifiSlotSsid(target)[0] && target != wifiSlot) {
+      if (target >= 0 && target < mfwifi::SLOT_COUNT && wifiSlotSsid(target)[0] && target != wifiSlot) {
         Serial.printf("[NETWORK] WiFi outage %lu ms -> trying configured priority %d\n",
                       static_cast<unsigned long>(disconnectedFor), target + 1);
         wifiBeginSlot(target);
@@ -11250,7 +11395,7 @@ void setup() {
     return;
   }
 
-  if (!WIFI_SSID[0]) {
+  if (!wifiAnyUsable()) {
     rt.online = false;
     setUi(UiState::OFFLINE);
     if (bootWifiSetupRequested) enterMaintenanceMode(true);

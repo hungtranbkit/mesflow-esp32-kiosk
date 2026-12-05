@@ -4,15 +4,44 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[1] / "esp" / "mesflow_app.cpp"
 
 
-def test_three_wifi_slots_are_loaded_and_saved_without_touching_auth_namespaces():
+def test_wifi_slots_are_loaded_and_saved_without_touching_auth_namespaces():
     source = SOURCE.read_text()
-    for key in ("wifi_ssid2", "wifi_pass2", "wifi_ssid3", "wifi_pass3"):
-        assert f'getString("{key}"' in source
-        assert f'putString("{key}"' in source
+    load = source.split("bool loadDeviceConfig() {", 1)[1].split("// putString() returns", 1)[0]
+    assert "wifiSlotKeys(k, sk, pk)" in load and "mfwifi::SLOT_COUNT" in load
+    assert "mfwifi::migrateLegacy" in load and "mfwifi::freshDefaults" in load
     save = source.split("bool saveDeviceConfig() {", 1)[1].split("static bool validServerBase", 1)[0]
     assert 'begin("mesflow_cfg"' in save
     assert 'begin("mesflow"' not in save
     assert 'putString("token"' not in save
+    assert "persistWifiSlot(prefs, k)" in save and "persistWifiMeta(prefs)" in save
+
+
+def test_migration_writes_only_new_slot_keys_and_version_last():
+    source = SOURCE.read_text()
+    migrate = source.split("static void migrateWifiSlotsInNvs() {", 1)[1].split("\n}\n", 1)[0]
+    assert "k = mfwifi::LEGACY_SLOT_COUNT" in migrate
+    assert migrate.index("persistWifiSlot(p, k)") < migrate.index("persistWifiMeta(p)")
+    for forbidden in (".clear()", "nvs_erase", "remove(", "saveDeviceConfig"):
+        assert forbidden not in migrate
+    meta = source.split("static bool persistWifiMeta(Preferences& p) {", 1)[1].split("\n}\n", 1)[0]
+    assert meta.index('"wifi_prov"') < meta.index('"wifi_ver"')
+
+
+def test_no_compiled_wifi_password_and_no_password_in_logs():
+    source = SOURCE.read_text()
+    assert 'char WIFI_PASSWORD[65]   = "";' in source
+    assert 'getString("wifi_pass", "")' in source
+    policy = (SOURCE.parent / "mesflow_wifi_failover_policy.h").read_text()
+    assert "pass" not in policy.split("FACTORY_LABELS[FACTORY_LABEL_COUNT] = {", 1)[1].split("};", 1)[0].lower()
+    for start, end in (('if (cmd.startsWith("wifi-set "))', 'if (cmd == "restart"'),
+                       ("static void consolePrintStatus() {", "\n}\n"),
+                       ("static bool setWifiSlotFromRequest(", "\n}\n")):
+        block = source.split(start, 1)[1].split(end, 1)[0]
+        for line in block.splitlines():
+            if "printf" in line or "println" in line:
+                assert "Pass" not in line and "PASSWORD" not in line and "password" not in line, line
+    page = source.split("static String setupPage() {", 1)[1].split("\n}\n", 1)[0]
+    assert "wifiPassBuf" not in page and "WIFI_PASSWORD" not in page
 
 
 def test_wifi_set_uses_existing_config_writer_and_never_clears_namespaces():
@@ -20,10 +49,20 @@ def test_wifi_set_uses_existing_config_writer_and_never_clears_namespaces():
     command = source.split('if (cmd.startsWith("wifi-set "))', 1)[1].split('if (cmd == "restart"', 1)[0]
     assert "fallback_ssid" in command and "fallback2_ssid" in command
     assert "saveDeviceConfig()" in command
+    assert "setWifiSlotFromRequest(" in command
     assert ".clear()" not in command
     assert 'clearNamespace("mesflow")' not in command
-    assert command.index("One or more network values are too long") < command.index("copyConfigValue(WIFI_SSID2")
-    assert command.index("Server URL is not configured") < command.index("copyConfigValue(WIFI_SSID2")
+    assert command.index("One or more network values are too long") < command.index("copyConfigValue(wifiSsidBuf(1)")
+    assert command.index("Server URL is not configured") < command.index("copyConfigValue(wifiSsidBuf(1)")
+
+
+def test_selection_and_reconnect_cover_every_slot_and_skip_unprovisioned():
+    source = SOURCE.read_text()
+    assert "for (int8_t k = 0; k < 3" not in source
+    assert "configured[3]" not in source and "target < 3" not in source
+    assert 'static const char* wifiSlotSsid(int8_t i) { return wifiSlotUsable(i) ? wifiSsidBuf(i) : ""; }' in source
+    assert "if (!wifiAnyUsable()) {" in source
+    assert 'setupWeb.on("/api/config/slot", HTTP_POST, handlePhoneSlotSave);' in source
 
 
 def test_setup_cancel_resumes_with_configured_active_slot_without_rewriting_nvs():

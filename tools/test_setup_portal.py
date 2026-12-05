@@ -134,6 +134,7 @@ String chipSuffix(){ return "11223344"; }
 String setupPage(){ return ""; }
 void handleWifiScan(){}
 void handlePhoneConfigSave(){}
+void handlePhoneSlotSave(){}
 void sendSetupRedirect(){}
 mfks::OtaSleepGate otaSleepGate;
 bool touch=false; uint16_t tx=0, ty=0;

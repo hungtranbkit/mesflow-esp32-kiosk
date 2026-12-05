@@ -66,12 +66,13 @@ constexpr uint32_t HEARTBEAT_MS = 15000, PENDING_RETRY_MS = 5000;
 constexpr uint32_t OFFLINE_ENTER_AFTER_MS = 45000, WIFI_SWITCH_AFTER_MS = 30000;
 constexpr uint32_t CATALOG_EMPTY_RETRY_MS = 60000, CATALOG_FAIL_RETRY_MS = 60000;
 int workerCacheCount = 1, operationCacheCount = 1, wifiSlot = 0;
-const char WIFI_SSID[] = "test", WIFI_SSID2[] = "test2", WIFI_SSID3[] = "";
+const char WIFI_SSID[] = "test";
 const char offlineSnapshotRevision[] = "test";
 int binds = 0, syncs = 0, offlineSyncs = 0, catalogs = 0, heartbeats = 0, otaSchedules = 0;
 bool wifiExtraNetworks() { return extraWifi; }
 int8_t pickKnownNetwork(int16_t) { return -1; }
-namespace mfwifi { int8_t nextConfiguredNetwork(const bool*, int) { return 1; } }
+namespace mfwifi { constexpr int8_t SLOT_COUNT = 8; int8_t nextConfiguredNetwork(const bool*, int) { return 1; } }
+void wifiUsableSlots(bool* configured) { for (int k = 0; k < mfwifi::SLOT_COUNT; ++k) configured[k] = k < 2; }
 const char* wifiSlotSsid(int) { return "test2"; }
 void wifiBeginSlot(int slot) { wifiSlot = slot; }
 void esp_task_wdt_reset() {}
