@@ -3080,14 +3080,21 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   for (int8_t i = 0; ok && i < mfwifi::FACTORY_LABEL_COUNT; ++i) ok = persistWifiSlot(p, target[i]);
   if (ok) ok = persistWifiMeta(p);
   if (!ok) {
+    // Restore RAM and NVS; a rollback write that fails is REPORTED, never
+    // hidden, so the USB tool stops and the operator re-runs provisioning.
+    // (Power loss mid-write: each Kimex slot holds the old or the new group
+    // password; the rotation procedure keeps the old one valid until every
+    // board is re-provisioned, so a mixed state still connects.)
+    bool rollbackOk = opened;
     for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {
       strlcpy(wifiSsidBuf(target[i]), oldSsid[i], mfwifi::SSID_CAP);
       strlcpy(wifiPassBuf(target[i]), oldPass[i], mfwifi::PASS_CAP);
-      if (opened) persistWifiSlot(p, target[i]);
+      if (opened && !persistWifiSlot(p, target[i])) rollbackOk = false;
     }
     wifiProvisioned = oldMask;
-    if (opened) persistWifiMeta(p);
-    error = "Wi-Fi save failed; previous settings kept";
+    if (opened && !persistWifiMeta(p)) rollbackOk = false;
+    error = rollbackOk ? "Wi-Fi save failed; previous settings kept"
+                       : "Wi-Fi save failed AND rollback incomplete; re-run provisioning before reboot";
   }
   if (opened) p.end();
   return ok;

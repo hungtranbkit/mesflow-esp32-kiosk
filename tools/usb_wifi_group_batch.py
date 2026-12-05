@@ -119,6 +119,15 @@ def run(macs, password, receipts, open_link, select, reprovision=False, reboot=F
             result = "OK"
         except inst.InstallError as e:
             action, result, failures = "STOPPED", f"STOP: {e}", failures + 1
+            # Receipt the ACTUAL state, not the intent: a partial SLOT_SET only
+            # ever wrote the target group password into [NO PASS] slots, so a
+            # re-run converges; the receipt shows which slots already have it.
+            try:
+                after = inst.read_status(link)
+                if password in str(after):
+                    after = None  # leak guard: never receipt anything containing it
+            except Exception:  # link dropped: receipt says after-state unknown
+                after = None
         finally:
             link.close()
         receipt = write_receipt(receipts, mac, ports[mac], action, result, before, after)

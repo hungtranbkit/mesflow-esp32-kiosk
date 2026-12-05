@@ -128,3 +128,27 @@ def test_cli_has_no_password_option_and_uses_private_config(tmp_path):
     assert batch.main(["--mac", MAC_A, "--config", cfg]) == 2  # refused before any device access
     source = Path(batch.__file__).read_text()
     assert "--password" not in source and "getpass" not in source
+
+
+def test_partial_failure_receipts_actual_after_state(tmp_path):
+    # Review #77: a refusal mid SLOT_SET leaves earlier slots set; the receipt
+    # must show the real state so the operator knows a re-run converges.
+    class RefuseSecond(SlotDevice):
+        def write_line(self, text):
+            if text.startswith("wifi-set ") and json.loads(text[9:])["slot"] == 5:
+                self.sent.append(text)
+                self.pending_out += "[WIFI-SET] REFUSED: write failed\n"
+                return
+            super().write_line(text)
+    dev = RefuseSecond(slots=["KIMEXVN-OFFICE", "-", "-", "KIMEX VN [NO PASS]",
+                              "Kimex - Viet Nam [NO PASS]", "KIMEX-FACTORY [NO PASS]", "-", "-"])
+    failures, _ = run({MAC_A: dev}, tmp_path)
+    assert failures == 1
+    body = json.loads((tmp_path / "r" / "84C7BB79396C.json").read_text())
+    assert body["action"] == "STOPPED" and "slot 5" in body["result"]
+    slots = body["after"]["slots"]
+    assert slots["4"] == "KIMEX VN" and slots["5"].endswith("[NO PASS]")
+    assert DUMMY not in json.dumps(body)
+    # re-run converges: only the still-missing slots are sent
+    failures, lines = run({MAC_A: SlotDevice(slots=dev.slots)}, tmp_path)
+    assert failures == 0 and "SLOT_SET 5,6" in lines[-1]
