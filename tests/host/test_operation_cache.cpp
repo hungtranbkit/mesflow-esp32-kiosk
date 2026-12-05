@@ -3,6 +3,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <random>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -19,13 +20,26 @@ static mfoc::Operation row(int id, const char* qr, const char* code="OP01", cons
 
 // Independent reference of the server resolver (qr_identity), written with
 // std::string so it shares no code with mfoc. Returns the candidate ids.
-// PostgreSQL upper(): ASCII plus the lower-case UTF-8 letters the tests use.
-static std::string up(std::string s){
-  // incl. length-changing / into-ASCII simple mappings: ɐ->Ɐ (2->3 bytes), ı->I, ſ->S
-  for(const auto& [lo,hi]:{std::pair<std::string,std::string>{"ã","Ã"},{"ê","Ê"},{"ɐ","Ɐ"},{"ı","I"},{"ſ","S"}})
-    for(size_t p=0;(p=s.find(lo,p))!=std::string::npos;p+=hi.size()) s.replace(p,lo.size(),hi);
-  for(auto& c:s) if(c>='a'&&c<='z') c-=32;
-  return s;}
+// Reference upper(): ASCII folds; every non-ASCII letter the tests use maps
+// through `serverMap`, re-drawn at random per round (into ASCII, longer,
+// other non-ASCII; never empty -- no letter uppercases to nothing), i.e. ANY
+// locale whose upper() keeps ASCII in ASCII.
+static const char* kLetters[]={"Ã","Ê","ã","ê","ı","ſ","ɐ","Ɐ"};
+static const char* kImages[]={"Ã","Ê","I","S","SS","J\xcc\x8c","Ɐ","X","ÊÊ"};
+static std::map<std::string,std::string> serverMap={{"ã","Ã"},{"ê","Ê"},{"ı","I"},{"ſ","S"},{"ɐ","Ɐ"}};
+static void drawServerMap(std::mt19937& rng){
+  serverMap.clear();
+  for(const char* l:kLetters) serverMap[l]=kImages[rng()%9];
+}
+static std::string up(const std::string& in){
+  std::string out;
+  for(size_t i=0;i<in.size();){
+    bool hit=false;
+    for(const auto& [lo,hi]:serverMap) if(in.compare(i,lo.size(),lo)==0){ out+=hi; i+=lo.size(); hit=true; break; }
+    if(hit) continue;
+    char c=in[i++]; if(c>='a'&&c<='z') c-=32; out+=c;
+  }
+  return out;}
 static std::string proj(const std::string& s){std::string o; for(unsigned char c:s) if(c>=0x20&&c<=0x7e) o+=char(c); return o;}
 static bool ascii(const std::string& s){for(unsigned char c:s) if(c<0x20||c>0x7e) return false; return true;}
 static bool allAscii(const std::vector<mfoc::Operation>& v){
@@ -140,7 +154,8 @@ int main() {
     // form of R ambiguous exactly when the server would see >1 candidate.
     const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","-","ã","ê","ı","I","ſ","s","ɐ","Ɐ"};
     std::mt19937 rng(20261205);
-    for(int round=0; round<400; ++round){
+    for(int round=0; round<3000; ++round){
+      drawServerMap(rng);
       std::vector<mfoc::Operation> all;
       const int n=2+rng()%5;
       for(int i=0;i<n;++i){
@@ -173,7 +188,8 @@ int main() {
     // server's answer -- the unique row, AMBIGUOUS, or NOT_FOUND.
     const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","ã","ê","ı","I","ſ","ɐ","Ɐ"};
     std::mt19937 rng(5);
-    for(int round=0; round<600; ++round){
+    for(int round=0; round<3000; ++round){
+      drawServerMap(rng);
       std::vector<mfoc::Operation> all;
       const int n=1+rng()%5;
       for(int i=0;i<n;++i){

@@ -68,35 +68,70 @@ inline bool equalsFold(const char* a, const char* b) {
     if (foldAscii(*a) != foldAscii(*b)) return false;
   return !*a && !*b;
 }
-// Over-approximation of the server's upper(a) == upper(b) for UTF-8 text
-// (PostgreSQL upper() also folds non-ASCII letters, e.g. Vietnamese, and may
-// change their UTF-8 length). Both strings are read as tokens: an ASCII byte
-// (case-folded); U+0131 'ı' and U+017F 'ſ' as 'I' / 'S' (the only simple
-// uppercase mappings from non-ASCII into ASCII); and any other maximal run of
-// non-ASCII bytes as ONE wildcard token. upper() keeps each character's class
-// (ASCII / non-ASCII) apart from those two, so equal upper() implies equal
-// token sequences. Used ONLY for collision evidence, where "maybe equal"
-// fails closed (AMBIGUOUS -> the server decides). Matching never uses it.
-inline int foldToken(const char*& p) {
-  const unsigned char c = static_cast<unsigned char>(*p);
-  if (!c) return 0;
-  if (c < 0x80) { ++p; return foldAscii(static_cast<char>(c)); }
-  auto asciiAlias = [](const char* q) -> int {
-    if (static_cast<unsigned char>(q[0]) == 0xC4 && static_cast<unsigned char>(q[1]) == 0xB1) return 'I';
-    if (static_cast<unsigned char>(q[0]) == 0xC5 && static_cast<unsigned char>(q[1]) == 0xBF) return 'S';
-    return 0;
-  };
-  if (const int alias = asciiAlias(p)) { p += 2; return alias; }
-  while (static_cast<unsigned char>(*p) >= 0x80 && !asciiAlias(p)) ++p;  // one run
-  return 0x100;
+inline bool printableAscii(const char* s) {
+  if (!s) return false;
+  for (; *s; ++s) {
+    const unsigned char c = static_cast<unsigned char>(*s);
+    if (c < 0x20 || c > 0x7e) return false;
+  }
+  return true;
+}
+// Could the server's upper(a) == upper(b) hold? Sound over-approximation for
+// ANY locale whose upper() keeps ASCII in ASCII (not Turkish): ASCII letters
+// fold; each maximal run of non-ASCII bytes is a wildcard that the server's
+// upper() may turn into ANY text (ASCII, longer, shorter, empty -- e.g.
+// 'ı'->'I', 'ǰ'->'J̌', 'ß'->'SS'). Equal iff the two wildcard patterns share an
+// instance (product of two glob automata). Used ONLY for collision
+// evidence, where "maybe" fails closed (AMBIGUOUS -> the server decides);
+// matching never uses it. Pure-ASCII pairs take the exact fast path.
+constexpr int kWildcard = 0x100;
+template<size_t N> size_t foldTokens(const char* s, int16_t (&t)[N]) {
+  size_t n = 0;
+  while (*s && n < N) {
+    const unsigned char c = static_cast<unsigned char>(*s);
+    if (c < 0x80) { t[n++] = static_cast<int16_t>(foldAscii(*s)); ++s; continue; }
+    t[n++] = kWildcard;
+    while (static_cast<unsigned char>(*s) >= 0x80) ++s;
+  }
+  return *s ? N + 1 : n;  // N + 1 = did not fit
 }
 inline bool mayFoldEqual(const char* a, const char* b) {
   if (!a || !b) return false;
-  for (;;) {
-    const int ta = foldToken(a), tb = foldToken(b);
-    if (ta != tb) return false;
-    if (!ta) return true;
+  // Common literal prefix in one pass: an ASCII mismatch before any
+  // non-ASCII byte decides "no"; two ASCII-only strings decide here.
+  for (;; ++a, ++b) {
+    const unsigned char ca = static_cast<unsigned char>(*a), cb = static_cast<unsigned char>(*b);
+    if (ca >= 0x80 || cb >= 0x80) break;
+    if (!ca || !cb) return !ca && !cb;
+    if (foldAscii(*a) != foldAscii(*b)) return false;
   }
+  int16_t ta[100], tb[100];
+  const size_t n = foldTokens(a, ta), m = foldTokens(b, tb);
+  if (n > 100 || m > 100) return true;  // cannot decide -> fail closed
+  // Cheap filters: literal prefix and suffix up to the first wildcard.
+  for (size_t i = 0; i < n && i < m && ta[i] != kWildcard && tb[i] != kWildcard; ++i)
+    if (ta[i] != tb[i]) return false;
+  for (size_t i = n, j = m; i && j && ta[i - 1] != kWildcard && tb[j - 1] != kWildcard; --i, --j)
+    if (ta[i - 1] != tb[j - 1]) return false;
+  // ok[j]: suffixes a[i..], b[j..] share an instance; rows i+1 -> i.
+  bool next[101], cur[101];
+  for (size_t j = 0; j <= m; ++j) next[j] = false;
+  for (size_t ii = n + 1; ii-- > 0;) {
+    for (size_t jj = m + 1; jj-- > 0;) {
+      bool v;
+      if (ii == n && jj == m) v = true;
+      else {
+        v = false;
+        const bool wa = ii < n && ta[ii] == kWildcard, wb = jj < m && tb[jj] == kWildcard;
+        if (wa) v = next[jj] || (jj < m && cur[jj + 1]);          // run ends / absorbs b[jj]
+        if (!v && wb) v = cur[jj + 1] || (ii < n && next[jj]);    // run ends / absorbs a[ii]
+        if (!v && ii < n && jj < m && !wa && !wb) v = ta[ii] == tb[jj] && next[jj + 1];
+      }
+      cur[jj] = v;
+    }
+    for (size_t j = 0; j <= m; ++j) next[j] = cur[j];
+  }
+  return next[0];
 }
 inline bool codeMatches(const Operation& o, const char* qr) {
   return legacyQr(qr) && o.code[0] && equalsFold(o.code, qr + 6);
@@ -107,14 +142,6 @@ inline bool codeMatches(const Operation& o, const char* qr) {
 // printable-ASCII projection of the stored QR. The server accepts exactly that
 // projection (bytes outside 0x20..0x7E removed, ASCII case folded) of a stored
 // NON-ASCII `WF|OP|` QR, and fails closed on any collision. Never fuzzy.
-inline bool printableAscii(const char* s) {
-  if (!s) return false;
-  for (; *s; ++s) {
-    const unsigned char c = static_cast<unsigned char>(*s);
-    if (c < 0x20 || c > 0x7e) return false;
-  }
-  return true;
-}
 // Projection of `a` equals projection of `b` (case-folded ASCII).
 inline bool projectionsEqual(const char* a, const char* b) {
   if (!a || !b) return false;
