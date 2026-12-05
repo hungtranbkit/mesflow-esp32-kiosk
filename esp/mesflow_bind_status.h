@@ -18,8 +18,22 @@ enum class Block : unsigned char {
   REFUSED_OTHER,       // any other 401/403 from connect
 };
 
+// The server's identity guard answers 403 FORBIDDEN with exactly these texts
+// (mesflow web/execution.py, PermissionDeniedError / connect):
+//   "Kiosk '<device>' đang ở trạng thái <STATUS> -- liên hệ quản trị viên ..."
+//   "Kiosk '<device>' chưa được đăng ký. Đăng ký và duyệt ..."
+//   "Kiosk '<device>' đã kích hoạt -- cần đúng kiosk token hiện tại ..."
+// Only these exact shapes count. Many unrelated 403/409 texts also contain
+// "trạng thái" (status): a loose match could unbind a working kiosk.
+inline bool kioskMessageHas(const char* m, const char* afterDeviceQuote) {
+  static const char kPrefix[] = "Kiosk '";
+  if (std::strncmp(m, kPrefix, sizeof(kPrefix) - 1) != 0) return false;
+  const char* close = std::strchr(m + sizeof(kPrefix) - 1, '\'');
+  return close && std::strncmp(close + 1, afterDeviceQuote, std::strlen(afterDeviceQuote)) == 0;
+}
+
 // `error` / `message` are the JSON fields of the refusal (may be null).
-// Explicit codes win; the Vietnamese messages are what production sends today.
+// Explicit codes win; otherwise only the exact production texts above.
 inline Block classify(int httpStatus, const char* error, const char* message) {
   if (httpStatus != 401 && httpStatus != 403) return Block::NONE;
   const char* e = error ? error : "";
@@ -27,10 +41,11 @@ inline Block classify(int httpStatus, const char* error, const char* message) {
   if (std::strcmp(e, "KIOSK_ENROLLMENT_PENDING") == 0) return Block::NONE;  // has its own screen
   if (std::strcmp(e, "KIOSK_REAPPROVAL_REQUIRED") == 0) return Block::REAPPROVAL;
   if (std::strcmp(e, "KIOSK_DISABLED") == 0) return Block::LOCKED;
-  if (std::strcmp(e, "KIOSK_NOT_REGISTERED") == 0) return Block::NOT_REGISTERED;
-  if (std::strstr(m, "đã kích hoạt")) return Block::REAPPROVAL;
-  if (std::strstr(m, "chưa được đăng ký")) return Block::NOT_REGISTERED;
-  if (std::strstr(m, "trạng thái")) return Block::LOCKED;
+  if (std::strcmp(e, "KIOSK_NOT_REGISTERED") == 0 || std::strcmp(e, "KIOSK_NOT_FOUND") == 0 ||
+      std::strcmp(e, "KIOSK_UNKNOWN") == 0) return Block::NOT_REGISTERED;
+  if (kioskMessageHas(m, " đã kích hoạt")) return Block::REAPPROVAL;
+  if (kioskMessageHas(m, " chưa được đăng ký")) return Block::NOT_REGISTERED;
+  if (kioskMessageHas(m, " đang ở trạng thái ")) return Block::LOCKED;
   return Block::REFUSED_OTHER;
 }
 

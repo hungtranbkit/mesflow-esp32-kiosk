@@ -39,6 +39,19 @@ int main() {
   assert(heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", pending)));
   assert(heartbeatRevokesBinding(403, Block::NOT_REGISTERED));
   assert(!heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", "CSRF origin refused")));  // generic 403
+  // Review #81 P1: unrelated 403s that merely mention "trạng thái"/"đã kích hoạt"
+  // must never classify as an identity state (and so never unbind).
+  for (const char* m : {"Quyền hoặc trạng thái tài khoản đã thay đổi. Đăng nhập lại.",
+                        "Operation OP-12 đang ở trạng thái DONE, không thể bắt đầu",
+                        "Tài khoản chưa được đăng ký quyền này", "Ca đã kích hoạt", "Kiosk chưa có khóa",
+                        "Kiosk 'x", "Kiosk 'x'đang ở trạng thái DISABLED"}) {
+    assert(classify(403, "FORBIDDEN", m) == Block::REFUSED_OTHER);
+    assert(!heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", m)));
+  }
+  // Review #81 P2: explicit unknown-identity codes.
+  for (const char* code : {"KIOSK_NOT_REGISTERED", "KIOSK_NOT_FOUND", "KIOSK_UNKNOWN"}) {
+    assert(classify(403, code, "") == Block::NOT_REGISTERED && heartbeatRevokesBinding(403, Block::NOT_REGISTERED));
+  }
   assert(!heartbeatRevokesBinding(403, Block::NONE));
   assert(!heartbeatRevokesBinding(500, Block::LOCKED));
   std::puts("test_bind_status: OK");
