@@ -51,6 +51,9 @@
 #endif
 #include "mesflow_wifi_failover_policy.h"
 #include "mesflow_bind_status.h"
+#include "mesflow_setup_entry_policy.h"
+#include "mesflow_lookup_key_buffer.h"
+#include "mesflow_qr_diag.h"
 #include "mesflow_kiosk_sleep_policy.h"
 #include "mesflow_sleep_ota_gate.h"
 #include <esp_sleep.h>
@@ -155,15 +158,15 @@ char DEVICE_NAME[64]     = "ESP32 Kiosk Demo 01";
 char STATION_CODE[40]    = "LASER-01";
 char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
-#define FW_VERSION "5.6.17"
-#define FW_BUILD "20261128.0007"
+#define FW_VERSION "5.6.18"
+#define FW_BUILD "20261205.0001"
 #if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
 #define HW_MODEL "JC4827W543-COMPILE-ONLY"
 #else
 #define HW_MODEL "ES3C28P"
 #endif
 static const char* USB_PROVISION_PROTOCOL = "MESFLOW-KIOSK-USB-ENROLLMENT-V1";
-const char* APP_VERSION  = "ESP32-KIOSK-5.6.17-KIMEX-INTEGRATED";
+const char* APP_VERSION  = "ESP32-KIOSK-5.6.18-KIMEX-INTEGRATED";
 // Hardware profile + build id are injected per profile by
 // scripts/build-ota-release.sh (generated mesflow_build_profile.h). A plain
 // build has NO profile: the Agent then blocks it as PROFILE_REQUIRED instead
@@ -407,6 +410,12 @@ struct LastScanState {
   uint16_t frameBytes = 0;
 };
 static LastScanState lastScan;
+// QR diagnostic ring (RAM only, sanitized) and its temporary local screen.
+static mfqrdiag::Ring qrDiagRing;
+static mfqrdiag::Screen qrDiagScreen;
+static void drawQrDiagScreen();
+static void closeRecoveryMenu();
+static uint32_t qrDiagFinishSeq = 0;
 static mflcd::LastScanRenderCache lastScanRenderCache;
 static bool lastScanPrivacyExpiredDisplayed = false;
 static bool scannerDispatchInProgress = false;
@@ -706,6 +715,12 @@ constexpr uint16_t C_INFO    = 0x64BF; // #60A5FA secondary blue
 void clearRuntimeSelection();
 void startSetupPortal(const char* reason);
 static bool setupPortalEntryAllowed();
+static mfsetup::Entry setupPortalEntryDecision();
+static bool handleSetupEntryWaitKey(char key);
+static bool beginLookupKeyCapture(uint32_t generation);
+static void endLookupKeyCapture(bool capturing);
+static void applyLookupKeys(uint32_t generation, bool lookupOk);
+static uint32_t lookupKeyGeneration = 0;   // one per employee lookup (loopTask)
 static void redrawProductionUi();
 static void drawRecoveryMenu();
 static void serviceSetupPortalInput();
@@ -2788,6 +2803,10 @@ WiFiUDP discoveryUdp;
 bool setupPortalActive = false;
 static bool setupCancelRequested = false;
 static bool setupResumePending = false;
+// Wi-Fi setup entry waiting for a read-only OTA check to end (loopTask only).
+static mfsetup::Deferred setupEntryDeferred;
+static uint32_t setupRefusalShownAt = 0;   // visible refusal notice, 0 = none
+extern bool recoveryMenuActive;
 static bool setupKeyReleaseRequired = false;
 static bool setupTouchReleaseRequired = false;
 static bool setupTouchTracking = false;
@@ -4089,24 +4108,47 @@ static void handlePhoneConfigCancel() {
   setupCancelRequested = true;  // stop the server only after this callback unwinds
 }
 
+static void redrawSetupEntryOwner() {
+  if (recoveryMenuActive) drawRecoveryMenu();
+  else if (maintenanceMode) drawMaintenanceScreen();
+  else redrawProductionUi();
+}
+
+// Never refuse silently: the operator sees why "Cài đặt Wi-Fi" did not open.
+static void showSetupEntryRefusal(mfsetup::Entry entry) {
+  Serial.printf("[SETUP PORTAL] REFUSED: %s\n", mfsetup::name(entry));
+  drawSimple("CHƯA MỞ ĐƯỢC WI-FI", mfsetup::reasonText(entry), "THỬ LẠI SAU", "", C_ERR);
+  setupRefusalShownAt = millis() | 1u;
+}
+
+static void deferSetupEntry(const char* reason) {
+  if (!setupEntryDeferred.active) {
+    setupEntryDeferred.begin(millis(), reason);
+    Serial.printf("[SETUP PORTAL] WAIT: OTA check in flight; opens when it ends (max %lus) reason=%s\n",
+                  static_cast<unsigned long>(mfsetup::WAIT_OTA_CHECK_MAX_MS / 1000UL), reason);
+  }
+  setupRefusalShownAt = 0;
+  drawSimple("ĐANG MỞ CÀI ĐẶT WI-FI", "CHỜ VÀI GIÂY", "", "# HỦY", C_INFO);
+}
+
 void startSetupPortal(const char* reason) {
   if (setupPortalActive) return;
-  if (!setupPortalEntryAllowed()) {
-    Serial.println("[SETUP PORTAL] REFUSED: active workflow or OTA");
-    if (recoveryMenuActive) drawRecoveryMenu();
-    else if (maintenanceMode) drawMaintenanceScreen();
-    else redrawProductionUi();
-    return;
-  }
+  const mfsetup::Entry entry = setupPortalEntryDecision();
+  if (entry == mfsetup::Entry::WAIT_OTA_CHECK) { deferSetupEntry(reason); return; }
+  if (entry != mfsetup::Entry::ALLOW) { setupEntryDeferred.cancel(); showSetupEntryRefusal(entry); return; }
   portENTER_CRITICAL(&otaSleepMux);
   const bool reserved = otaSleepGate.beginSetup();
   portEXIT_CRITICAL(&otaSleepMux);
   if (!reserved) {
-    if (recoveryMenuActive) drawRecoveryMenu();
-    else if (maintenanceMode) drawMaintenanceScreen();
-    else redrawProductionUi();
+    // Raced with a check that just reserved the gate: wait for it as well.
+    if (otaCheckTaskRunning) { deferSetupEntry(reason); return; }
+    setupEntryDeferred.cancel();
+    showSetupEntryRefusal(mfsetup::Entry::REFUSE_OTA_INSTALL);
     return;
   }
+  setupEntryDeferred.cancel();
+  setupRefusalShownAt = 0;
+  Serial.printf("[SETUP PORTAL] OPEN reason=%s\n", reason);
   setupPortalActive = true;
   setupResumePending = false;
   setupCancelRequested = false;
@@ -4115,6 +4157,7 @@ void startSetupPortal(const char* reason) {
   wifiSetupHoldActive = wifiSetupHoldTriggered = false;
   wifiSetupHoldStartedAt = 0;
   recoveryMenuActive = recoveryInfoActive = false;
+  qrDiagScreen.close();
   maintenanceWeb.stop(); maintenanceWebActive = false;
   maintenanceMode = maintenanceEnteredDuringBoot = false;
   provisionWeb.stop(); discoveryUdp.stop();
@@ -7213,13 +7256,16 @@ void setUi(UiState next) {
     case UiState::READY: drawReady(); break;
     case UiState::LOOKUP_WORKER:
       // Giữ nguyên màn QUÉT THẺ trong lúc lookup; có kết quả thì chuyển thẳng sang nhân viên.
+      // The footer shows at once that the badge was received (lookup ~2.5 s).
       redrawHeaderOnly = true;
+      drawFooter("ĐANG KIỂM TRA THẺ...");
       break;
     case UiState::WORKER_OK: drawWorker(); break;
 
     case UiState::LOOKUP_OPERATION:
       // Giu man hinh nhan vien trong luc lookup Operation.
       redrawHeaderOnly = true;
+      drawFooter("ĐANG KIỂM TRA MÃ...");
       break;
 
     case UiState::OPERATION_OK:
@@ -8752,6 +8798,12 @@ static void scheduleOtaCheck() {
     return;
   }
   if (otaCheckTaskRunning || !rt.bound || WiFi.status() != WL_CONNECTED || !rt.online) return;
+  // Operator is in the recovery/maintenance menu (or holding *): a check would
+  // hold the OTA reservation and make "Cài đặt Wi-Fi" wait.
+  if (!mfsetup::otaCheckMayStart(setupPortalActive || setupEntryDeferred.active,
+                                 recoveryMenuActive || recoveryInfoActive || maintenanceMode ||
+                                     wifiSetupHoldActive || qrDiagScreen.active,
+                                 lastUserActionAt ? millis() - lastUserActionAt : UINT32_MAX)) return;
   // One background TLS client at a time: never overlap the catalog task.
   if (catalogJobBusy()) return;
   if(!backgroundMemoryAllowed())return;
@@ -9710,7 +9762,19 @@ void handleSerialLine(String line) {
         return;
       }
       clearRuntimeSelection();
-      if (!lookupQr(line.c_str(), true)) return;   // fills openOps (server + unsynced local) and picks the screen
+      // The lookup blocks loopTask (~2.5 s measured). Keys typed meanwhile are
+      // captured by the keypad sampler and replayed only into this scan's
+      // quantity screen (mesflow_lookup_key_buffer.h).
+      const uint32_t keyGeneration = ++lookupKeyGeneration;
+      const uint32_t lookupStartedAt = millis();
+      const bool capturing = beginLookupKeyCapture(keyGeneration);
+      const bool lookupOk = lookupQr(line.c_str(), true);   // fills openOps (server + unsynced local) and picks the screen
+      endLookupKeyCapture(capturing);
+      Serial.printf("[LOOKUP TIMING] employee lookup_ms=%lu ok=%d ui=%s\n",
+                    static_cast<unsigned long>(millis() - lookupStartedAt), lookupOk ? 1 : 0,
+                    stateName(uiState));
+      applyLookupKeys(keyGeneration, lookupOk);
+      if (!lookupOk) return;
       mfls::recordWorkflowOutcome(lastScan.workflowOutcome, true);
     }
     if (rt.activeSessionId != 0) {
@@ -10083,9 +10147,40 @@ static void finishSuppressedScannerFrame(const char* reason) {
   clearScannerFrame();
 }
 
+// Attaches the workflow outcome to the frame's diagnostic entry on every
+// return path (runs after LastScanCompletion resolved result/HTTP).
+struct QrDiagFinish {
+  uint32_t seq;
+  ~QrDiagFinish() {
+    qrDiagRing.finish(seq, mfls::resultName(lastScan.result), lastScan.httpStatus, lastScan.lookupMs, false);
+    if (qrDiagScreen.active) drawQrDiagScreen();
+  }
+};
+
 void dispatchScannerFrame(const char* reason) {
   if (!scannerFrameObservedBytes) return;
   scannerFrameCount++;
+  {
+    const mfqrdiag::Entry diag = mfqrdiag::inspect(scannerFrame, scannerFrameLength, scannerFrameObservedBytes,
+                                                   scannerFrameOverflow, reason, millis());
+    const uint32_t seq = qrDiagRing.record(diag);
+    Serial.printf("[QR DIAG] seq=%lu bytes=%u data=%u cr=%d lf=%d utf8=%u ctrl=%u trunc=%d valid=%s qr=%s\n",
+                  static_cast<unsigned long>(seq), static_cast<unsigned>(diag.bytes),
+                  static_cast<unsigned>(diag.dataBytes), diag.cr ? 1 : 0, diag.lf ? 1 : 0,
+                  static_cast<unsigned>(diag.nonAscii), static_cast<unsigned>(diag.controls),
+                  diag.truncated ? 1 : 0, mfqrdiag::validityName(diag.validity), diag.masked);
+    if (qrDiagScreen.active) {
+      // Diagnostic capture only: no lookup, no workflow, no production call.
+      qrDiagRing.finish(seq, "DIAG_ONLY", 0, 0, true);
+      qrDiagScreen.age = 0;
+      qrDiagScreen.lastActivity = millis();
+      drawQrDiagScreen();
+      clearScannerFrame();
+      return;
+    }
+    qrDiagFinishSeq = seq;
+  }
+  QrDiagFinish qrDiagFinish{qrDiagFinishSeq};
   if (scannerFrameOverflow) {
     recordLastScan(scannerFrame, scannerFrameLength, mfls::Source::UART,
                    mfls::Result::FRAME_ERROR, scannerFrameObservedBytes);
@@ -10832,12 +10927,54 @@ static void drawRecoveryInfo() {
   snprintf(lines[8], 72, "UUID %.8s", DEVICE_UUID);
   for (uint8_t i = 0; i < 9; i++)
     drawTextBox(lines[i], 14, 66 + i * 22, 212, 21, FONT_HEADER, FONT_HEADER - 1, 1, TextAlign::LEFT, C_TEXT, false);
-  drawFooter("PHÍM BẤT KỲ", "VỀ MENU");
+  drawFooter("8 CHẨN ĐOÁN QR", "PHÍM KHÁC: MENU");
+}
+
+static void drawQrDiagScreen() {
+  tft.fillScreen(C_BG);
+  drawIndustrialHeader(C_INFO);
+  drawCenteredTextFit(qrDiagScreen.debug ? "CHẨN ĐOÁN QR - DEBUG" : "CHẨN ĐOÁN QR", SCREEN_LEFT_MARGIN, 38, 216, 22,
+                      FONT_SECTION, FONT_SECTION - 1, 1, qrDiagScreen.debug ? C_ERR : C_INFO, true);
+  char lines[8][72] = {};
+  const mfqrdiag::Entry* e = qrDiagRing.at(qrDiagScreen.age);
+  if (!e) {
+    snprintf(lines[0], 72, "CHƯA CÓ MÃ QUÉT");
+    snprintf(lines[1], 72, "QUÉT THỬ: KHÔNG GỬI MÁY CHỦ");
+    snprintf(lines[2], 72, "UART %lu baud", static_cast<unsigned long>(scannerBaud));
+  } else {
+    snprintf(lines[0], 72, "#%lu  %u/%u  %lus trước", static_cast<unsigned long>(e->seq),
+             static_cast<unsigned>(qrDiagScreen.age + 1), static_cast<unsigned>(qrDiagRing.count()),
+             static_cast<unsigned long>((millis() - e->atMs) / 1000UL));
+    snprintf(lines[1], 72, "%s", (qrDiagScreen.debug && e->full[0]) ? e->full : e->masked);
+    snprintf(lines[2], 72, "Byte %u  dữ liệu %u  %s%s", static_cast<unsigned>(e->bytes),
+             static_cast<unsigned>(e->dataBytes), e->cr ? "CR" : "", e->lf ? "LF" : (e->cr ? "" : "-"));
+    snprintf(lines[3], 72, "UART %lu  khung %s", static_cast<unsigned long>(scannerBaud), e->frameReason);
+    snprintf(lines[4], 72, "Kiểm tra: %s%s", mfqrdiag::validityName(e->validity), e->truncated ? " (CẮT)" : "");
+    snprintf(lines[5], 72, "UTF-8 %u  điều khiển %u", static_cast<unsigned>(e->nonAscii), static_cast<unsigned>(e->controls));
+    if (e->diagOnly) snprintf(lines[6], 72, "Tra cứu: KHÔNG GỬI (chẩn đoán)");
+    else if (e->finished) snprintf(lines[6], 72, "Tra cứu: %s HTTP %d", e->result, e->http);
+    else snprintf(lines[6], 72, "Tra cứu: ĐANG XỬ LÝ");
+    if (!e->diagOnly && e->finished) snprintf(lines[7], 72, "Thời gian %lu ms", static_cast<unsigned long>(e->lookupMs));
+  }
+  for (uint8_t i = 0; i < 8; i++)
+    if (lines[i][0])
+      drawTextBox(lines[i], 14, 66 + i * 24, 212, 23, FONT_HEADER, FONT_HEADER - 1, 1, TextAlign::LEFT,
+                  i == 1 ? C_INFO : C_TEXT, false);
+  drawFooter("1 CŨ 3 MỚI 0 DEBUG", "# THOÁT");
+}
+
+// Temporary: the diagnostic screen closes itself after 2 min without input.
+static void serviceQrDiag() {
+  if (!qrDiagScreen.idleExpired(millis())) return;
+  qrDiagScreen.close();
+  Serial.println("[QR DIAG] idle timeout; screen closed");
+  closeRecoveryMenu();
 }
 
 static void openRecoveryMenu() {
   recoveryMenuActive = true;
   recoveryInfoActive = false;
+  lastUserActionAt = millis();   // reached by holding '*', not via handleKeypadKey
   Serial.println("[RECOVERY] Mo menu khoi phuc (giu *).");
   drawRecoveryMenu();
 }
@@ -10849,7 +10986,17 @@ static void closeRecoveryMenu() {
 }
 
 static void handleRecoveryMenuKey(char key) {
-  if (recoveryInfoActive) { recoveryInfoActive = false; drawRecoveryMenu(); return; }
+  if (recoveryInfoActive) {
+    recoveryInfoActive = false;
+    if (key == '8') {   // Thông tin thiết bị > 8: temporary QR diagnostic screen
+      qrDiagScreen.open(millis());
+      Serial.println("[QR DIAG] screen open (scans are NOT dispatched while open)");
+      drawQrDiagScreen();
+      return;
+    }
+    drawRecoveryMenu();
+    return;
+  }
   Serial.printf("[RECOVERY] chon '%c'\n", key);
   switch (key) {
     case '1':   // retry network
@@ -10902,6 +11049,12 @@ void handleKeypadKey(char key) {
   Serial.printf("[KEYPAD] phim='%c' state=%s\n", key, stateName(uiState));
 
   if (keypadTestActive) { handleKeypadTestKey(key); return; }
+  if (handleSetupEntryWaitKey(key)) return;
+  if (qrDiagScreen.active) {
+    if (qrDiagScreen.key(key, qrDiagRing.count(), millis())) drawQrDiagScreen();
+    else { Serial.println("[QR DIAG] screen closed"); drawRecoveryMenu(); }
+    return;
+  }
   if (recoveryMenuActive) { handleRecoveryMenuKey(key); return; }
 
   if (maintenanceMode) {
@@ -11037,6 +11190,91 @@ static void serviceKeypadPresence() {
 #endif
 }
 
+// ---- Keypad sampler for the blocking employee lookup -----------------------
+// loopTask hands the I2C bus to this task for exactly the lookup window and
+// takes it back (waiting for the task to finish its scan) before touching I2C
+// again. Never runs concurrently with any other keypad/touch I2C access.
+static mflkb::Buffer lookupKeys;
+static mflkb::Debounce lookupKeyDebounce;
+static TaskHandle_t keypadSamplerHandle = nullptr;
+static SemaphoreHandle_t keypadSamplerStart = nullptr, keypadSamplerDone = nullptr;
+static volatile bool keypadSamplerStop = false;
+static bool keypadSamplerBroken = false;
+
+static void keypadSamplerWorker(void*) {
+  for (;;) {
+    xSemaphoreTake(keypadSamplerStart, portMAX_DELAY);
+    while (!keypadSamplerStop) {
+      const int pair = scanKeypadPair();
+      const char key = lookupKeyDebounce.sample(pair, millis(), [](int p) {
+        return keypadPairToKey(static_cast<uint8_t>(p));
+      });
+      if (key) lookupKeys.push(key);
+      vTaskDelay(pdMS_TO_TICKS(12));
+    }
+    xSemaphoreGive(keypadSamplerDone);
+  }
+}
+
+static bool beginLookupKeyCapture(uint32_t generation) {
+  if (!keypadAvailable || !keypadMappingReady || keypadTestActive || keypadSamplerBroken) return false;
+  if (!keypadSamplerHandle) {
+    keypadSamplerStart = xSemaphoreCreateBinary();
+    keypadSamplerDone = xSemaphoreCreateBinary();
+    if (!keypadSamplerStart || !keypadSamplerDone ||
+        xTaskCreatePinnedToCore(keypadSamplerWorker, "mesflow-keys", 4096, nullptr, 2,
+                                &keypadSamplerHandle, 1) != pdPASS) {
+      keypadSamplerBroken = true;
+      Serial.println("[LOOKUP KEYS] sampler unavailable; keys during lookup are not captured");
+      return false;
+    }
+  }
+  lookupKeys.begin(generation);
+  lookupKeyDebounce.candidate = keypadCandidatePair;   // a key still held from before is not new
+  lookupKeyDebounce.emitted = keypadEmittedPair;
+  lookupKeyDebounce.since = millis();
+  keypadSamplerStop = false;
+  xSemaphoreGive(keypadSamplerStart);
+  return true;
+}
+
+static void endLookupKeyCapture(bool capturing) {
+  if (!capturing) return;
+  keypadSamplerStop = true;
+  // One scan is 8 short I2C transactions bounded by Wire timeouts, and the
+  // sampler outranks loopTask, so it stops within ~12 ms. ALWAYS join it before
+  // returning: the keypad and touch share this I2C bus, and loopTask must never
+  // touch it while the sampler might still be mid-scan.
+  if (xSemaphoreTake(keypadSamplerDone, pdMS_TO_TICKS(2000)) != pdTRUE) {
+    keypadSamplerBroken = true;   // never hand the bus out again
+    Serial.println("[LOOKUP KEYS] sampler slow to stop; waiting for it, sampler retired");
+    xSemaphoreTake(keypadSamplerDone, portMAX_DELAY);
+  }
+  keypadCandidatePair = lookupKeyDebounce.candidate;  // continue debounce where the sampler left it
+  keypadEmittedPair = lookupKeyDebounce.emitted;
+  keypadCandidateSince = millis();
+}
+
+static void applyLookupKeys(uint32_t generation, bool lookupOk) {
+  mflkb::Outcome outcome;
+  outcome.generation = generation;
+  outcome.lookupOk = lookupOk;
+  outcome.quantityScreen = uiState == UiState::INPUT_GOOD;
+  outcome.sessionSelected = rt.hasWorker && rt.activeSessionId != 0;
+  const mflkb::Verdict verdict = mflkb::decide(lookupKeys, outcome);
+  if (lookupKeys.hasInput())
+    Serial.printf("[LOOKUP KEYS] verdict=%s digits=%u confirm_ignored=%u other_ignored=%u overflow=%d\n",
+                  mflkb::name(verdict), static_cast<unsigned>(lookupKeys.count),
+                  static_cast<unsigned>(lookupKeys.submitDropped),
+                  static_cast<unsigned>(lookupKeys.otherDropped), lookupKeys.overflow ? 1 : 0);
+  if (verdict == mflkb::Verdict::APPLY) {
+    // Same path as typing after the screen appeared; '#' is never replayed.
+    keypadBufferState = static_cast<uint8_t>(uiState);
+    for (uint8_t i = 0; i < lookupKeys.count; ++i) handleKeypadKey(lookupKeys.digits[i]);
+  }
+  lookupKeys.begin(0);   // exactly once
+}
+
 void serviceKeypad() {
   if (!MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS) {
     keypadAvailable = false;
@@ -11160,6 +11398,7 @@ void serviceKeypad() {
     wifiSetupHoldActive = true;
     wifiSetupHoldTriggered = false;
     wifiSetupHoldStartedAt = millis();
+    lastUserActionAt = millis();   // operator input: menus defer the OTA check from here
     keypadEmittedPair = keypadCandidatePair;
     return;
   }
@@ -11188,15 +11427,26 @@ void serviceKeypad() {
   }
 }
 
-static bool setupPortalEntryAllowed() {
+static mfsetup::Entry setupPortalEntryDecision() {
   // A durable offline queue may wait; an in-flight workflow may not be interrupted.
-  return (uiState == UiState::READY || uiState == UiState::OFFLINE) &&
-      !rt.hasWorker && !rt.hasOperation && rt.activeSessionId == 0 && openOpCount == 0 &&
-      !hasPendingTransaction() && !deferredFinishReset && !pendingWebCommandReady &&
-      scannerFrameLength == 0 && !keypadTestActive && !keypadCalibrationRequested &&
-      !keypadCalibrationInProgress && !otaInstallInProgress && !otaCheckTaskRunning &&
-      !otaAvailableSince;
+  // A read-only OTA check is waited out (mesflow_setup_entry_policy.h).
+  mfsetup::Inputs in;
+  in.readyOrOffline = uiState == UiState::READY || uiState == UiState::OFFLINE;
+  in.workflowActive = rt.hasWorker || rt.hasOperation || rt.activeSessionId != 0 || openOpCount != 0 ||
+      deferredFinishReset || pendingWebCommandReady;
+  in.pendingTransaction = hasPendingTransaction();
+  in.scannerFrame = scannerFrameLength != 0;
+  in.keypadService = keypadTestActive || keypadCalibrationRequested || keypadCalibrationInProgress;
+  in.otaInstall = otaInstallInProgress;
+  in.otaUpdateStaged = otaAvailableSince != 0;
+  in.otaCheckRunning = otaCheckTaskRunning;
+  portENTER_CRITICAL(&otaSleepMux);
+  in.otaReservationHeld = otaSleepGate.ota || otaSleepGate.sleeping || otaSleepGate.setup;
+  portEXIT_CRITICAL(&otaSleepMux);
+  return mfsetup::decide(in);
 }
+
+static bool setupPortalEntryAllowed() { return setupPortalEntryDecision() == mfsetup::Entry::ALLOW; }
 
 static void cancelSetupPortal() {
   if (!setupPortalActive) return;
@@ -11229,6 +11479,42 @@ static void cancelSetupPortal() {
   otaSleepGate.endSetup();
   portEXIT_CRITICAL(&otaSleepMux);
   Serial.println("[SETUP PORTAL] CANCEL: configuration unchanged");
+}
+
+// Keypad while a setup entry waits or its refusal notice shows. Any key
+// dismisses the notice (and then acts normally). While waiting, only a cancel
+// key acts and nothing reaches the menu or production. Returns true if consumed.
+static bool handleSetupEntryWaitKey(char key) {
+  setupRefusalShownAt = 0;
+  if (!setupEntryDeferred.active) return false;
+  if (key == '#' || key == '*' || key == '4') {
+    setupEntryDeferred.cancel();
+    Serial.println("[SETUP PORTAL] WAIT cancelled by operator");
+    redrawSetupEntryOwner();
+  }
+  return true;
+}
+
+// loopTask: open a waiting setup entry once the OTA check ends; expire the
+// refusal notice back to the screen that asked (menu, maintenance, production).
+static void serviceSetupEntry() {
+  switch (mfsetup::tick(setupEntryDeferred, otaCheckTaskRunning, millis())) {
+    case mfsetup::Tick::RETRY_ENTRY: {
+      const char* reason = setupEntryDeferred.reason;
+      Serial.println("[SETUP PORTAL] OTA check ended; retrying entry");
+      startSetupPortal(reason);   // re-evaluates every safety guard
+      break;
+    }
+    case mfsetup::Tick::TIMED_OUT:
+      showSetupEntryRefusal(mfsetup::Entry::WAIT_OTA_CHECK);
+      break;
+    default: break;
+  }
+  if (setupRefusalShownAt && !setupPortalActive &&
+      millis() - setupRefusalShownAt >= mfsetup::REFUSAL_NOTICE_MS) {
+    setupRefusalShownAt = 0;
+    redrawSetupEntryOwner();
+  }
 }
 
 static void serviceSetupPortalInput() {
@@ -11839,6 +12125,9 @@ void loop() {
     serviceSetupPortalInput();
     return;  // including the cancel tick: no production touch/key/scan fall-through
   }
+  serviceSetupEntry();
+  serviceQrDiag();
+  if (setupPortalActive) return;
   if (maintenanceMode) {
     readSerialCommands();   // USB only; restricted to 'maintenance exit'/status/help
     serviceKeypad();

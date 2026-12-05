@@ -34,6 +34,9 @@ PREFIX = r'''
 #include <functional>
 #include "mesflow_sleep_ota_gate.h"
 #include "mesflow_recovery_hold_policy.h"
+#include "mesflow_setup_entry_policy.h"
+#include "mesflow_qr_diag.h"
+mfqrdiag::Screen qrDiagScreen;
 struct String : std::string {
   using std::string::string;
   String(const std::string& v):std::string(v){}
@@ -46,7 +49,7 @@ unsigned esp_random() { static unsigned n=0; return ++n; }
 #define portENTER_CRITICAL(x) ((void)0)
 #define portEXIT_CRITICAL(x) ((void)0)
 constexpr int WIFI_AP_STA=3, WIFI_STA=1, HTTP_GET=0, HTTP_POST=1, HTTP_ANY=2, DNS_PORT=53;
-constexpr int C_INFO=1, C_PANEL=2, C_TEXT=3, FONT_SECTION=16;
+constexpr int C_INFO=1, C_PANEL=2, C_TEXT=3, FONT_SECTION=16, C_ERR=4;
 constexpr const char* SETUP_AP_PASSWORD="fixture-ap-only";
 enum class UiState {READY, OFFLINE, INPUT_GOOD};
 UiState uiState=UiState::READY;
@@ -223,6 +226,57 @@ int main() {
   keypadCandidatePair=-1; productionKeypadTail(); assert(!setupKeyReleaseRequired);
   keypadCandidatePair=1; productionKeypadTail(); assert(wifiSetupHoldActive);
   keypadCandidatePair=-1; productionKeypadTail(); assert(productionKeys==1 && !setupPortalActive);
+  // ---- Owner repro (Máy 2, 2026-12-05): entry -> exit -> menu -> '3' while the
+  // 12 s background OTA *check* holds the reservation. Before: silent REFUSED.
+  uiState=UiState::READY; WIFI_SSID[0]=0;
+  int opened=0;
+  for(int cycle=0;cycle<10;++cycle) {
+    recoveryMenuActive=true; uiState=UiState::READY;
+    const bool checkInFlight = cycle%2==0;   // alternate: check running / idle
+    if (checkInFlight) { otaCheckTaskRunning=true; assert(otaSleepGate.beginOta()); }
+    startSetupPortal("Recovery menu");       // the operator's single '3'
+    if (checkInFlight) {
+      assert(!setupPortalActive && setupEntryDeferred.active && !otaSleepGate.setup);
+      assert(handleSetupEntryWaitKey('3'));  // extra presses are absorbed, never production
+      now+=700; serviceSetupEntry(); assert(!setupPortalActive && setupEntryDeferred.active);
+      otaCheckTaskRunning=false; otaSleepGate.endOta();   // check task releases
+      now+=20; serviceSetupEntry();
+    }
+    assert(setupPortalActive && otaSleepGate.setup && !setupEntryDeferred.active && !recoveryMenuActive);
+    assert(!otaSleepGate.beginOta());        // no check may start while the portal owns Wi-Fi
+    ++opened;
+    release(); tick(2); tick(2); expectExit();   // normal '#' exit
+    now+=5000; uiState=UiState::READY;            // reconnect, back on READY
+  }
+  assert(opened==10 && std::string(WIFI_PASSWORD)=="fixture-private");
+  // Bounded wait: a check that never ends shows a visible reason, not a hang.
+  recoveryMenuActive=true; otaCheckTaskRunning=true; assert(otaSleepGate.beginOta());
+  startSetupPortal("Recovery menu"); assert(setupEntryDeferred.active);
+  now+=mfsetup::WAIT_OTA_CHECK_MAX_MS-1; serviceSetupEntry(); assert(setupEntryDeferred.active);
+  now+=1; serviceSetupEntry();
+  assert(!setupEntryDeferred.active && !setupPortalActive && setupRefusalShownAt && !otaSleepGate.setup);
+  now+=mfsetup::REFUSAL_NOTICE_MS; serviceSetupEntry(); assert(!setupRefusalShownAt);
+  otaCheckTaskRunning=false; otaSleepGate.endOta();
+  startSetupPortal("Recovery menu"); assert(setupPortalActive);   // next '3' opens
+  release(); tick(2); tick(2); expectExit(); uiState=UiState::READY;
+  // Operator cancels the wait: nothing opens when the check later ends.
+  recoveryMenuActive=true; otaCheckTaskRunning=true; assert(otaSleepGate.beginOta());
+  startSetupPortal("Recovery menu"); assert(handleSetupEntryWaitKey('#') && !setupEntryDeferred.active);
+  otaCheckTaskRunning=false; otaSleepGate.endOta(); serviceSetupEntry(); assert(!setupPortalActive);
+  assert(!handleSetupEntryWaitKey('3'));     // not waiting: the menu gets the key again
+  // A workflow that starts during the wait still wins: retry refuses visibly.
+  otaCheckTaskRunning=true; assert(otaSleepGate.beginOta());
+  startSetupPortal("Recovery menu"); rt.hasWorker=true;
+  otaCheckTaskRunning=false; otaSleepGate.endOta(); serviceSetupEntry();
+  assert(!setupPortalActive && !setupEntryDeferred.active && setupRefusalShownAt); rt.hasWorker=false;
+  pending=true; startSetupPortal("Recovery menu"); assert(!setupPortalActive && !setupEntryDeferred.active); pending=false;
+  // A real install / staged update is never waited out or bypassed.
+  otaInstallInProgress=true; startSetupPortal("Recovery menu");
+  assert(!setupPortalActive && !setupEntryDeferred.active && setupRefusalShownAt); otaInstallInProgress=false;
+  assert(otaSleepGate.beginOta()); startSetupPortal("Recovery menu");   // reservation without a check task
+  assert(!setupPortalActive && !setupEntryDeferred.active); otaSleepGate.endOta();
+  otaAvailableSince=1; startSetupPortal("Recovery menu"); assert(!setupPortalActive); otaAvailableSince=0;
+  puts("setup re-entry: 10 open/exit/reopen cycles (5 with OTA check in flight), timeout, cancel, guards PASS");
   puts("setup portal: entry guards, key/touch debounce, release, no-config, scoped phone, 25 repeat cycles PASS");
 }
 '''
@@ -232,9 +286,13 @@ def test_real_portal_lifecycle(tmp_path):
     import subprocess
     source = SOURCE
     declarations = source[source.index('WebServer setupWeb(80);'):source.index('// Remote diagnostic ring buffer.')]
-    signatures = ['static bool setupPortalEntryAllowed() {', 'static void cancelSetupPortal() {',
+    signatures = ['static mfsetup::Entry setupPortalEntryDecision() {',
+                  'static bool setupPortalEntryAllowed() {', 'static void cancelSetupPortal() {',
+                  'static void redrawSetupEntryOwner() {', 'static void showSetupEntryRefusal(mfsetup::Entry entry) {',
+                  'static void deferSetupEntry(const char* reason) {',
                   'bool pointIn(', 'static void serviceSetupPortalInput() {',
-                  'static void handlePhoneConfigCancel() {', 'void startSetupPortal(const char* reason) {']
+                  'static void handlePhoneConfigCancel() {', 'void startSetupPortal(const char* reason) {',
+                  'static bool handleSetupEntryWaitKey(char key) {', 'static void serviceSetupEntry() {']
     cpp = tmp_path / 'portal.cpp'
     keypad = function(source, 'void serviceKeypad() {')
     keypad_tail = 'void productionKeypadTail() {\n' + keypad[keypad.index('  const char stableKey'):]
@@ -382,3 +440,25 @@ bool provisionAuthorized(){return true;}
     binary=tmp_path/'lan'
     subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror',str(cpp),'-o',str(binary)],check=True)
     subprocess.run([str(binary)],check=True)
+
+
+def test_background_ota_check_defers_while_settings_open():
+    # Root cause of "menu 3 works once": a 12 s OTA check held the reservation.
+    body = function(SOURCE, 'static void scheduleOtaCheck() {')
+    guard = body[body.index('mfsetup::otaCheckMayStart('):]
+    guard = guard[:guard.index(';')]
+    for flag in ('recoveryMenuActive', 'maintenanceMode', 'setupPortalActive',
+                 'wifiSetupHoldActive', 'setupEntryDeferred.active'):
+        assert flag in guard
+    assert body.index('otaCheckMayStart') < body.index('reserveOtaCheck()')
+    # menus reached by holding '*' count as operator input for the deferral window
+    assert 'lastUserActionAt = millis();' in function(SOURCE, 'static void openRecoveryMenu() {')
+    hold = SOURCE[SOURCE.index("  if (stableKey == '*') {\n    wifiSetupHoldActive = true;"):][:400]
+    assert 'lastUserActionAt = millis();' in hold
+    start = function(SOURCE, 'void startSetupPortal(const char* reason) {')
+    assert 'active workflow or OTA' not in SOURCE      # no silent refusal left
+    assert 'WAIT_OTA_CHECK' in start and 'showSetupEntryRefusal' in start
+    loop = function(SOURCE, 'void loop() {')
+    assert loop.index('serviceSetupEntry();') < loop.index('if (maintenanceMode) {')
+    keypad = function(SOURCE, 'void handleKeypadKey(char key) {')
+    assert keypad.index('handleSetupEntryWaitKey(key)') < keypad.index('handleRecoveryMenuKey(key)')
