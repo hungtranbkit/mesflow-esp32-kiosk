@@ -3077,8 +3077,14 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
   bool ok = opened;
+  // Mask FIRST, then the slots: after a power loss at any point every Kimex
+  // slot is either still under its old mask with old/new credentials (re-
+  // provision: both usable while the old password stays valid during
+  // rotation) or newly marked with old/empty/new credentials (first
+  // provision: at worst a failed join, the state before provisioning).
+  // Never new credentials hidden behind an old mask.
+  ok = ok && persistWifiMeta(p);
   for (int8_t i = 0; ok && i < mfwifi::FACTORY_LABEL_COUNT; ++i) ok = persistWifiSlot(p, target[i]);
-  if (ok) ok = persistWifiMeta(p);
   if (!ok) {
     // Restore RAM and NVS; a rollback write that fails is REPORTED, never
     // hidden, so the USB tool stops and the operator re-runs provisioning.
@@ -3086,7 +3092,7 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
     // password; the rotation procedure keeps the old one valid until every
     // board is re-provisioned, so a mixed state still connects.)
     bool rollbackOk = opened;
-    for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {
+    for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {   // slots first, mask last (reverse order)
       strlcpy(wifiSsidBuf(target[i]), oldSsid[i], mfwifi::SSID_CAP);
       strlcpy(wifiPassBuf(target[i]), oldPass[i], mfwifi::PASS_CAP);
       if (opened && !persistWifiSlot(p, target[i])) rollbackOk = false;

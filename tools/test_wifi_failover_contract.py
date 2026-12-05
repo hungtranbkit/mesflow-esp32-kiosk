@@ -139,3 +139,12 @@ def test_app_only_ota_never_writes_wifi_or_config_namespace():
     assert "U_SPIFFS" not in body
     for forbidden in ('"mesflow_cfg"', "wifi_ssid", "wifi_pass", "wifi_prov", ".clear()", "nvs_erase"):
         assert forbidden not in body
+
+
+def test_group_write_persists_mask_before_slots_and_reports_rollback():
+    # Review #77: never new credentials hidden behind an old mask after power loss.
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    fn = src[src.index("static bool setFactoryGroupPassword("):]
+    fn = fn[:fn.index("\nbool loadDeviceConfig()")]
+    assert fn.index("ok = ok && persistWifiMeta(p);") < fn.index("ok = persistWifiSlot(p, target[i]);")
+    assert "rollback incomplete" in fn and "rollbackOk = false" in fn
