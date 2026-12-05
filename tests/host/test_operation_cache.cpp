@@ -2,6 +2,10 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
 #include "mesflow_operation_cache.h"
 
 static mfoc::Operation row(int id, const char* qr, const char* code="OP01", const char* station="CUT") {
@@ -11,6 +15,23 @@ static mfoc::Operation row(int id, const char* qr, const char* code="OP01", cons
   mfoc::copyIdentity(o.code, code);
   mfoc::copyIdentity(o.station, station);
   return o;
+}
+
+// Independent reference of the server resolver (qr_identity), written with
+// std::string so it shares no code with mfoc. Returns the candidate ids.
+static std::string up(std::string s){for(auto& c:s) if(c>='a'&&c<='z') c-=32; return s;}
+static std::string proj(const std::string& s){std::string o; for(unsigned char c:s) if(c>=0x20&&c<=0x7e) o+=char(c); return o;}
+static bool ascii(const std::string& s){for(unsigned char c:s) if(c<0x20||c>0x7e) return false; return true;}
+static std::set<int> serverResolve(const std::vector<mfoc::Operation>& all, const std::string& text){
+  std::set<int> ids; const std::string t=up(text);
+  const bool op=t.rfind("WF|OP|",0)==0 && t.size()>6;
+  for(const auto& o:all){
+    const std::string q=o.qr, c=o.code;
+    if(!q.empty() && up(q)==t) ids.insert(o.operationId);
+    if(op && !c.empty() && up(c)==t.substr(6)) ids.insert(o.operationId);
+    if(op && ascii(text) && up(q).rfind("WF|OP|",0)==0 && !ascii(q) && up(proj(q))==t) ids.insert(o.operationId);
+  }
+  return ids;
 }
 int main() {
   auto a=row(83001,"WF|OP|6391 - GHẾ KHÔNG TAY");
@@ -57,6 +78,25 @@ int main() {
     auto f=row(83015,"WF|OP|MÃ X9","F1"), g=row(83016,"WF|OPID|83016","M X9");
     mfoc::noteCollisions(f,g);
     assert(mfoc::resolve(&f,1,"CUT","WF|OP|M X9")==mfoc::AMBIGUOUS);
+    // Review #74 (P1): REVERSE direction -- retained row is the plain code
+    // alias, the damaged label fell outside RAM. Server: ambiguous.
+    auto g2=row(83016,"WF|OPID|83016","M X9"), f2=row(83015,"WF|OP|MÃ X9","F1");
+    mfoc::noteCollisions(g2,f2);
+    assert(g2.ambiguousAliases & 2);
+    assert(mfoc::resolve(&g2,1,"CUT","WF|OP|M X9")==mfoc::AMBIGUOUS);
+    assert(mfoc::resolve(&g2,1,"CUT","WF|OPID|83016")==0);
+    // Case-folded (server compares upper()): code vs damaged projection,
+    // exact ASCII QR vs QR, code vs code -- all fail closed.
+    auto g3=row(83017,"WF|OPID|83017","m x9"); mfoc::noteCollisions(g3,f2); assert(g3.ambiguousAliases & 2);
+    auto a1=row(83018,"WF|OP|abc-1","A1"), a2=row(83019,"WF|OP|ABC-1","A2");
+    mfoc::noteCollisions(a1,a2); assert(a1.ambiguousAliases & 1);
+    assert(mfoc::resolve(&a1,1,"CUT","WF|OP|abc-1")==mfoc::AMBIGUOUS);
+    auto c1=row(83020,"WF|OPID|83020","op-7"), c2=row(83021,"WF|OPID|83021","OP-7");
+    mfoc::noteCollisions(c1,c2); assert(c1.ambiguousAliases & 2);
+    // Exact ASCII retained vs damaged overflow, lower-case scan form.
+    auto e2=row(83022,"WF|OP|gh a1","G2"), d2=row(83023,"WF|OP|GHẾ A1","G1");
+    mfoc::noteCollisions(e2,d2); assert(e2.ambiguousAliases & 1);
+    assert(mfoc::resolve(&e2,1,"CUT","WF|OP|gh a1")==mfoc::AMBIGUOUS);
     // Same immutable row seen twice is not a collision.
     auto h=x; mfoc::noteCollisions(h,x); assert(!(h.ambiguousAliases & 4));
   }
@@ -82,6 +122,37 @@ int main() {
   assert(mfoc::resolve(&migrated,1,"CUT","WF|OP|6391 - GH KHNG TAY")==0);
   std::strcpy(old.qr,"WF|OPID|83001");
   assert(mfoc::migrate(old).operationId==83001);
+  {
+    // Randomized parity: for every retained row R and every other row O kept
+    // OUTSIDE RAM, the flags from noteCollisions must make each scannable
+    // form of R ambiguous exactly when the server would see >1 candidate.
+    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","-"};
+    std::mt19937 rng(20261205);
+    for(int round=0; round<400; ++round){
+      std::vector<mfoc::Operation> all;
+      const int n=2+rng()%5;
+      for(int i=0;i<n;++i){
+        std::string a="WF|OP|", c;
+        for(int k=0,len=1+rng()%4;k<len;++k) a+=parts[rng()%9];
+        for(int k=0,len=1+rng()%4;k<len;++k) c+=parts[rng()%9];
+        const bool idLabel=rng()%3==0;
+        const std::string q=idLabel? "WF|OPID|"+std::to_string(90000+i) : a;
+        all.push_back(row(90000+i,q.c_str(),c.c_str()));
+      }
+      for(size_t r=0;r<all.size();++r){
+        auto retained=all[r];
+        for(size_t o=0;o<all.size();++o) if(o!=r) mfoc::noteCollisions(retained,all[o]);
+        std::vector<std::pair<std::string,uint32_t>> forms;
+        if(mfoc::legacyQr(retained.qr)) forms.push_back({retained.qr,1});
+        if(retained.code[0]) forms.push_back({std::string("WF|OP|")+retained.code,2});
+        if(mfoc::damagedLegacyQr(retained.qr)) forms.push_back({proj(retained.qr),4});
+        for(const auto& [form,bit]:forms){
+          const bool serverAmbiguous=serverResolve(all,form).size()>1;
+          assert(serverAmbiguous==bool(retained.ambiguousAliases & bit));
+        }
+      }
+    }
+  }
   char small[4]; assert(!mfoc::copyIdentity(small,"LONG")); assert(small[0]=='\0');
   std::puts("operation cache identity and migration: PASS");
 }

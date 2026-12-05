@@ -99,22 +99,50 @@ inline bool aliasMatches(const Operation& o, const char* qr) {
 inline bool sameId(const Operation& a, const Operation& b) {
   return a.operationId > 0 && a.operationId == b.operationId;
 }
+inline bool equalsFold(const char* a, const char* b) {
+  if (!a || !b) return false;
+  for (; *a && *b; ++a, ++b)
+    if (foldAscii(*a) != foldAscii(*b)) return false;
+  return !*a && !*b;
+}
+// Printable-ASCII projection of `src` (bytes outside 0x20..0x7E removed).
+template<size_t N> void projectInto(char (&dst)[N], const char* src) {
+  size_t n = 0;
+  for (; src && *src && n + 1 < N; ++src) {
+    const unsigned char c = static_cast<unsigned char>(*src);
+    if (c >= 0x20 && c <= 0x7e) dst[n++] = *src;
+  }
+  dst[n] = '\0';
+}
+// Would the SERVER's legacy resolver (qr_identity.resolve_operation_id:
+// exact QR, code alias, projection of a damaged QR -- all case-insensitive)
+// return `o` for the scanned text `f`?
+inline bool serverCandidate(const Operation& o, const char* f) {
+  if (!f || !f[0]) return false;
+  if (o.qr[0] && equalsFold(o.qr, f)) return true;
+  if (legacyQr(f) && o.code[0] && equalsFold(o.code, f + 6)) return true;
+  return printableAscii(f) && legacyQr(f) && damagedLegacyQr(o.qr) && projectionsEqual(o.qr, f);
+}
 // Called for ALL snapshot rows, including those beyond the RAM capacity.
 // Thus a truncated cache cannot make a known ambiguous legacy label unique.
+// For every form the RETAINED row can be scanned as, ask whether the server
+// would also return `other` for it. Case-folded on purpose: more ambiguity is
+// the fail-closed direction (resolve() itself still matches exactly).
+//   bit 0: its stored legacy QR   bit 1: `WF|OP|<code>`   bit 2: ASCII projection
 inline void noteCollisions(Operation& retained, const Operation& other) {
   if (std::strcmp(retained.station, other.station) || sameId(retained, other)) return;
-  if (aliasMatches(other, retained.qr)) retained.ambiguousAliases |= 1;
-  if (retained.code[0] &&
-      ((!std::strcmp(retained.code, other.code)) ||
-       codeMatches(retained, other.qr)))
-    retained.ambiguousAliases |= 2;
-  // bit 2: the ASCII projection of a damaged legacy QR is shared with another
-  // row (its exact QR, its code alias or its own projection). The server
-  // refuses such a scan on the union, so the cache must too.
-  if (damagedLegacyQr(retained.qr) &&
-      ((legacyQr(other.qr) && projectionsEqual(retained.qr, other.qr)) ||
-       (other.code[0] && projectionsEqual(retained.qr + 6, other.code))))
-    retained.ambiguousAliases |= 4;
+  if (legacyQr(retained.qr) && serverCandidate(other, retained.qr)) retained.ambiguousAliases |= 1;
+  if (retained.code[0]) {
+    char form[6 + sizeof(retained.code)];
+    std::memcpy(form, "WF|OP|", 6);
+    std::strcpy(form + 6, retained.code);
+    if (serverCandidate(other, form)) retained.ambiguousAliases |= 2;
+  }
+  if (damagedLegacyQr(retained.qr)) {
+    char form[sizeof(retained.qr)];
+    projectInto(form, retained.qr);
+    if (serverCandidate(other, form)) retained.ambiguousAliases |= 4;
+  }
 }
 inline int resolve(const Operation* rows, size_t count, const char* station, const char* qr) {
   if (!station || !station[0] || !qr) return NOT_FOUND;
