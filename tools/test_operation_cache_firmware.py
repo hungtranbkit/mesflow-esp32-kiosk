@@ -71,8 +71,12 @@ class OperationCacheFirmware(unittest.TestCase):
         self.assertNotIn('since_seq', SOURCE)
         self.assertIn('char url[sizeof(SERVER_BASE) + 80]', SOURCE)
         # Same canonical row keys as the legacy array, plus server alias evidence.
-        for key in ("id", "qr", "code", "station_code", "name", "po", "part", "alias_flags"):
-            self.assertIn(f'filter["working_set"]["upserts"][0]["{key}"] = true;', job)
+        # The whole value is kept so a malformed shape is seen and rejected.
+        self.assertIn('filter["working_set"] = true;', job)
+        shape = job.index('mfws::shapeVerdict(workingSetKey, serverWorkingSet)')
+        self.assertLess(shape, job.index(': doc["operations"].as<JsonArray>();'))
+        for key in ("id", "qr", "code", "station_code", "alias_flags"):
+            self.assertIn(f'x["{key}"]', job)
         # Legacy keys stay filtered so an old server keeps working.
         self.assertIn('filter["operations"][0]["qr"] = true;', job)
         self.assertIn(': doc["operations"].as<JsonArray>();', job)
@@ -95,7 +99,7 @@ class OperationCacheFirmware(unittest.TestCase):
         call = job.index('if (serverWorkingSet && !validateWorkingSetReplace(')
         self.assertLess(call, job.index('CachedOperation* operationCache = out.operations;'))
         for key in ("schema", "capacity", "selected_total"):
-            self.assertIn(f'filter["working_set"]["{key}"] = true;', job)
+            self.assertIn(f'workingSet["{key}"]', helper)
         self.assertIn('filter["generated_at"] = true;', job)
         # The catalog job never touches the journal or offline sessions.
         for name in ("EVENT_LOG_FILE", "SESSION_FILE", "saveOfflineSessions"):

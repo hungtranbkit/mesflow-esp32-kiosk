@@ -4764,21 +4764,10 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   // Server-owned working set (MESFlow kiosk_working_set). Same row keys plus
   // the server's alias evidence; older servers simply omit the object.
   filter["generated_at"] = true;
-  filter["working_set"]["mode"] = true;
-  filter["working_set"]["schema"] = true;
-  filter["working_set"]["capacity"] = true;
-  filter["working_set"]["selected_total"] = true;
-  filter["working_set"]["seq"] = true;
-  filter["working_set"]["revision"] = true;
-  filter["working_set"]["eligible_total"] = true;
-  filter["working_set"]["upserts"][0]["id"] = true;
-  filter["working_set"]["upserts"][0]["code"] = true;
-  filter["working_set"]["upserts"][0]["station_code"] = true;
-  filter["working_set"]["upserts"][0]["qr"] = true;
-  filter["working_set"]["upserts"][0]["name"] = true;
-  filter["working_set"]["upserts"][0]["po"] = true;
-  filter["working_set"]["upserts"][0]["part"] = true;
-  filter["working_set"]["upserts"][0]["alias_flags"] = true;
+  // Keep `working_set` whole whatever its type, so a malformed value (array,
+  // null, scalar) is SEEN and rejected instead of filtered away and mistaken
+  // for an old server. It is bounded by our capacity (<= ~174 KB worst case).
+  filter["working_set"] = true;
 
   const size_t jsonCapacity = (psramFound() && ESP.getFreePsram() > 128U * 1024U)
                                 ? 384U * 1024U : 96U * 1024U;
@@ -4839,8 +4828,16 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   // Thin consumer: this firmware never presents a base, so a working-set
   // server always answers REPLACE with at most our capacity, already chosen
   // and ordered by the server. Anything else is refused (keep old cache).
+  bool workingSetKey = false;
+  for (JsonPair kv : doc.as<JsonObject>())
+    if (!strcmp(kv.key().c_str(), "working_set")) { workingSetKey = true; break; }
   JsonObject workingSet = doc["working_set"].as<JsonObject>();
   const bool serverWorkingSet = !workingSet.isNull();
+  if (mfws::shapeVerdict(workingSetKey, serverWorkingSet) != mfws::Verdict::OK) {
+    LittleFS.remove(tempPath);
+    catalogJobFail(out, "fail-working-set-invalid", "Working set bi tu choi: BAD_SHAPE");
+    return;
+  }
   if (serverWorkingSet && strcmp(workingSet["mode"] | "", "REPLACE") != 0) {
     LittleFS.remove(tempPath);
     catalogJobFail(out, "fail-working-set-mode", "Working set khong phai REPLACE");

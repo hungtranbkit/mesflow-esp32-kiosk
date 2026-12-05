@@ -13,6 +13,8 @@ namespace mfws {
 
 enum class Verdict : uint8_t {
   OK = 0,
+  BAD_SHAPE,          // `working_set` present but not an object (null/array/scalar)
+  BAD_GENERATED_AT,   // generated_at missing or not ISO-8601 UTC
   BAD_MODE,           // not "REPLACE" (this firmware never presents a base)
   BAD_SCHEMA,         // schema != 1
   BAD_REVISION,       // missing/oversize revision
@@ -31,6 +33,8 @@ enum class Verdict : uint8_t {
 inline const char* name(Verdict v) {
   switch (v) {
     case Verdict::OK: return "OK";
+    case Verdict::BAD_SHAPE: return "BAD_SHAPE";
+    case Verdict::BAD_GENERATED_AT: return "BAD_GENERATED_AT";
     case Verdict::BAD_MODE: return "BAD_MODE";
     case Verdict::BAD_SCHEMA: return "BAD_SCHEMA";
     case Verdict::BAD_REVISION: return "BAD_REVISION";
@@ -58,6 +62,39 @@ struct Meta {
   const char* generatedAt = nullptr;  // ISO-8601 UTC from the same server clock
 };
 
+// A server that was asked for a working set and answers with the key must
+// answer with an object; only a server that omits the key is "old".
+inline Verdict shapeVerdict(bool keyPresent, bool isObject) {
+  return keyPresent && !isObject ? Verdict::BAD_SHAPE : Verdict::OK;
+}
+
+inline bool digits(const char* p, size_t n) {
+  for (size_t i = 0; i < n; ++i) if (p[i] < '0' || p[i] > '9') return false;
+  return true;
+}
+// Python datetime.isoformat() in UTC: YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00
+// (microseconds are omitted when zero, so the length varies). On success
+// writes a fixed-width sortable key "YYYY-MM-DDTHH:MM:SS.ffffff".
+inline bool isoUtcKey(const char* t, char (&key)[27]) {
+  if (!t) return false;
+  const size_t n = std::strlen(t);
+  if (n < 25 || !digits(t, 4) || t[4] != '-' || !digits(t + 5, 2) || t[7] != '-' || !digits(t + 8, 2) ||
+      t[10] != 'T' || !digits(t + 11, 2) || t[13] != ':' || !digits(t + 14, 2) || t[16] != ':' ||
+      !digits(t + 17, 2) || std::strcmp(t + n - 6, "+00:00") != 0)
+    return false;
+  const size_t fracLen = n - 6 - 19;  // chars between seconds and offset
+  char frac[7] = "000000";
+  if (fracLen) {
+    if (t[19] != '.' || fracLen < 2 || fracLen > 7 || !digits(t + 20, fracLen - 1)) return false;
+    std::memcpy(frac, t + 20, fracLen - 1);
+  }
+  std::memcpy(key, t, 19);
+  key[19] = '.';
+  std::memcpy(key + 20, frac, 6);
+  key[26] = '\0';
+  return true;
+}
+
 // `lastGeneratedAt`: generated_at of the payload applied last (empty = none).
 inline Verdict checkMeta(const Meta& m, uint16_t localCapacity, const char* lastGeneratedAt) {
   if (!m.mode || std::strcmp(m.mode, "REPLACE") != 0) return Verdict::BAD_MODE;
@@ -66,10 +103,12 @@ inline Verdict checkMeta(const Meta& m, uint16_t localCapacity, const char* last
   if (m.capacity != static_cast<long>(localCapacity)) return Verdict::CAPACITY_MISMATCH;
   if (m.rows > localCapacity) return Verdict::OVER_CAPACITY;
   if (m.selectedTotal < 0 || static_cast<size_t>(m.selectedTotal) != m.rows) return Verdict::COUNT_MISMATCH;
-  // Same server, same fixed-width ISO format => lexical order is time order.
-  if (m.generatedAt && lastGeneratedAt && lastGeneratedAt[0] &&
-      std::strlen(m.generatedAt) == std::strlen(lastGeneratedAt) &&
-      std::strcmp(m.generatedAt, lastGeneratedAt) < 0)
+  char now[27], last[27];
+  if (!isoUtcKey(m.generatedAt, now)) return Verdict::BAD_GENERATED_AT;
+  // Only payloads we validated are remembered, so `last` parses; if it ever
+  // does not (e.g. first boot), there is nothing to be stale against.
+  if (lastGeneratedAt && lastGeneratedAt[0] && isoUtcKey(lastGeneratedAt, last) &&
+      std::strcmp(now, last) < 0)
     return Verdict::STALE;
   return Verdict::OK;
 }

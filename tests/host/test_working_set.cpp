@@ -31,7 +31,20 @@ int main() {
   m = good(5); m.generatedAt = "2026-12-05T01:59:59.000000+00:00";
   assert(mfws::checkMeta(m, 320, last) == Verdict::STALE);
   m.generatedAt = last;                      assert(mfws::checkMeta(m, 320, last) == Verdict::OK);   // same payload again
-  m.generatedAt = "garbage";                 assert(mfws::checkMeta(m, 320, last) == Verdict::OK);   // incomparable: not stale
+  for (const char* bad : {"garbage", "", "2026-12-05T03:00:00", "2026-12-05T03:00:00+07:00",
+                          "2026-12-05 03:00:00+00:00", "2026-12-05T03:00:00.+00:00", "2026-12-05T03:00:00.1234567+00:00",
+                          "2026-12-05T03:0x:00+00:00"}) {
+    m.generatedAt = bad;                     assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_GENERATED_AT);
+  }
+  m.generatedAt = nullptr;                   assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_GENERATED_AT);   // missing
+  // isoformat() drops zero microseconds: lengths differ, order must not.
+  m.generatedAt = "2026-12-05T02:00:00+00:00";               assert(mfws::checkMeta(m, 320, last) == Verdict::OK);
+  m.generatedAt = "2026-12-05T01:59:59.999999+00:00";        assert(mfws::checkMeta(m, 320, "2026-12-05T02:00:00+00:00") == Verdict::STALE);
+  m.generatedAt = "2026-12-05T02:00:00.5+00:00";             assert(mfws::checkMeta(m, 320, "2026-12-05T02:00:00+00:00") == Verdict::OK);
+  m.generatedAt = "2026-12-05T02:00:00+00:00";               assert(mfws::checkMeta(m, 320, "2026-12-05T02:00:00.000001+00:00") == Verdict::STALE);
+  assert(mfws::shapeVerdict(false, false) == Verdict::OK);   // old server: key absent
+  assert(mfws::shapeVerdict(true, true) == Verdict::OK);
+  assert(mfws::shapeVerdict(true, false) == Verdict::BAD_SHAPE);   // [], null, 7, "x"
 
   assert(mfws::checkRow(row(7), "ST-1", 96) == Verdict::OK);
   auto r = row(0);                           assert(mfws::checkRow(r, "ST-1", 96) == Verdict::BAD_ID);
