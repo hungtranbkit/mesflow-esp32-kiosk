@@ -139,7 +139,7 @@ uint32_t lastCatalogAutoRefreshAt = 0;
 # Fault-injection replacement for the Arduino-heavy job body. It obeys the same
 # contract as the real runCatalogJob(): touches only `in`, `out`, staged files.
 JOB_STUB = r"""
-enum class Fault { NONE, SLOW, PARSE_FAIL, OOM, WIFI_DROP, CANCEL_WAIT };
+enum class Fault { NONE, SLOW, PARSE_FAIL, OOM, WIFI_DROP, CANCEL_WAIT, WS_INVALID };
 static std::atomic<int> fault{int(Fault::NONE)};
 static std::atomic<uint32_t> jobMs{300};
 static std::atomic<int> jobRuns{0};
@@ -159,6 +159,9 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   }
   if (f == Fault::CANCEL_WAIT) { while (!catalogCancelled(in)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
                                  catalogJobFail(out, "cancelled", "Huy cap nhat catalog"); return; }
+  if (f == Fault::WS_INVALID) {           // rows already parsed into the job buffer, then rejected
+    snprintf(out.operations[0].qr, sizeof out.operations[0].qr, "WF|OP|HALF-APPLIED");
+    catalogJobFail(out, "fail-working-set-invalid", "Working set bi tu choi: COUNT_MISMATCH"); return; }
   if (f == Fault::PARSE_FAIL) { safeCopy(out.parseError, sizeof out.parseError, "IncompleteInput"); catalogJobFail(out, "fail-json-parse", "JSON IncompleteInput"); return; }
   for (int i = 0; i < 26; ++i) snprintf(out.workers[i].qr, sizeof out.workers[i].qr, "WF|EMP|DEV-%05d", i + 1);
   out.workerCount = 26; out.operationCount = 320;
@@ -239,11 +242,13 @@ int main(int argc, char** argv) {
     scannerFrameObservedBytes = 0; serviceCatalogJob();
     assert(workerCache != oldW && workerCacheCount == 26 && !catalogJobOwner.busy());
     if (workerThread.joinable()) workerThread.join();
-  } else if (sc == "parse_fail" || sc == "oom" || sc == "wifi_drop") {
-    fault = int(sc == "parse_fail" ? Fault::PARSE_FAIL : sc == "oom" ? Fault::OOM : Fault::WIFI_DROP); jobMs = 30;
+  } else if (sc == "parse_fail" || sc == "oom" || sc == "wifi_drop" || sc == "ws_invalid") {
+    fault = int(sc == "parse_fail" ? Fault::PARSE_FAIL : sc == "oom" ? Fault::OOM :
+                sc == "ws_invalid" ? Fault::WS_INVALID : Fault::WIFI_DROP); jobMs = 30;
     assert(startCatalogRefreshAsync(msg)); runLoopUntilIdle(5000);
-    assert(staleKept());
-    const char* want = sc == "parse_fail" ? "fail-json-parse" : sc == "oom" ? "fail-stage-alloc" : "fail-wifi";
+    assert(staleKept() && lastWorkingSetGeneratedAt[0] == '\0');
+    const char* want = sc == "parse_fail" ? "fail-json-parse" : sc == "oom" ? "fail-stage-alloc" :
+                       sc == "ws_invalid" ? "fail-working-set-invalid" : "fail-wifi";
     assert(catalogDebug.stage.s == want);
     // Retry after a failure is a fresh job and succeeds.
     fault = int(Fault::NONE); jobMs = 20; assert(startCatalogRefreshAsync(msg)); runLoopUntilIdle(5000);
@@ -310,7 +315,7 @@ int main(int argc, char** argv) {
 }
 """
 
-SCENARIO_NAMES = ["success", "single_owner", "apply_waits_for_idle", "parse_fail", "oom", "wifi_drop",
+SCENARIO_NAMES = ["success", "single_owner", "apply_waits_for_idle", "parse_fail", "oom", "wifi_drop", "ws_invalid",
                   "cancel", "server_switch_cancels_running", "server_switch_discards_ready", "ota_or_memory_blocks_start", "task_create_fails", "ready_expires",
                   "repeated_scans_during_refresh"]
 

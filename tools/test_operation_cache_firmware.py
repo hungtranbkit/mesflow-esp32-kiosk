@@ -81,8 +81,10 @@ class OperationCacheFirmware(unittest.TestCase):
         self.assertIn('filter["operations"][0]["qr"] = true;', job)
         self.assertIn(': doc["operations"].as<JsonArray>();', job)
         # Anything but REPLACE is refused before the cache is touched.
-        refuse = job.index('"fail-working-set-mode"')
-        self.assertLess(refuse, job.index('for (JsonObject x : operations)'))
+        run_body = between("static void runCatalogJob(", "bool validateWorkingSetReplace(const CatalogJobInput&")
+        self.assertLess(run_body.index('if (!acceptCatalogOperations(in, out, doc, tempPath, operations)) return;'),
+                        run_body.index('for (JsonObject x : operations)'))   # decide before staging any row
+        self.assertIn('"fail-working-set-mode"', job)
         self.assertIn('strcmp(workingSet["mode"] | "", "REPLACE") != 0', job)
         # Server evidence only ADDS ambiguity, limited to the mfoc bits.
         self.assertIn('incoming.ambiguousAliases |= static_cast<uint32_t>(x["alias_flags"] | 0) & 7U;', job)
@@ -90,7 +92,7 @@ class OperationCacheFirmware(unittest.TestCase):
         self.assertIn('if (operationCacheCount < operationCacheCapacity) operationCache[operationCacheCount++] = incoming;', job)
         # Whole-or-nothing validation happens before ANY row is staged, and a
         # rejection removes the temp body and fails the job (old cache kept).
-        helper = between("bool __attribute__((noinline)) validateWorkingSetReplace(",
+        helper = between("bool __attribute__((noinline)) acceptCatalogOperations(",
                          "static mfcatjob::Owner catalogJobOwner;")
         self.assertIn('mfws::checkMeta(meta, in.operationCapacity, in.lastGeneratedAt)', helper)
         self.assertIn('mfws::checkRow(r, in.stationCode, sizeof(CachedOperation::qr))', helper)
@@ -102,7 +104,7 @@ class OperationCacheFirmware(unittest.TestCase):
             self.assertIn(f"strictInt({field},", helper)
             self.assertNotIn(f"{field} | ", helper)
         self.assertIn('catalogJobFail(out, "fail-working-set-invalid", why);', helper)
-        call = job.index('if (serverWorkingSet && !validateWorkingSetReplace(')
+        call = job.index('if (!acceptCatalogOperations(in, out, doc, tempPath, operations)) return;')
         self.assertLess(call, job.index('CachedOperation* operationCache = out.operations;'))
         for key in ("schema", "capacity", "selected_total"):
             self.assertIn(f'workingSet["{key}"]', helper)

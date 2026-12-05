@@ -33,7 +33,9 @@ int main() {
   m.generatedAt = last;                      assert(mfws::checkMeta(m, 320, last) == Verdict::OK);   // same payload again
   for (const char* bad : {"garbage", "", "2026-12-05T03:00:00", "2026-12-05T03:00:00+07:00",
                           "2026-12-05 03:00:00+00:00", "2026-12-05T03:00:00.+00:00", "2026-12-05T03:00:00.1234567+00:00",
-                          "2026-12-05T03:0x:00+00:00"}) {
+                          "2026-12-05T03:0x:00+00:00", "2026-99-99T88:88:88+00:00", "2026-00-05T03:00:00+00:00",
+                          "2026-12-00T03:00:00+00:00", "2026-12-32T03:00:00+00:00", "2026-12-05T24:00:00+00:00",
+                          "2026-12-05T23:60:00+00:00", "2026-12-05T23:59:60+00:00"}) {
     m.generatedAt = bad;                     assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_GENERATED_AT);
   }
   m.generatedAt = nullptr;                   assert(mfws::checkMeta(m, 320, last) == Verdict::BAD_GENERATED_AT);   // missing

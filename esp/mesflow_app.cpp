@@ -4828,30 +4828,10 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   // Thin consumer: this firmware never presents a base, so a working-set
   // server always answers REPLACE with at most our capacity, already chosen
   // and ordered by the server. Anything else is refused (keep old cache).
-  bool workingSetKey = false;
-  for (JsonPair kv : doc.as<JsonObject>())
-    if (!strcmp(kv.key().c_str(), "working_set")) { workingSetKey = true; break; }
-  JsonObject workingSet = doc["working_set"].as<JsonObject>();
-  const bool serverWorkingSet = !workingSet.isNull();
-  if (mfws::shapeVerdict(workingSetKey, serverWorkingSet) != mfws::Verdict::OK) {
-    LittleFS.remove(tempPath);
-    catalogJobFail(out, "fail-working-set-invalid", "Working set bi tu choi: BAD_SHAPE");
-    return;
-  }
-  if (serverWorkingSet && strcmp(workingSet["mode"] | "", "REPLACE") != 0) {
-    LittleFS.remove(tempPath);
-    catalogJobFail(out, "fail-working-set-mode", "Working set khong phai REPLACE");
-    return;
-  }
-  JsonArray operations = serverWorkingSet ? workingSet["upserts"].as<JsonArray>()
-                                          : doc["operations"].as<JsonArray>();
-  if (serverWorkingSet)
-    catalogJobLog(out, "CATDBG working_set seq=%u eligible=%u selected=%u cap=%u",
-                  static_cast<unsigned>(workingSet["seq"] | 0), static_cast<unsigned>(workingSet["eligible_total"] | 0),
-                  static_cast<unsigned>(operations.size()), static_cast<unsigned>(in.operationCapacity));
-  bool validateWorkingSetReplace(const CatalogJobInput&, CatalogJobOutput&, JsonDocument&, JsonObject,
-                                 JsonArray, const char*);  // defined below, noinline
-  if (serverWorkingSet && !validateWorkingSetReplace(in, out, doc, workingSet, operations, tempPath)) return;
+  bool acceptCatalogOperations(const CatalogJobInput&, CatalogJobOutput&, JsonDocument&, const char*,
+                               JsonArray&);  // defined below, noinline; rejects => previous cache stays
+  JsonArray operations;
+  if (!acceptCatalogOperations(in, out, doc, tempPath, operations)) return;
   safeCopy(out.revision, sizeof(out.revision), doc["revision"] | "unknown");
   out.workersJson = workers.size();
   out.operationsJson = operations.size();
@@ -4940,6 +4920,38 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
            static_cast<unsigned>(actualLength), static_cast<unsigned long>(out.elapsedMs));
   out.ok = true;
   catalogJobStage(out, "staged");
+}
+
+bool validateWorkingSetReplace(const CatalogJobInput&, CatalogJobOutput&, JsonDocument&, JsonObject,
+                               JsonArray, const char*);
+// Decides which operation rows this payload may publish. Old server (no
+// `working_set` key): the legacy `operations`. Otherwise the payload must be
+// a valid REPLACE in full, or the job fails and the previous cache stays.
+bool __attribute__((noinline)) acceptCatalogOperations(
+    const CatalogJobInput& in, CatalogJobOutput& out, JsonDocument& doc, const char* tempPath,
+    JsonArray& operations) {
+  bool workingSetKey = false;
+  for (JsonPair kv : doc.as<JsonObject>())
+    if (!strcmp(kv.key().c_str(), "working_set")) { workingSetKey = true; break; }
+  JsonObject workingSet = doc["working_set"].as<JsonObject>();
+  const bool serverWorkingSet = !workingSet.isNull();
+  if (mfws::shapeVerdict(workingSetKey, serverWorkingSet) != mfws::Verdict::OK) {
+    LittleFS.remove(tempPath);
+    catalogJobFail(out, "fail-working-set-invalid", "Working set bi tu choi: BAD_SHAPE");
+    return false;
+  }
+  if (serverWorkingSet && strcmp(workingSet["mode"] | "", "REPLACE") != 0) {
+    LittleFS.remove(tempPath);
+    catalogJobFail(out, "fail-working-set-mode", "Working set khong phai REPLACE");
+    return false;
+  }
+  operations = serverWorkingSet ? workingSet["upserts"].as<JsonArray>()
+                               : doc["operations"].as<JsonArray>();
+  if (serverWorkingSet)
+    catalogJobLog(out, "CATDBG working_set seq=%u eligible=%u selected=%u cap=%u",
+                  static_cast<unsigned>(workingSet["seq"] | 0), static_cast<unsigned>(workingSet["eligible_total"] | 0),
+                  static_cast<unsigned>(operations.size()), static_cast<unsigned>(in.operationCapacity));
+  return !serverWorkingSet || validateWorkingSetReplace(in, out, doc, workingSet, operations, tempPath);
 }
 
 // Kept out of runCatalogJob's frame (noinline) so its locals are not live on

@@ -82,6 +82,10 @@ inline bool isoUtcKey(const char* t, char (&key)[27]) {
       t[10] != 'T' || !digits(t + 11, 2) || t[13] != ':' || !digits(t + 14, 2) || t[16] != ':' ||
       !digits(t + 17, 2) || std::strcmp(t + n - 6, "+00:00") != 0)
     return false;
+  auto num2 = [t](size_t at) { return (t[at] - '0') * 10 + (t[at + 1] - '0'); };
+  const int month = num2(5), day = num2(8);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || num2(11) > 23 || num2(14) > 59 || num2(17) > 59)
+    return false;
   const size_t fracLen = n - 6 - 19;  // chars between seconds and offset
   char frac[7] = "000000";
   if (fracLen) {
