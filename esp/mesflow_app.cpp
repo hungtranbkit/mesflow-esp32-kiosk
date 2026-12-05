@@ -39,6 +39,7 @@
 #include "mesflow_operation_cache.h"
 #include "mesflow_working_set.h"
 #include "mesflow_keypad_policy.h"
+#include "mesflow_keypad_grid_test.h"
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_scanner_uart_policy.h"
@@ -503,6 +504,14 @@ static int keypadTestRawPair = -1;
 static int keypadTestRawLatch = -1;
 static uint32_t keypadTestRawLastPoll = 0;
 static uint32_t keypadTestLastI2cWarning = 0;
+// Grid page of the keypad test (3x4 highlight, entered from the recovery menu
+// device-info screen with '9' or "keypad-test grid"). Pure state lives in
+// mesflow_keypad_grid_test.h; it never emits business input or touches NVS.
+static const uint8_t KEYPAD_TEST_PAGE_GRID = 4;
+static mfkgt::State keypadGridState;
+static uint32_t keypadTestI2cErrors = 0;
+static uint32_t keypadGridShownI2cErrors = 0xFFFFFFFFUL;
+static uint32_t keypadGridStatusDrawnAt = 0;
 static uint32_t keypadTestScanLastUs = 0;
 static uint32_t keypadTestScanMaxUs = 0;
 static uint32_t keypadTestDrawLastUs = 0;
@@ -711,6 +720,7 @@ constexpr uint16_t C_ERR     = 0xF2AA; // #F43F5E status only
 constexpr uint16_t C_INFO    = 0x64BF; // #60A5FA secondary blue
 
 // -------------------- FORWARD DECLARATIONS -------------------
+static bool startKeypadGridTest(const char* source);  // keypad grid test (USB/web/menu)
 // Functions used by subsystems before their implementation later in this file.
 void clearRuntimeSelection();
 void startSetupPortal(const char* reason);
@@ -4369,6 +4379,7 @@ static String remoteHelpText() {
     "keypad-calibrate CONFIRM  : hieu chinh lai keypad ngay, khong reboot\n"
     "keypad-test CONFIRM      : test I2C, phim, nhap so, chuyen man hinh\n"
     "keypad-test next         : chuyen man hinh test (web)\n"
+    "keypad-test grid         : luoi 3x4, giu * 2s de thoat\n"
     "keypad-test stop         : thoat test, ve READY\n"
     "scan <QR/so>              : gia lap may quet hoac ban phim\n"
     "test-data                 : xem QR da cache tren ESP\n"
@@ -4443,6 +4454,11 @@ static String executeRemoteCommand(String line, bool& delayedReboot, bool& openS
   if (cmd == "keypad-test stop" || cmd == "test-keypad stop") {
     stopKeypadTestMode();
     return "Da thoat TEST BAN PHIM, kiosk ve READY.\n";
+  }
+  if (cmd == "keypad-test grid" || cmd == "test-keypad grid") {
+    return startKeypadGridTest("WEB")
+        ? "Da mo TEST LUOI PHIM 3x4 tren LCD; giu * 2 giay de thoat.\n"
+        : "Tu choi: can READY, keypad da hieu chinh, khong co giao dich dang cho.\n";
   }
   if (cmd == "keypad-test next" && keypadTestActive) {
     keypadTestPage = (keypadTestPage + 1) % 4;
@@ -10032,6 +10048,14 @@ static void handleUsbConsoleLine(String line) {
       Serial.println("[KEYPAD TEST] Disabled for this unverified product profile.");
 #endif
       return;
+    case mfusb::KeypadCommand::TEST_GRID:
+#if MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS
+      if (!startKeypadGridTest("USB"))
+        Serial.println("[KEYPAD GRID] Refused: require READY, calibrated keypad and no pending transaction.");
+#else
+      Serial.println("[KEYPAD TEST] Disabled for this unverified product profile.");
+#endif
+      return;
     case mfusb::KeypadCommand::REJECT_DIAGNOSTIC:
       Serial.println("[USB] Unsupported keypad diagnostic command; input was not sent to scanner/business handling.");
       return;
@@ -10699,8 +10723,10 @@ bool initKeypad() {
 
 // Four isolated LCD pages. The first page works without an NVS mapping;
 // after guided calibration, digits and #/* are interpreted normally.
+static void drawKeypadGridTest();
 static void drawKeypadTestMode() {
   if (!keypadTestActive) return;
+  if (keypadTestPage == KEYPAD_TEST_PAGE_GRID) { drawKeypadGridTest(); return; }
   char a[84], b[84], c[84];
   if (keypadTestPage == 0) {
     snprintf(a, sizeof(a), "PCF8574T @ 0x%02X - %s", keypadAddress,
@@ -10786,6 +10812,12 @@ static void stopKeypadTestMode() {
 }
 static void handleKeypadTestKey(char key) {
   if (!keypadTestActive) return;
+  if (keypadTestPage == KEYPAD_TEST_PAGE_GRID) {
+    // Grid counts physical presses only (serviceKeypadGridSample); injected
+    // console keys are ignored so the result cannot be faked.
+    Serial.printf("[KEYPAD GRID] Bo qua phim gia lap '%c' (chi tinh phim that).\n", key);
+    return;
+  }
   const uint8_t formerPage = keypadTestPage;
   keypadTestLastActivity = millis();
   keypadTestLastKey = key;
@@ -10827,6 +10859,122 @@ static bool detectBootWifiSetupShortcut() {
   }
   return true;
 }
+
+// ---- Keypad grid test (3x4) -------------------------------------------------
+static constexpr int16_t KGT_CELL_W = 62, KGT_CELL_H = 40, KGT_GAP = 6;
+static constexpr int16_t KGT_LEFT = (SW - (3 * KGT_CELL_W + 2 * KGT_GAP)) / 2;
+static constexpr int16_t KGT_TOP = 66;
+
+static void drawKeypadGridCell(int8_t index) {
+  if (index < 0 || index >= static_cast<int8_t>(mfkgt::KEY_COUNT)) return;
+  const int16_t col = index % mfkgt::COLS, row = index / mfkgt::COLS;
+  const int16_t x = KGT_LEFT + col * (KGT_CELL_W + KGT_GAP);
+  const int16_t y = KGT_TOP + row * (KGT_CELL_H + KGT_GAP);
+  const bool down = keypadGridState.downIndex == index;
+  const bool tested = (keypadGridState.testedMask >> index) & 1U;
+  const uint16_t fill = down ? C_HEADER : (tested ? C_OK : C_PANEL);
+  tft.fillRoundRect(x, y, KGT_CELL_W, KGT_CELL_H, 6, fill);
+  tft.drawRoundRect(x, y, KGT_CELL_W, KGT_CELL_H, 6, down ? C_TEXT : C_PANEL_2);
+  tft.setTextSize(3);
+  tft.setTextWrap(false);
+  tft.setTextColor(tested || down ? C_TEXT : C_MUTED, fill);
+  tft.setCursor(x + (KGT_CELL_W - 18) / 2, y + (KGT_CELL_H - 21) / 2);
+  tft.print(mfkgt::KEYS[index]);
+}
+
+static void drawKeypadGridStatus() {
+  const int16_t y = KGT_TOP + mfkgt::ROWS * (KGT_CELL_H + KGT_GAP) + 2;
+  tft.fillRect(0, y, SW, 34, C_BG);
+  char line1[48], line2[48];
+  snprintf(line1, sizeof(line1), "PHIM CUOI: %c   DA THU: %u/%u", keypadGridState.lastKey,
+           static_cast<unsigned>(mfkgt::uniqueCount(keypadGridState)), static_cast<unsigned>(mfkgt::KEY_COUNT));
+  snprintf(line2, sizeof(line2), "LAN BAM: %lu   LOI I2C: %lu", static_cast<unsigned long>(keypadGridState.presses),
+           static_cast<unsigned long>(keypadTestI2cErrors));
+  tft.setTextSize(1);
+  tft.setTextWrap(false);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.setCursor((SW - static_cast<int16_t>(strlen(line1)) * 6) / 2, y + 4);
+  tft.print(line1);
+  tft.setTextColor(keypadTestI2cErrors ? C_ERR : C_MUTED, C_BG);
+  tft.setCursor((SW - static_cast<int16_t>(strlen(line2)) * 6) / 2, y + 18);
+  tft.print(line2);
+  keypadGridShownI2cErrors = keypadTestI2cErrors;
+  keypadGridStatusDrawnAt = millis();
+}
+
+static void drawKeypadGridTest() {
+  tft.fillScreen(C_BG);
+  drawIndustrialHeader(C_INFO);
+  drawCenteredTextFit("TEST BÀN PHÍM", SCREEN_LEFT_MARGIN, 38, 216, 22, FONT_SECTION, FONT_SECTION - 1, 1, C_INFO, true);
+  for (uint8_t i = 0; i < mfkgt::KEY_COUNT; ++i) drawKeypadGridCell(static_cast<int8_t>(i));
+  drawKeypadGridStatus();
+  drawFooter("GIỮ * 2 GIÂY: THOÁT", "KHÔNG GỬI DỮ LIỆU");
+}
+
+static bool startKeypadTestMode();
+// Grid test needs a saved mapping (keys are named from it); no calibration is
+// ever started from here and nothing is written to NVS.
+static bool startKeypadGridTest(const char* source) {
+  if (!keypadMappingReady) {
+    Serial.println("[KEYPAD GRID] Tu choi: keypad chua hieu chinh (keypad-calibrate).");
+    return false;
+  }
+  if (!startKeypadTestMode()) return false;
+  keypadGridState = mfkgt::State();
+  keypadTestI2cErrors = 0;
+  // A '*' hold that was running (e.g. the one that opened the recovery menu)
+  // must not resume after the grid exits.
+  wifiSetupHoldActive = false;
+  wifiSetupHoldTriggered = false;
+  wifiSetupHoldStartedAt = 0;
+  recoveryCountdownShown = -1;
+  keypadTestPage = KEYPAD_TEST_PAGE_GRID;
+  keypadTestLastActivity = millis();
+  Serial.printf("[KEYPAD GRID] START source=%s; giu * 2s de thoat; khong phat sinh giao dich.\n",
+                source && source[0] ? source : "UNKNOWN");
+  drawKeypadGridTest();
+  return true;
+}
+
+static void stopKeypadTestMode();
+// One debounced sample from serviceKeypad(); pair: -1 none, -2 multi,
+// -3 I2C error (ignored), >=0 PCF8574 pin pair.
+static void serviceKeypadGridSample(int pair) {
+  if (keypadTestI2cErrors != keypadGridShownI2cErrors && millis() - keypadGridStatusDrawnAt >= 300)
+    drawKeypadGridStatus();
+  if (pair == -3) return;
+  char key = mfkgt::AMBIGUOUS;
+  if (pair == -1) key = mfkgt::NO_KEY;
+  else if (pair >= 0) {
+    const char mapped = keypadPairToKey(static_cast<uint8_t>(pair));
+    key = mapped ? mapped : mfkgt::AMBIGUOUS;
+  }
+  const int8_t formerDown = keypadGridState.downIndex;
+  const mfkgt::Step st = mfkgt::step(keypadGridState, key, millis());
+  if (st.event == mfkgt::Event::NONE) return;
+  keypadTestLastActivity = millis();
+  lastUserActionAt = millis();
+  if (st.event == mfkgt::Event::EXIT) {
+    Serial.printf("[KEYPAD GRID] EXIT (giu *) da_thu=%u/12 lan_bam=%lu loi_i2c=%lu\n",
+                  static_cast<unsigned>(mfkgt::uniqueCount(keypadGridState)),
+                  static_cast<unsigned long>(keypadGridState.presses), static_cast<unsigned long>(keypadTestI2cErrors));
+    // Swallow the rest of this '*' hold: the production hold (recovery menu
+    // at 5 s, Wi-Fi portal at 10 s) must not start from the same press.
+    setupKeyReleaseRequired = true;
+    keypadEmittedPair = keypadCandidatePair;
+    stopKeypadTestMode();
+    return;
+  }
+  if (st.registered)
+    Serial.printf("[KEYPAD GRID] KEY %c da_thu=%u/12 lan_bam=%lu\n", keypadGridState.lastKey,
+                  static_cast<unsigned>(mfkgt::uniqueCount(keypadGridState)),
+                  static_cast<unsigned long>(keypadGridState.presses));
+  if (formerDown >= 0 && formerDown != keypadGridState.downIndex) drawKeypadGridCell(formerDown);
+  drawKeypadGridCell(st.index);
+  if (keypadGridState.downIndex >= 0 && keypadGridState.downIndex != st.index) drawKeypadGridCell(keypadGridState.downIndex);
+  if (st.registered || st.event == mfkgt::Event::STAR_CANCELLED) drawKeypadGridStatus();
+}
+
 
 static bool isQuantityInputState() {
   return uiState == UiState::INPUT_GOOD || uiState == UiState::INPUT_REWORK || uiState == UiState::INPUT_DEFECT;
@@ -10927,7 +11075,7 @@ static void drawRecoveryInfo() {
   snprintf(lines[8], 72, "UUID %.8s", DEVICE_UUID);
   for (uint8_t i = 0; i < 9; i++)
     drawTextBox(lines[i], 14, 66 + i * 22, 212, 21, FONT_HEADER, FONT_HEADER - 1, 1, TextAlign::LEFT, C_TEXT, false);
-  drawFooter("8 CHẨN ĐOÁN QR", "PHÍM KHÁC: MENU");
+  drawFooter("8 QR  9 TEST PHÍM", "PHÍM KHÁC: MENU");
 }
 
 static void drawQrDiagScreen() {
@@ -10988,6 +11136,16 @@ static void closeRecoveryMenu() {
 static void handleRecoveryMenuKey(char key) {
   if (recoveryInfoActive) {
     recoveryInfoActive = false;
+    if (key == '9') {   // Thông tin thiết bị > 9: keypad grid test
+      recoveryMenuActive = false;
+      if (!startKeypadGridTest("RECOVERY_MENU")) {
+        drawSimple("TEST BÀN PHÍM", keypadMappingReady ? "CHỈ KHI SẴN SÀNG" : "CHƯA HIỆU CHỈNH",
+                   "KHÔNG CÓ GIAO DỊCH CHỜ", "", C_WARN);
+        delay(1500);
+        redrawProductionUi();
+      }
+      return;
+    }
     if (key == '8') {   // Thông tin thiết bị > 8: temporary QR diagnostic screen
       qrDiagScreen.open(millis());
       Serial.println("[QR DIAG] screen open (scans are NOT dispatched while open)");
@@ -11284,6 +11442,11 @@ void serviceKeypad() {
   serviceKeypadPresence();
   if (keypadTestActive && millis() - keypadTestLastActivity > 10UL * 60UL * 1000UL)
     stopKeypadTestMode();  // Never leave a kiosk in the test view indefinitely.
+  if (keypadTestActive && keypadTestPage == KEYPAD_TEST_PAGE_GRID &&
+      mfkgt::idleTimedOut(keypadTestLastActivity, millis())) {
+    Serial.println("[KEYPAD GRID] Het thoi gian (120s khong bam) -> READY.");
+    stopKeypadTestMode();
+  }
   if (!keypadAvailable || millis() - keypadLastPollAt < 12) return;
   keypadLastPollAt = millis();
   if (!keypadMappingReady) {
@@ -11322,6 +11485,7 @@ void serviceKeypad() {
       keypadTestScanMaxUs = keypadTestScanLastUs;
   }
   if (pair == -3) {
+    if (keypadTestActive) ++keypadTestI2cErrors;
     if (++keypadI2cErrors == 50) {
       Serial.println("[KEYPAD] 50 loi I2C lien tiep -> khoi dong lai bus.");
       touchWire.begin(TOUCH_SDA, TOUCH_SCL, 100000);
@@ -11332,6 +11496,7 @@ void serviceKeypad() {
       keypadMappingReady = false;
       keypadI2cErrors = 0;
       keypadLastProbeAt = millis();
+      if (keypadTestActive) stopKeypadTestMode();
       return;
     }
   } else {
@@ -11352,6 +11517,12 @@ void serviceKeypad() {
       setupKeyReleaseRequired = false;
       keypadEmittedPair = -1;
     }
+    return;
+  }
+  // Grid test owns every key, '*' included (short = key, 2 s hold = exit);
+  // it runs before the production '*' hold so neither path sees the other.
+  if (keypadTestActive && keypadTestPage == KEYPAD_TEST_PAGE_GRID) {
+    serviceKeypadGridSample(keypadCandidatePair);
     return;
   }
   if (wifiSetupHoldActive) {
