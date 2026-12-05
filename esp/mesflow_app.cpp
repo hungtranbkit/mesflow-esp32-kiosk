@@ -53,6 +53,7 @@
 #include "mesflow_bind_status.h"
 #include "mesflow_setup_entry_policy.h"
 #include "mesflow_lookup_key_buffer.h"
+#include "mesflow_qr_diag.h"
 #include "mesflow_kiosk_sleep_policy.h"
 #include "mesflow_sleep_ota_gate.h"
 #include <esp_sleep.h>
@@ -409,6 +410,12 @@ struct LastScanState {
   uint16_t frameBytes = 0;
 };
 static LastScanState lastScan;
+// QR diagnostic ring (RAM only, sanitized) and its temporary local screen.
+static mfqrdiag::Ring qrDiagRing;
+static mfqrdiag::Screen qrDiagScreen;
+static void drawQrDiagScreen();
+static void closeRecoveryMenu();
+static uint32_t qrDiagFinishSeq = 0;
 static mflcd::LastScanRenderCache lastScanRenderCache;
 static bool lastScanPrivacyExpiredDisplayed = false;
 static bool scannerDispatchInProgress = false;
@@ -4107,6 +4114,7 @@ void startSetupPortal(const char* reason) {
   wifiSetupHoldActive = wifiSetupHoldTriggered = false;
   wifiSetupHoldStartedAt = 0;
   recoveryMenuActive = recoveryInfoActive = false;
+  qrDiagScreen.close();
   maintenanceWeb.stop(); maintenanceWebActive = false;
   maintenanceMode = maintenanceEnteredDuringBoot = false;
   provisionWeb.stop(); discoveryUdp.stop();
@@ -10069,9 +10077,40 @@ static void finishSuppressedScannerFrame(const char* reason) {
   clearScannerFrame();
 }
 
+// Attaches the workflow outcome to the frame's diagnostic entry on every
+// return path (runs after LastScanCompletion resolved result/HTTP).
+struct QrDiagFinish {
+  uint32_t seq;
+  ~QrDiagFinish() {
+    qrDiagRing.finish(seq, mfls::resultName(lastScan.result), lastScan.httpStatus, lastScan.lookupMs, false);
+    if (qrDiagScreen.active) drawQrDiagScreen();
+  }
+};
+
 void dispatchScannerFrame(const char* reason) {
   if (!scannerFrameObservedBytes) return;
   scannerFrameCount++;
+  {
+    const mfqrdiag::Entry diag = mfqrdiag::inspect(scannerFrame, scannerFrameLength, scannerFrameObservedBytes,
+                                                   scannerFrameOverflow, reason, millis());
+    const uint32_t seq = qrDiagRing.record(diag);
+    Serial.printf("[QR DIAG] seq=%lu bytes=%u data=%u cr=%d lf=%d utf8=%u ctrl=%u trunc=%d valid=%s qr=%s\n",
+                  static_cast<unsigned long>(seq), static_cast<unsigned>(diag.bytes),
+                  static_cast<unsigned>(diag.dataBytes), diag.cr ? 1 : 0, diag.lf ? 1 : 0,
+                  static_cast<unsigned>(diag.nonAscii), static_cast<unsigned>(diag.controls),
+                  diag.truncated ? 1 : 0, mfqrdiag::validityName(diag.validity), diag.masked);
+    if (qrDiagScreen.active) {
+      // Diagnostic capture only: no lookup, no workflow, no production call.
+      qrDiagRing.finish(seq, "DIAG_ONLY", 0, 0, true);
+      qrDiagScreen.age = 0;
+      qrDiagScreen.lastActivity = millis();
+      drawQrDiagScreen();
+      clearScannerFrame();
+      return;
+    }
+    qrDiagFinishSeq = seq;
+  }
+  QrDiagFinish qrDiagFinish{qrDiagFinishSeq};
   if (scannerFrameOverflow) {
     recordLastScan(scannerFrame, scannerFrameLength, mfls::Source::UART,
                    mfls::Result::FRAME_ERROR, scannerFrameObservedBytes);
@@ -10818,7 +10857,48 @@ static void drawRecoveryInfo() {
   snprintf(lines[8], 72, "UUID %.8s", DEVICE_UUID);
   for (uint8_t i = 0; i < 9; i++)
     drawTextBox(lines[i], 14, 66 + i * 22, 212, 21, FONT_HEADER, FONT_HEADER - 1, 1, TextAlign::LEFT, C_TEXT, false);
-  drawFooter("PHÍM BẤT KỲ", "VỀ MENU");
+  drawFooter("8 CHẨN ĐOÁN QR", "PHÍM KHÁC: MENU");
+}
+
+static void drawQrDiagScreen() {
+  tft.fillScreen(C_BG);
+  drawIndustrialHeader(C_INFO);
+  drawCenteredTextFit(qrDiagScreen.debug ? "CHẨN ĐOÁN QR - DEBUG" : "CHẨN ĐOÁN QR", SCREEN_LEFT_MARGIN, 38, 216, 22,
+                      FONT_SECTION, FONT_SECTION - 1, 1, qrDiagScreen.debug ? C_ERR : C_INFO, true);
+  char lines[8][72] = {};
+  const mfqrdiag::Entry* e = qrDiagRing.at(qrDiagScreen.age);
+  if (!e) {
+    snprintf(lines[0], 72, "CHƯA CÓ MÃ QUÉT");
+    snprintf(lines[1], 72, "QUÉT THỬ: KHÔNG GỬI MÁY CHỦ");
+    snprintf(lines[2], 72, "UART %lu baud", static_cast<unsigned long>(scannerBaud));
+  } else {
+    snprintf(lines[0], 72, "#%lu  %u/%u  %lus trước", static_cast<unsigned long>(e->seq),
+             static_cast<unsigned>(qrDiagScreen.age + 1), static_cast<unsigned>(qrDiagRing.count()),
+             static_cast<unsigned long>((millis() - e->atMs) / 1000UL));
+    snprintf(lines[1], 72, "%s", (qrDiagScreen.debug && e->full[0]) ? e->full : e->masked);
+    snprintf(lines[2], 72, "Byte %u  dữ liệu %u  %s%s", static_cast<unsigned>(e->bytes),
+             static_cast<unsigned>(e->dataBytes), e->cr ? "CR" : "", e->lf ? "LF" : (e->cr ? "" : "-"));
+    snprintf(lines[3], 72, "UART %lu  khung %s", static_cast<unsigned long>(scannerBaud), e->frameReason);
+    snprintf(lines[4], 72, "Kiểm tra: %s%s", mfqrdiag::validityName(e->validity), e->truncated ? " (CẮT)" : "");
+    snprintf(lines[5], 72, "UTF-8 %u  điều khiển %u", static_cast<unsigned>(e->nonAscii), static_cast<unsigned>(e->controls));
+    if (e->diagOnly) snprintf(lines[6], 72, "Tra cứu: KHÔNG GỬI (chẩn đoán)");
+    else if (e->finished) snprintf(lines[6], 72, "Tra cứu: %s HTTP %d", e->result, e->http);
+    else snprintf(lines[6], 72, "Tra cứu: ĐANG XỬ LÝ");
+    if (!e->diagOnly && e->finished) snprintf(lines[7], 72, "Thời gian %lu ms", static_cast<unsigned long>(e->lookupMs));
+  }
+  for (uint8_t i = 0; i < 8; i++)
+    if (lines[i][0])
+      drawTextBox(lines[i], 14, 66 + i * 24, 212, 23, FONT_HEADER, FONT_HEADER - 1, 1, TextAlign::LEFT,
+                  i == 1 ? C_INFO : C_TEXT, false);
+  drawFooter("1 CŨ 3 MỚI 0 DEBUG", "# THOÁT");
+}
+
+// Temporary: the diagnostic screen closes itself after 2 min without input.
+static void serviceQrDiag() {
+  if (!qrDiagScreen.idleExpired(millis())) return;
+  qrDiagScreen.close();
+  Serial.println("[QR DIAG] idle timeout; screen closed");
+  closeRecoveryMenu();
 }
 
 static void openRecoveryMenu() {
@@ -10835,7 +10915,17 @@ static void closeRecoveryMenu() {
 }
 
 static void handleRecoveryMenuKey(char key) {
-  if (recoveryInfoActive) { recoveryInfoActive = false; drawRecoveryMenu(); return; }
+  if (recoveryInfoActive) {
+    recoveryInfoActive = false;
+    if (key == '8') {   // Thông tin thiết bị > 8: temporary QR diagnostic screen
+      qrDiagScreen.open(millis());
+      Serial.println("[QR DIAG] screen open (scans are NOT dispatched while open)");
+      drawQrDiagScreen();
+      return;
+    }
+    drawRecoveryMenu();
+    return;
+  }
   Serial.printf("[RECOVERY] chon '%c'\n", key);
   switch (key) {
     case '1':   // retry network
@@ -10889,6 +10979,11 @@ void handleKeypadKey(char key) {
 
   if (keypadTestActive) { handleKeypadTestKey(key); return; }
   if (handleSetupEntryWaitKey(key)) return;
+  if (qrDiagScreen.active) {
+    if (qrDiagScreen.key(key, qrDiagRing.count(), millis())) drawQrDiagScreen();
+    else { Serial.println("[QR DIAG] screen closed"); drawRecoveryMenu(); }
+    return;
+  }
   if (recoveryMenuActive) { handleRecoveryMenuKey(key); return; }
 
   if (maintenanceMode) {
@@ -11958,6 +12053,7 @@ void loop() {
     return;  // including the cancel tick: no production touch/key/scan fall-through
   }
   serviceSetupEntry();
+  serviceQrDiag();
   if (setupPortalActive) return;
   if (maintenanceMode) {
     readSerialCommands();   // USB only; restricted to 'maintenance exit'/status/help

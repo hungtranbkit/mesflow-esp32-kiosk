@@ -48,8 +48,12 @@ def test_scan_while_unbound_is_never_silent():
 def test_normal_bound_scan_path_unchanged():
     # bound kiosks skip the bind branch entirely and go straight to lookupQr
     seg = SRC.split("if (!rt.bound && !bindKiosk()) {", 1)[1]
-    after = seg.split("clearRuntimeSelection();", 1)[1][:200]
-    assert "if (!lookupQr(line.c_str(), true)) return;" in after
+    after = seg.split("clearRuntimeSelection();", 1)[1][:1200]
+    # lookup runs right away (keys typed meanwhile are captured, see
+    # test_lookup_latency_contract.py) and a failed lookup still returns
+    assert "const bool lookupOk = lookupQr(line.c_str(), true);" in after
+    assert after.index("lookupQr(line.c_str(), true)") < after.index("if (!lookupOk) return;")
+    assert "bindKiosk" not in after
 
 
 def test_status_reports_block_and_never_auto_changes_identity():

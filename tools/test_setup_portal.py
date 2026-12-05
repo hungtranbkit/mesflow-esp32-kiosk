@@ -35,6 +35,8 @@ PREFIX = r'''
 #include "mesflow_sleep_ota_gate.h"
 #include "mesflow_recovery_hold_policy.h"
 #include "mesflow_setup_entry_policy.h"
+#include "mesflow_qr_diag.h"
+mfqrdiag::Screen qrDiagScreen;
 struct String : std::string {
   using std::string::string;
   String(const std::string& v):std::string(v){}
