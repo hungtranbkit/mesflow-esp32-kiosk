@@ -7718,7 +7718,9 @@ bool lookupQr(const char* qr, bool expectingWorker) {
   JsonObject operation = response["operation"];
   // Never learn (or keep) a terminal operation, nor one whose PO is not
   // running: offline START must not resurrect it. Older servers omit status.
-  const int cacheable = operation["cacheable"].is<bool>() ? (operation["cacheable"].as<bool>() ? 1 : 0) : -1;
+  // Absent (older server) => -1 fallback; present but not a boolean => malformed => do not learn.
+  const int cacheable = operation["cacheable"].isNull() ? -1
+                      : operation["cacheable"].is<bool>() ? (operation["cacheable"].as<bool>() ? 1 : 0) : 0;
   if (!mfws::learnable(operation["status"] | static_cast<const char*>(nullptr),
                        operation["po_status"] | static_cast<const char*>(nullptr), cacheable)) {
     forgetCachedOperation(operation["id"] | 0);

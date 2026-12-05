@@ -121,6 +121,9 @@ class OperationCacheFirmware(unittest.TestCase):
         for key in ("status", "po_status", "alias_flags", "cacheable"):
             self.assertIn(f'filter["operation"]["{key}"] = true;', lookup_fn)
         self.assertIn('operation["cacheable"].is<bool>()', lookup)
+        # A present non-boolean verdict fails closed (0), never falls back to statuses.
+        self.assertIn('? (operation["cacheable"].as<bool>() ? 1 : 0) : 0;', lookup)
+        self.assertIn('operation["cacheable"].isNull() ? -1', lookup)
         self.assertIn('forgetCachedOperation(operation["id"] | 0);', lookup)
         self.assertIn('static_cast<uint32_t>(operation["alias_flags"] | 0)', lookup)
         # Staged replace path unchanged (journal/sessions are separate files).
