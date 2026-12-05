@@ -28,7 +28,7 @@ struct String : std::string {
 };
 size_t strlcpy(char* d, const char* s, size_t n) { std::snprintf(d, n, "%s", s); return std::strlen(s); }
 std::string serialOut;
-struct { void printf(const char* f, ...) { char b[512]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); serialOut += b; } } Serial;
+struct { void printf(const char* f, ...) { char b[512]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); serialOut += b; } void println(const char* s = "") { serialOut += s; serialOut += "\n"; } } Serial;
 std::map<std::string, std::string> nvs;
 std::map<std::string, int> u8;
 std::string failKey;  // a put to this key silently does not stick
@@ -120,7 +120,7 @@ int main() {
   assert(!wifiSlotUsable(4) && nvs["wifi_ssid5"].empty() && nvs["wifi_pass5"].empty());
 
   // 8. Factory reset of Wi-Fi: every password gone, labels back, other keys kept.
-  resetWifiSlotsToFactoryLabels();
+  assert(resetWifiSlotsToFactoryLabels());
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) assert(!wifiSlotUsable(k) && !wifiPassBuf(k)[0]);
   assert(nvs["wifi_pass"].empty() && nvs["wifi_pass2"].empty() && nvs["wifi_ssid4"] == "KIMEXVN-OFFICE");
   assert(nvs["server"] == "https://fixture.example" && nvs["device_id"] == "FIXTURE-1");
@@ -190,7 +190,7 @@ def test_wifi_slot_firmware_paths(tmp_path):
         "static bool persistWifiMeta(Preferences& p) {",
         "static void migrateWifiSlotsInNvs() {",
         "static bool setWifiSlotFromRequest(",
-        "static void resetWifiSlotsToFactoryLabels() {",
+        "static bool resetWifiSlotsToFactoryLabels() {",
         "static bool setFactoryGroupPassword(const String& password, String& error) {")]
     cpp = tmp_path / "slots.cpp"
     cpp.write_text(PREFIX.replace("#include <map>", "#include <map>\n#include <vector>") + globals_ + keys + "\n" + "\n".join(parts) + MAIN)
