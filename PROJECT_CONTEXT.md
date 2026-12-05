@@ -1,5 +1,34 @@
 # ESP Kiosk project context
 
+## Latest handoff (2026-12-05, opt-in factory Wi-Fi default for private internal Kimex builds)
+- Branch `feat/wifi-factory-default-opt-in-20261205` (worktree `~/workspace/.worktrees/esp-wifi-factory-default-20261205`), code commit `2bee05b379`, based on `4847dd3` per owner. It is stacked on PR #77 (`fix/wifi-five-slot-factory-defaults-20261205`). #77 later added `a4caa5b`, which conflicts only on the `.github/workflows/esp-ota-ci.yml` pytest list line (keep both test files when rebasing).
+- **Opt-in:** `MESFLOW_INTERNAL_WIFI_DEFAULT=1 ./scripts/build-serial-release.sh <serial-profile>`.
+  - The value must be exactly `0` or `1`. The build is serial-only (refused in OTA mode) and refused when `CI`/`GITHUB_ACTIONS` is set.
+  - Output goes to `dist/private-internal-wifi/`. The build id gets the `.kimex-wifi` suffix and the manifest says `distribution: PRIVATE-LOCAL-USB-ONLY`.
+  - Requires the git-ignored `esp/wifi_defaults.local.h`: regular file, 0600, owned by you, untracked. The tracked template `esp/wifi_defaults.local.h.template` holds a placeholder only.
+  - `MESFLOW_BUILD_TAG` is refused (the tag is fixed).
+- **Compile gate:** `esp/mesflow_factory_wifi_default.h`.
+  - Fails closed if the header or define is missing, the value is the placeholder or is not 8–63 printable ASCII, or the build id is untagged.
+  - Public builds never include the local header.
+  - Internal builds embed `MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT:do-not-distribute`. It must stay referenced (`FACTORY_WIFI_DEFAULT_NOTICE` in the boot log), or `--gc-sections` drops it. The build script asserts its presence/absence per mode, and `tools/verify_ota_release.py` rejects it.
+- **Firmware** (`applyFactoryWifiDefaultOnce` in `esp/mesflow_app.cpp`, policy `mfwifi::applyFactoryDefault`):
+  - One-shot: NVS `wifi_fdef=1`.
+  - Fills only fresh factory-label slots: slot ≥ 3, exact label, empty password, not provisioned.
+  - `resetWifiSlotsToFactoryLabels` (used by clear-wifi, clear-config, factory-reset and the remote factory-reset) always sets `wifi_fdef=1`, so the default is never restored.
+  - USB-only `wifi-kimex-default confirm` re-applies it on explicit intent.
+  - Never logs the password.
+  - Known limit: firmware older than this did not write `wifi_fdef` on clears.
+- **Verified:**
+  - `tools/test_factory_wifi_default.py`: 28 passed.
+  - CI-selected pytest set: 263 passed + 31 subtests.
+  - CI unittest modules: 54 tests OK (1 expected failure, pre-existing).
+  - 30/30 host C++ tests.
+  - Mutation checks: removing the clear-marker write or the preserve check fails the harness.
+- **Locked builds at 2bee05b379** (hugeapp-serial):
+  - Public: app 1,536,752 B, sha256 `35c3e21e…227ca1c8`. No marker and no dummy, even with a dummy header present on disk.
+  - Internal (synthetic `dummy-test-pass-0000`): app 1,538,128 B, sha256 `a6dd0c62…0981cc89`. Marker present, dummy extractable as plain bytes (documented). The dummy header and private output were deleted afterwards.
+- **Not done:** nothing flashed, no real credential handled, no OTA/deploy. The A/B flash session (`task-artifacts/esp-ab-4847dd3-20261205`, worktree `esp-wifi-slots-20261205`) was not touched. Docs: `docs/FACTORY_WIFI_PROVISIONING.md` (internal-build section).
+
 ## Latest handoff (2026-12-05, -44 "MA CHUA CO CACHE" root cause — draft PR #74)
 - Branch `fix/legacy-qr-ascii-projection-cache-20261205` @ 0f342c2, draft PR #74. Header-only change in `esp/mesflow_operation_cache.h`: `projectionMatches` + `ambiguousAliases` bit 2 (no cache ABI change).
 - Root cause (bench kiosk on main 97bd6f3): the scanner delivered the printable-ASCII projection of a stored non-ASCII legacy `WF|OP|` QR. The server accepts that alias (MESFlow migration 0059) and `/api/lookup` returned 200. But START is local-first (`startSession` → `offlineLookupOperationAndStart`) and re-resolved the scanned text with exact `strcmp` against the learned UTF-8 QR/code → -44. The old host test asserted NOT_FOUND for the projection; it now asserts parity with the server.
