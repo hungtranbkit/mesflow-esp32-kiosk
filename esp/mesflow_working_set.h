@@ -88,7 +88,8 @@ inline bool isoUtcKey(const char* t, char (&key)[27]) {
     return false;
   auto num2 = [t](size_t at) { return (t[at] - '0') * 10 + (t[at + 1] - '0'); };
   const int year = num2(0) * 100 + num2(2), month = num2(5), day = num2(8);
-  if (month < 1 || month > 12 || day < 1 || num2(11) > 23 || num2(14) > 59 || num2(17) > 59) return false;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || num2(11) > 23 || num2(14) > 59 || num2(17) > 59)
+    return false;  // year 0000 is not a datetime
   static const uint8_t kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
   const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
   if (day > kDays[month - 1] + (month == 2 && leap ? 1 : 0)) return false;
