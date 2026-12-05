@@ -64,7 +64,7 @@ class Jc4827FullAppContractTests(unittest.TestCase):
 
     def test_firmware_version_and_legacy_profile_are_not_replaced(self):
         source = (ROOT / "esp/mesflow_app.cpp").read_text()
-        self.assertIn('#define FW_VERSION "5.6.18"', source)
+        self.assertIn('#define FW_VERSION "5.6.19"', source)
         self.assertIn('#define TFT_BL   45', source)
         self.assertIn('#define SCANNER_RX_PIN 44', source)
         self.assertIn("Adafruit_ILI9341", source)
