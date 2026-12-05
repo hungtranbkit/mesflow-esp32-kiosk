@@ -14,4 +14,6 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_operation_cache.cpp -o /tmp/test_operation_cache
           /tmp/test_operation_cache
+          g++ -std=c++17 -Wall -Wextra -Werror -I esp tests/host/test_working_set.cpp -o /tmp/test_working_set
+          /tmp/test_working_set
           python3 -m unittest tools.test_operation_cache_firmware -v

@@ -211,6 +211,19 @@ int main() {
   assert(!offlineLookupOperationAndStart("WF|OP|9001 - DEMO CHAIR ( GH C TAY ) OP01"));
   assert(events.empty() && sequence==0);
 
+  // Online learn keeps the SERVER's global ambiguity evidence (#75 review):
+  // the lookup said the code alias is ambiguous somewhere we cannot see.
+  reset(); cacheOperationNow("WF|OPID|83030",83030,"SHARED","Cut","PO1","PART1",2);
+  assert(resolveCachedOperation("WF|OP|SHARED")==mfoc::AMBIGUOUS);
+  assert(resolveCachedOperation("WF|OPID|83030")>=0);
+  // A terminal op reported online is forgotten; journal bytes untouched.
+  reset(); learn(); assert(offlineLookupOperationAndStart("WF|OPID|83001"));
+  const auto journal=disk[EVENT_LOG_FILE]; const auto sessions=offlineSessionCount;
+  forgetCachedOperation(83001);
+  assert(!findCachedOperation("WF|OPID|83001") && operationCacheCount==0);
+  assert(disk[EVENT_LOG_FILE]==journal && offlineSessionCount==sessions);
+  forgetCachedOperation(99999); forgetCachedOperation(0);   // unknown/invalid: no-op
+
   // Multiple v1 records are all migrated; corrupt entries and incomplete tails
   // are skipped without altering the source file or unrelated stored data.
   reset(); old.cachedEpoch=123; sealObject(old); put(OP_CACHE_FILE,old);

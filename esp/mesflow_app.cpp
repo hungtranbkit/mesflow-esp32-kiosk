@@ -37,6 +37,7 @@
 #include <strings.h>
 #include "mesflow_ota_policy.h"
 #include "mesflow_operation_cache.h"
+#include "mesflow_working_set.h"
 #include "mesflow_keypad_policy.h"
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_qr_policy.h"
@@ -1507,6 +1508,7 @@ uint8_t offlineSyncFailures = 0;
 uint32_t offlineNextSyncAt = 0;
 uint32_t lastOfflineSyncEpoch = 0;
 uint32_t lastCatalogAutoRefreshAt = 0, lastCatalogAutoAttemptAt = 0;
+char lastWorkingSetGeneratedAt[40] = "";  // RAM only: a reboot accepts any fresh REPLACE
 bool offlineMode = false, fsReady = false, offlineBuffersReady = false;
 bool offlineJournalHealthy = true;
 bool pendingOfflineCountCacheValid = false;
@@ -1737,7 +1739,7 @@ void cacheWorkerNow(const char* qr, const char* code, const char* name) {
   w.cachedEpoch=currentEpoch(); if(!w.cachedEpoch) w.cachedEpoch=1; sealObject(w); saveArray(WORKER_CACHE_FILE,workerCache,workerCacheCount);
 }
 void cacheOperationNow(const char* qr, int operationId, const char* code,
-                       const char* name, const char* po, const char* part) {
+                       const char* name, const char* po, const char* part, uint32_t serverAlias = 0) {
   if (!fsReady || !offlineBuffersReady || !qr || !qr[0]) return;
   CachedOperation incoming{};
   mfoc::copyIdentity(incoming.qr, qr);
@@ -1764,6 +1766,8 @@ void cacheOperationNow(const char* qr, int operationId, const char* code,
       mfoc::noteCollisions(incoming, operationCache[idx]);
     }
   } else incoming.ambiguousAliases = operationCache[idx].ambiguousAliases;
+  // Server evidence (lookup alias_flags) covers rows this device never saw.
+  incoming.ambiguousAliases |= serverAlias & 7U;
   operationCache[idx] = incoming;
   for (uint16_t i = 0; i < operationCacheCount; ++i) {
     if (i != idx) {
@@ -1773,6 +1777,16 @@ void cacheOperationNow(const char* qr, int operationId, const char* code,
     }
   }
   sealObject(operationCache[idx]);
+  saveArray(OP_CACHE_FILE, operationCache, operationCacheCount);
+}
+// Drop one row by immutable id (online lookup says it is terminal).
+void forgetCachedOperation(int operationId) {
+  if (!fsReady || !offlineBuffersReady || operationId <= 0) return;
+  uint16_t w = 0;
+  for (uint16_t i = 0; i < operationCacheCount; ++i)
+    if (operationCache[i].operationId != operationId) operationCache[w++] = operationCache[i];
+  if (w == operationCacheCount) return;
+  operationCacheCount = w;
   saveArray(OP_CACHE_FILE, operationCache, operationCacheCount);
 }
 CachedWorker* findCachedWorker(const char* qr){for(uint16_t i=0;i<workerCacheCount;i++)if(!strcmp(workerCache[i].qr,qr))return &workerCache[i];return nullptr;}
@@ -4551,6 +4565,7 @@ struct CatalogJobInput {
   uint16_t workerCapacity = 0;
   uint16_t operationCapacity = 0;
   uint32_t allocCaps = 0;
+  char lastGeneratedAt[40] = "";     // working-set payload applied last (stale guard)
   void (*kick)() = nullptr;           // loopTask WDT feed (sync path only)
   mfcatjob::Owner* owner = nullptr;   // progress + cooperative cancel
 };
@@ -4568,6 +4583,7 @@ struct CatalogJobOutput {
   uint16_t workersJson = 0, operationsJson = 0;
   uint32_t elapsedMs = 0, freeHeapBefore = 0, freeHeapAfter = 0, freePsramBefore = 0, freePsramAfter = 0;
   char revision[sizeof(offlineSnapshotRevision)] = "unknown";
+  char generatedAt[40] = "";
   CachedWorker* workers = nullptr;
   CachedOperation* operations = nullptr;
   uint16_t workerCount = 0, operationCount = 0;
@@ -4747,7 +4763,11 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   filter["operations"][0]["part"] = true;
   // Server-owned working set (MESFlow kiosk_working_set). Same row keys plus
   // the server's alias evidence; older servers simply omit the object.
+  filter["generated_at"] = true;
   filter["working_set"]["mode"] = true;
+  filter["working_set"]["schema"] = true;
+  filter["working_set"]["capacity"] = true;
+  filter["working_set"]["selected_total"] = true;
   filter["working_set"]["seq"] = true;
   filter["working_set"]["revision"] = true;
   filter["working_set"]["eligible_total"] = true;
@@ -4832,6 +4852,9 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
     catalogJobLog(out, "CATDBG working_set seq=%u eligible=%u selected=%u cap=%u",
                   static_cast<unsigned>(workingSet["seq"] | 0), static_cast<unsigned>(workingSet["eligible_total"] | 0),
                   static_cast<unsigned>(operations.size()), static_cast<unsigned>(in.operationCapacity));
+  bool validateWorkingSetReplace(const CatalogJobInput&, CatalogJobOutput&, JsonDocument&, JsonObject,
+                                 JsonArray, const char*);  // defined below, noinline
+  if (serverWorkingSet && !validateWorkingSetReplace(in, out, doc, workingSet, operations, tempPath)) return;
   safeCopy(out.revision, sizeof(out.revision), doc["revision"] | "unknown");
   out.workersJson = workers.size();
   out.operationsJson = operations.size();
@@ -4922,6 +4945,56 @@ static void runCatalogJob(const CatalogJobInput& in, CatalogJobOutput& out) {
   catalogJobStage(out, "staged");
 }
 
+// Kept out of runCatalogJob's frame (noinline) so its locals are not live on
+// the catalog task stack while TLS runs in the caller.
+bool __attribute__((noinline)) validateWorkingSetReplace(
+    const CatalogJobInput& in, CatalogJobOutput& out, JsonDocument& doc, JsonObject workingSet,
+    JsonArray operations, const char* tempPath) {
+    // Whole-or-nothing: validate metadata and EVERY row before anything is
+    // staged. A rejected REPLACE keeps the previous cache (and never touches
+    // the journal or offline sessions, which live in other files).
+    mfws::Meta meta;
+    meta.mode = workingSet["mode"] | "";
+    meta.schema = workingSet["schema"] | 0L;
+    meta.revision = workingSet["revision"] | "";
+    meta.capacity = workingSet["capacity"] | -1L;
+    meta.selectedTotal = workingSet["selected_total"] | -1L;
+    meta.rows = operations.isNull() ? 0 : operations.size();
+    meta.generatedAt = doc["generated_at"] | "";
+    mfws::Verdict verdict = operations.isNull() ? mfws::Verdict::COUNT_MISMATCH
+                                                : mfws::checkMeta(meta, in.operationCapacity, in.lastGeneratedAt);
+    int32_t* ids = nullptr;
+    if (verdict == mfws::Verdict::OK && meta.rows) {
+      ids = static_cast<int32_t*>(heap_caps_malloc(meta.rows * sizeof(int32_t), in.allocCaps));
+      if (!ids) { LittleFS.remove(tempPath); catalogJobFail(out, "fail-working-set-alloc", "Khong cap phat kiem tra working set"); return false; }
+      size_t n = 0;
+      for (JsonObject x : operations) {
+        mfws::Row r;
+        r.id = x["id"] | 0L;
+        r.qr = x["qr"] | "";
+        r.code = x["code"] | "";
+        r.station = x["station_code"] | "";
+        r.hasAlias = x["alias_flags"].is<long>();
+        r.alias = x["alias_flags"] | -1L;
+        verdict = mfws::checkRow(r, in.stationCode, sizeof(CachedOperation::qr));
+        if (verdict != mfws::Verdict::OK) break;
+        ids[n++] = static_cast<int32_t>(r.id);
+      }
+      if (verdict == mfws::Verdict::OK && mfws::hasDuplicate(ids, n)) verdict = mfws::Verdict::DUPLICATE_ID;
+    }
+    if (ids) heap_caps_free(ids);
+    if (verdict != mfws::Verdict::OK) {
+      LittleFS.remove(tempPath);
+      char why[96];
+      snprintf(why, sizeof(why), "Working set bi tu choi: %s (rows=%u cap=%u)", mfws::name(verdict),
+               static_cast<unsigned>(meta.rows), static_cast<unsigned>(in.operationCapacity));
+      catalogJobFail(out, "fail-working-set-invalid", why);
+      return false;
+    }
+    safeCopy(out.generatedAt, sizeof(out.generatedAt), meta.generatedAt);
+    return true;
+}
+
 static mfcatjob::Owner catalogJobOwner;
 static CatalogJobInput catalogJobInput;     // owned per mfcatjob::Owner state
 static uint32_t catalogJobServerGeneration = 0;  // serverChangeGeneration when the job was prepared
@@ -4952,6 +5025,7 @@ static bool prepareCatalogJob(CatalogJobInput& in, CatalogJobOutput& out, void (
   safeCopy(in.wifiSsid, sizeof(in.wifiSsid), WIFI_SSID);
   in.workerCapacity = workerCacheCapacity;
   in.operationCapacity = operationCacheCapacity;
+  safeCopy(in.lastGeneratedAt, sizeof(in.lastGeneratedAt), lastWorkingSetGeneratedAt);
   const bool usePsram = psramFound() && ESP.getFreePsram() > 256U * 1024U;
   in.allocCaps = usePsram ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   in.kick = kick;
@@ -5011,6 +5085,7 @@ static bool applyCatalogJob(CatalogJobOutput& out, String& message, uint16_t& wo
   if (oldWorkers) heap_caps_free(oldWorkers);
   if (oldOperations) heap_caps_free(oldOperations);
   safeCopy(offlineSnapshotRevision, sizeof(offlineSnapshotRevision), out.revision);
+  if (out.generatedAt[0]) safeCopy(lastWorkingSetGeneratedAt, sizeof(lastWorkingSetGeneratedAt), out.generatedAt);
   prefs.begin("mesflow", false); prefs.putString("snap_rev", offlineSnapshotRevision); prefs.end();
   workersLoaded = workerCacheCount; operationsLoaded = operationCacheCount;
   catalogDebug.workersLoaded = workersLoaded;
@@ -7617,6 +7692,15 @@ bool lookupQr(const char* qr, bool expectingWorker) {
   }
 
   JsonObject operation = response["operation"];
+  // Never learn (or keep) a terminal operation, nor one whose PO is not
+  // running: offline START must not resurrect it. Older servers omit status.
+  if (!mfws::learnable(operation["status"] | static_cast<const char*>(nullptr),
+                       operation["po_status"] | static_cast<const char*>(nullptr))) {
+    forgetCachedOperation(operation["id"] | 0);
+    setError(409, "CONG DOAN DA DONG");
+    emitActionEvent("OPERATION_REJECTED", "API_RESULT", "REJECTED", 409, millis() - actionStartedAt, rt.lastError);
+    return false;
+  }
   rt.operationId = operation["id"] | 0;
   rt.hasOperation = true;
   safeCopy(rt.operationQr, sizeof(rt.operationQr), qr);
@@ -7626,7 +7710,8 @@ bool lookupQr(const char* qr, bool expectingWorker) {
   safeCopy(rt.part, sizeof(rt.part), operation["part"] | "");
   cacheOperationNow(operation["qr"] | qr, rt.operationId,
                     operation["code"] | operation["operation_code"] | "",
-                    rt.operationName, rt.po, rt.part);
+                    rt.operationName, rt.po, rt.part,
+                    static_cast<uint32_t>(operation["alias_flags"] | 0));
   setUi(UiState::OPERATION_OK);
   emitActionEvent("OPERATION_ACCEPTED", "API_RESULT", "SUCCESS", 200, millis() - actionStartedAt);
   return true;

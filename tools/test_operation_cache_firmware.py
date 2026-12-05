@@ -84,6 +84,27 @@ class OperationCacheFirmware(unittest.TestCase):
         self.assertIn('incoming.ambiguousAliases |= static_cast<uint32_t>(x["alias_flags"] | 0) & 7U;', job)
         # Capacity is still enforced locally; the server bound is not trusted.
         self.assertIn('if (operationCacheCount < operationCacheCapacity) operationCache[operationCacheCount++] = incoming;', job)
+        # Whole-or-nothing validation happens before ANY row is staged, and a
+        # rejection removes the temp body and fails the job (old cache kept).
+        helper = between("bool __attribute__((noinline)) validateWorkingSetReplace(",
+                         "static mfcatjob::Owner catalogJobOwner;")
+        self.assertIn('mfws::checkMeta(meta, in.operationCapacity, in.lastGeneratedAt)', helper)
+        self.assertIn('mfws::checkRow(r, in.stationCode, sizeof(CachedOperation::qr))', helper)
+        self.assertIn('mfws::hasDuplicate(ids, n)', helper)
+        self.assertIn('catalogJobFail(out, "fail-working-set-invalid", why);', helper)
+        call = job.index('if (serverWorkingSet && !validateWorkingSetReplace(')
+        self.assertLess(call, job.index('CachedOperation* operationCache = out.operations;'))
+        for key in ("schema", "capacity", "selected_total"):
+            self.assertIn(f'filter["working_set"]["{key}"] = true;', job)
+        self.assertIn('filter["generated_at"] = true;', job)
+        # The catalog job never touches the journal or offline sessions.
+        for name in ("EVENT_LOG_FILE", "SESSION_FILE", "saveOfflineSessions"):
+            self.assertNotIn(name, job)
+        # Online learn: refuse+forget terminal ops, keep server alias evidence.
+        lookup = SOURCE.split('JsonObject operation = response["operation"];', 1)[1][:1600]
+        self.assertLess(lookup.index('mfws::learnable('), lookup.index('cacheOperationNow('))
+        self.assertIn('forgetCachedOperation(operation["id"] | 0);', lookup)
+        self.assertIn('static_cast<uint32_t>(operation["alias_flags"] | 0)', lookup)
         # Staged replace path unchanged (journal/sessions are separate files).
         self.assertIn('saveArray(OP_CACHE_STAGED_FILE, operationCache, operationCacheCount)', job)
 

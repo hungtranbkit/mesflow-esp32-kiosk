@@ -120,6 +120,7 @@ char SERVER_BASE[192] = "https://dev.mesflow.net/";
 char STATION_CODE[40] = "LASER-01"; char DEVICE_ID[48] = "ESP32-KIOSK-001"; char DEVICE_UUID[40] = "fc0c33a9";
 char WIFI_SSID[33] = "panda";
 struct Rt { char kioskToken[128] = "tok"; } rt;
+char lastWorkingSetGeneratedAt[40] = "";
 bool fsReady = true, offlineBuffersReady = true;
 bool allocateOfflineBuffers() { return true; }
 uint16_t workerCacheCapacity = 160, operationCacheCapacity = 320;
