@@ -3067,13 +3067,22 @@ static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const St
   }
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
-  bool ok = opened && persistWifiSlot(p, k) && persistWifiMeta(p);
+  // Never a provisioned bit over empty credentials after a power loss:
+  // a bit being SET is written after the credentials (as the group setter);
+  // a bit being CLEARED (clear / open->none) is written before them.
+  // An incomplete rollback is reported, never hidden.
+  const bool clearingBit = (oldMask & (1u << k)) && !(wifiProvisioned & (1u << k));
+  bool ok = opened && (clearingBit ? (persistWifiMeta(p) && persistWifiSlot(p, k))
+                                   : (persistWifiSlot(p, k) && persistWifiMeta(p)));
   if (!ok) {
     strlcpy(wifiSsidBuf(k), oldSsid, mfwifi::SSID_CAP);
     strlcpy(wifiPassBuf(k), oldPass, mfwifi::PASS_CAP);
     wifiProvisioned = oldMask;
-    if (opened) { persistWifiSlot(p, k); persistWifiMeta(p); }
-    error = "Wi-Fi slot write failed; previous value kept";
+    bool rollbackOk = opened;
+    if (opened && !persistWifiSlot(p, k)) rollbackOk = false;
+    if (opened && !persistWifiMeta(p)) rollbackOk = false;
+    error = rollbackOk ? "Wi-Fi slot write failed; previous value kept"
+                       : "Wi-Fi slot write failed AND rollback incomplete; re-run before reboot";
   }
   if (opened) p.end();
   return ok;
@@ -3111,17 +3120,30 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
   bool ok = opened;
+  // Credentials FIRST, provisioned mask LAST. After a power loss at any point:
+  // first provision -> the new slots stay unprovisioned (never joined: the
+  // pre-provisioning state, re-run to finish); re-provision -> the slots keep
+  // their old mask bits and hold the old or new group password, both valid
+  // while the rotation procedure keeps the old one on the APs. Never a bit
+  // set over empty credentials (that would be an open-network attempt).
   for (int8_t i = 0; ok && i < mfwifi::FACTORY_LABEL_COUNT; ++i) ok = persistWifiSlot(p, target[i]);
-  if (ok) ok = persistWifiMeta(p);
+  ok = ok && persistWifiMeta(p);
   if (!ok) {
-    for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {
+    // Restore RAM and NVS; a rollback write that fails is REPORTED, never
+    // hidden, so the USB tool stops and the operator re-runs provisioning.
+    // (Power loss mid-write: each Kimex slot holds the old or the new group
+    // password; the rotation procedure keeps the old one valid until every
+    // board is re-provisioned, so a mixed state still connects.)
+    bool rollbackOk = opened;
+    for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {   // slots first, mask last (reverse order)
       strlcpy(wifiSsidBuf(target[i]), oldSsid[i], mfwifi::SSID_CAP);
       strlcpy(wifiPassBuf(target[i]), oldPass[i], mfwifi::PASS_CAP);
-      if (opened) persistWifiSlot(p, target[i]);
+      if (opened && !persistWifiSlot(p, target[i])) rollbackOk = false;
     }
     wifiProvisioned = oldMask;
-    if (opened) persistWifiMeta(p);
-    error = "Wi-Fi save failed; previous settings kept";
+    if (opened && !persistWifiMeta(p)) rollbackOk = false;
+    error = rollbackOk ? "Wi-Fi save failed; previous settings kept"
+                       : "Wi-Fi save failed AND rollback incomplete; re-run provisioning before reboot";
   }
   if (opened) p.end();
   return ok;
@@ -9098,7 +9120,8 @@ static void clearNamespace(const char* name) {
 
 // Clears every stored Wi-Fi password: primary empty (setup portal on boot),
 // factory labels back in slots 3+ unprovisioned. Only Wi-Fi keys are written.
-static void resetWifiSlotsToFactoryLabels() {
+// Returns false if any NVS write failed: callers must not claim "cleared".
+static bool resetWifiSlotsToFactoryLabels() {
   char ss[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP] = {};
   char pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP] = {};
   uint8_t provisioned = 0;
@@ -9109,10 +9132,14 @@ static void resetWifiSlotsToFactoryLabels() {
   }
   wifiProvisioned = provisioned;
   Preferences temp;
-  if (!temp.begin("mesflow_cfg", false)) return;
-  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) persistWifiSlot(temp, k);
-  persistWifiMeta(temp);
+  if (!temp.begin("mesflow_cfg", false)) return false;
+  // Bits being cleared go FIRST (then the erased credentials): a power loss
+  // can never leave a provisioned bit over an erased password.
+  bool ok = persistWifiMeta(temp);
+  for (int8_t k = 0; ok && k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(temp, k);
   temp.end();
+  if (!ok) Serial.println("[WIFI] RESET FAILED: NVS write error; stored Wi-Fi may be unchanged");
+  return ok;
 }
 
 static void forceSetupOnNextBoot() {
@@ -9123,7 +9150,10 @@ static void forceSetupOnNextBoot() {
 
 static void consoleClearWifi() {
   Serial.println("[CONSOLE] Dang xoa WiFi...");
-  resetWifiSlotsToFactoryLabels();
+  if (!resetWifiSlotsToFactoryLabels()) {
+    Serial.println("[CONSOLE] XOA WIFI THAT BAI (NVS). Khong reboot; thu lai.");
+    return;
+  }
   Serial.println("[CONSOLE] Da xoa WiFi. Reboot vao Setup Portal.");
   delay(700);
   ESP.restart();

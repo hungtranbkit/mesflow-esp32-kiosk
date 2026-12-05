@@ -139,3 +139,30 @@ def test_app_only_ota_never_writes_wifi_or_config_namespace():
     assert "U_SPIFFS" not in body
     for forbidden in ('"mesflow_cfg"', "wifi_ssid", "wifi_pass", "wifi_prov", ".clear()", "nvs_erase"):
         assert forbidden not in body
+
+
+def test_group_write_credentials_before_mask_and_reports_rollback():
+    # Review #77: never a provisioned bit over empty credentials after power loss.
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    fn = src[src.index("static bool setFactoryGroupPassword("):]
+    fn = fn[:fn.index("\nbool loadDeviceConfig()")]
+    assert fn.index("ok = persistWifiSlot(p, target[i]);") < fn.index("ok = ok && persistWifiMeta(p);")
+    assert "rollback incomplete" in fn and "rollbackOk = false" in fn
+
+
+def test_slot_write_credentials_first_and_reports_rollback():
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    fn = src[src.index("static bool setWifiSlotFromRequest("):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "clearingBit ? (persistWifiMeta(p) && persistWifiSlot(p, k))" in fn
+    assert ": (persistWifiSlot(p, k) && persistWifiMeta(p))" in fn
+    assert "rollback incomplete" in fn and "rollbackOk = false" in fn
+
+
+
+def test_reset_clears_mask_before_erasing_credentials():
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    fn = src[src.index("static bool resetWifiSlotsToFactoryLabels() {"):]
+    fn = fn[:fn.index("\n}\n")]
+    assert fn.index("bool ok = persistWifiMeta(temp);") < fn.index("ok = persistWifiSlot(temp, k);")
+    assert "return ok;" in fn

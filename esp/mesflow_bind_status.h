@@ -18,8 +18,22 @@ enum class Block : unsigned char {
   REFUSED_OTHER,       // any other 401/403 from connect
 };
 
+// The server's identity guard answers 403 FORBIDDEN with exactly these texts
+// (mesflow web/execution.py, PermissionDeniedError / connect):
+//   "Kiosk '<device>' đang ở trạng thái <STATUS> -- liên hệ quản trị viên ..."
+//   "Kiosk '<device>' chưa được đăng ký. Đăng ký và duyệt ..."
+//   "Kiosk '<device>' đã kích hoạt -- cần đúng kiosk token hiện tại ..."
+// Only these exact shapes count. Many unrelated 403/409 texts also contain
+// "trạng thái" (status): a loose match could unbind a working kiosk.
+inline bool kioskMessageHas(const char* m, const char* afterDeviceQuote) {
+  static const char kPrefix[] = "Kiosk '";
+  if (std::strncmp(m, kPrefix, sizeof(kPrefix) - 1) != 0) return false;
+  const char* close = std::strchr(m + sizeof(kPrefix) - 1, '\'');
+  return close && std::strncmp(close + 1, afterDeviceQuote, std::strlen(afterDeviceQuote)) == 0;
+}
+
 // `error` / `message` are the JSON fields of the refusal (may be null).
-// Explicit codes win; the Vietnamese messages are what production sends today.
+// Explicit codes win; otherwise only the exact production texts above.
 inline Block classify(int httpStatus, const char* error, const char* message) {
   if (httpStatus != 401 && httpStatus != 403) return Block::NONE;
   const char* e = error ? error : "";
@@ -27,10 +41,11 @@ inline Block classify(int httpStatus, const char* error, const char* message) {
   if (std::strcmp(e, "KIOSK_ENROLLMENT_PENDING") == 0) return Block::NONE;  // has its own screen
   if (std::strcmp(e, "KIOSK_REAPPROVAL_REQUIRED") == 0) return Block::REAPPROVAL;
   if (std::strcmp(e, "KIOSK_DISABLED") == 0) return Block::LOCKED;
-  if (std::strcmp(e, "KIOSK_NOT_REGISTERED") == 0) return Block::NOT_REGISTERED;
-  if (std::strstr(m, "đã kích hoạt")) return Block::REAPPROVAL;
-  if (std::strstr(m, "chưa được đăng ký")) return Block::NOT_REGISTERED;
-  if (std::strstr(m, "trạng thái")) return Block::LOCKED;
+  if (std::strcmp(e, "KIOSK_NOT_REGISTERED") == 0 || std::strcmp(e, "KIOSK_NOT_FOUND") == 0 ||
+      std::strcmp(e, "KIOSK_UNKNOWN") == 0) return Block::NOT_REGISTERED;
+  if (kioskMessageHas(m, " đã kích hoạt")) return Block::REAPPROVAL;
+  if (kioskMessageHas(m, " chưa được đăng ký")) return Block::NOT_REGISTERED;
+  if (kioskMessageHas(m, " đang ở trạng thái ")) return Block::LOCKED;
   return Block::REFUSED_OTHER;
 }
 
@@ -58,7 +73,7 @@ inline const char* title(Block b) {
 inline const char* instruction(Block b) {
   switch (b) {
     case Block::REAPPROVAL:
-      return "QL: Trạm kiosk > đặt Chờ duyệt";
+      return "QL: Thu hồi & ĐK lại, duyệt mã";
     case Block::LOCKED:
       return "QL: Trạm kiosk > mở khóa";
     case Block::NOT_REGISTERED:
@@ -69,12 +84,16 @@ inline const char* instruction(Block b) {
   }
 }
 
-// A heartbeat 403 that names the identity state (PENDING/DISABLED/unknown)
+// A heartbeat 403 that names the identity state (PENDING/DISABLED/unknown/needs re-approval)
 // means the stored token no longer works: drop the in-RAM bound flag so the
 // background bind runs and shows the enrollment code or the block screen.
 // A generic 403 (or one that cannot be classified) never unbinds a kiosk.
 inline bool heartbeatRevokesBinding(int httpStatus, Block b) {
-  return httpStatus == 403 && (b == Block::LOCKED || b == Block::NOT_REGISTERED);
+  // REAPPROVAL too (review #81 round 2): the server says the stored token is no
+  // longer accepted; keeping rt.bound would leave the kiosk silently unusable.
+  // Classification is exact (codes / exact server texts), so a generic 403
+  // still never unbinds.
+  return httpStatus == 403 && (b == Block::LOCKED || b == Block::NOT_REGISTERED || b == Block::REAPPROVAL);
 }
 
 // A scan while blocked must never be silently dropped: it is answered by the

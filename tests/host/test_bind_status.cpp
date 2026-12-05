@@ -12,7 +12,7 @@ int main() {
                        "Nếu mất token, quản trị viên phải cấp lại qua /kiosk-management.";
   assert(classify(403, "FORBIDDEN", active) == Block::REAPPROVAL);
   assert(std::strcmp(title(Block::REAPPROVAL), "CẦN DUYỆT LẠI") == 0);
-  assert(std::strstr(instruction(Block::REAPPROVAL), "Chờ duyệt"));
+  assert(std::strstr(instruction(Block::REAPPROVAL), "Thu hồi & ĐK lại"));
   // Other production refusals of /api/kiosk/connect.
   assert(classify(403, "FORBIDDEN", "Kiosk 'x' đang ở trạng thái DISABLED -- chỉ quản trị viên mới có thể kích hoạt lại.") == Block::LOCKED);
   assert(classify(403, "FORBIDDEN", "Kiosk 'x' chưa được đăng ký. Đăng ký và duyệt qua /kiosk-management trước khi sử dụng.") == Block::NOT_REGISTERED);
@@ -39,6 +39,24 @@ int main() {
   assert(heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", pending)));
   assert(heartbeatRevokesBinding(403, Block::NOT_REGISTERED));
   assert(!heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", "CSRF origin refused")));  // generic 403
+  // Review #81 P1: unrelated 403s that merely mention "trạng thái"/"đã kích hoạt"
+  // must never classify as an identity state (and so never unbind).
+  for (const char* m : {"Quyền hoặc trạng thái tài khoản đã thay đổi. Đăng nhập lại.",
+                        "Operation OP-12 đang ở trạng thái DONE, không thể bắt đầu",
+                        "Tài khoản chưa được đăng ký quyền này", "Ca đã kích hoạt", "Kiosk chưa có khóa",
+                        "Kiosk 'x", "Kiosk 'x'đang ở trạng thái DISABLED"}) {
+    assert(classify(403, "FORBIDDEN", m) == Block::REFUSED_OTHER);
+    assert(!heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", m)));
+  }
+  // Review #81 round 2: an explicit re-approval refusal on heartbeat re-binds (shows the screen).
+  assert(heartbeatRevokesBinding(403, classify(403, "KIOSK_REAPPROVAL_REQUIRED", "")));
+  assert(heartbeatRevokesBinding(403, classify(403, "FORBIDDEN", active)));
+  assert(!heartbeatRevokesBinding(401, Block::REAPPROVAL) && !heartbeatRevokesBinding(403, Block::REFUSED_OTHER));
+  assert(std::strstr(instruction(Block::REAPPROVAL), "Thu hồi & ĐK lại") != nullptr);
+  // Review #81 P2: explicit unknown-identity codes.
+  for (const char* code : {"KIOSK_NOT_REGISTERED", "KIOSK_NOT_FOUND", "KIOSK_UNKNOWN"}) {
+    assert(classify(403, code, "") == Block::NOT_REGISTERED && heartbeatRevokesBinding(403, Block::NOT_REGISTERED));
+  }
   assert(!heartbeatRevokesBinding(403, Block::NONE));
   assert(!heartbeatRevokesBinding(500, Block::LOCKED));
   std::puts("test_bind_status: OK");
