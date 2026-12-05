@@ -68,6 +68,20 @@ inline bool equalsFold(const char* a, const char* b) {
     if (foldAscii(*a) != foldAscii(*b)) return false;
   return !*a && !*b;
 }
+// Over-approximation of the server's upper(a) == upper(b) for UTF-8 text
+// (PostgreSQL upper() also folds non-ASCII letters, e.g. Vietnamese). ASCII
+// bytes compare case-folded; a non-ASCII byte matches any non-ASCII byte at
+// the same offset (case pairs of Latin letters share their UTF-8 length).
+// Used ONLY for collision evidence, where "maybe equal" fails closed
+// (AMBIGUOUS -> the server decides). Matching itself never uses it.
+inline bool mayFoldEqual(const char* a, const char* b) {
+  if (!a || !b) return false;
+  for (; *a && *b; ++a, ++b) {
+    const bool ha = static_cast<unsigned char>(*a) >= 0x80, hb = static_cast<unsigned char>(*b) >= 0x80;
+    if (ha != hb || (!ha && foldAscii(*a) != foldAscii(*b))) return false;
+  }
+  return !*a && !*b;
+}
 inline bool codeMatches(const Operation& o, const char* qr) {
   return legacyQr(qr) && o.code[0] && equalsFold(o.code, qr + 6);
 }
@@ -115,20 +129,22 @@ template<size_t N> void projectInto(char (&dst)[N], const char* src) {
   }
   dst[n] = '\0';
 }
-// Would the SERVER's legacy resolver (qr_identity.resolve_operation_id:
-// exact QR, code alias, projection of a damaged QR -- all case-insensitive)
-// return `o` for the scanned text `f`?
+// MIGHT the SERVER's legacy resolver (qr_identity.resolve_operation_id:
+// exact QR, code alias, projection of a damaged QR -- all upper()-folded,
+// including non-ASCII letters) return `o` for the scanned text `f`?
+// Never false when the server would say yes.
 inline bool serverCandidate(const Operation& o, const char* f) {
   if (!f || !f[0]) return false;
-  if (o.qr[0] && equalsFold(o.qr, f)) return true;
-  if (legacyQr(f) && o.code[0] && equalsFold(o.code, f + 6)) return true;
+  if (o.qr[0] && mayFoldEqual(o.qr, f)) return true;
+  if (legacyQr(f) && o.code[0] && mayFoldEqual(o.code, f + 6)) return true;
   return printableAscii(f) && legacyQr(f) && damagedLegacyQr(o.qr) && projectionsEqual(o.qr, f);
 }
 // Called for ALL snapshot rows, including those beyond the RAM capacity.
 // Thus a truncated cache cannot make a known ambiguous legacy label unique.
 // For every form the RETAINED row can be scanned as, ask whether the server
-// would also return `other` for it. Case-folded on purpose: more ambiguity is
-// the fail-closed direction (resolve() itself still matches exactly).
+// would also return `other` for it. Folded (conservatively for UTF-8) on
+// purpose: more ambiguity is the fail-closed direction. resolve() itself
+// matches exactly (ASCII case-folded only); anything else defers to the server.
 //   bit 0: its stored legacy QR   bit 1: `WF|OP|<code>`   bit 2: ASCII projection
 inline void noteCollisions(Operation& retained, const Operation& other) {
   if (std::strcmp(retained.station, other.station) || sameId(retained, other)) return;

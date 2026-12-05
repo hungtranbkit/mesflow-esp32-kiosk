@@ -19,9 +19,17 @@ static mfoc::Operation row(int id, const char* qr, const char* code="OP01", cons
 
 // Independent reference of the server resolver (qr_identity), written with
 // std::string so it shares no code with mfoc. Returns the candidate ids.
-static std::string up(std::string s){for(auto& c:s) if(c>='a'&&c<='z') c-=32; return s;}
+// PostgreSQL upper(): ASCII plus the lower-case UTF-8 letters the tests use.
+static std::string up(std::string s){
+  for(const auto& [lo,hi]:{std::pair<std::string,std::string>{"ã","Ã"},{"ê","Ê"}})
+    for(size_t p=0;(p=s.find(lo,p))!=std::string::npos;p+=hi.size()) s.replace(p,lo.size(),hi);
+  for(auto& c:s) if(c>='a'&&c<='z') c-=32;
+  return s;}
 static std::string proj(const std::string& s){std::string o; for(unsigned char c:s) if(c>=0x20&&c<=0x7e) o+=char(c); return o;}
 static bool ascii(const std::string& s){for(unsigned char c:s) if(c<0x20||c>0x7e) return false; return true;}
+static bool allAscii(const std::vector<mfoc::Operation>& v){
+  for(const auto& o:v) if(!ascii(o.qr)||!ascii(o.code)) return false;
+  return true;}
 static std::set<int> serverResolve(const std::vector<mfoc::Operation>& all, const std::string& text){
   std::set<int> ids; const std::string t=up(text);
   const bool op=t.rfind("WF|OP|",0)==0 && t.size()>6;
@@ -129,15 +137,15 @@ int main() {
     // Randomized parity: for every retained row R and every other row O kept
     // OUTSIDE RAM, the flags from noteCollisions must make each scannable
     // form of R ambiguous exactly when the server would see >1 candidate.
-    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","-"};
+    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","-","ã","ê"};
     std::mt19937 rng(20261205);
     for(int round=0; round<400; ++round){
       std::vector<mfoc::Operation> all;
       const int n=2+rng()%5;
       for(int i=0;i<n;++i){
         std::string a="WF|OP|", c;
-        for(int k=0,len=1+rng()%4;k<len;++k) a+=parts[rng()%9];
-        for(int k=0,len=1+rng()%4;k<len;++k) c+=parts[rng()%9];
+        for(int k=0,len=1+rng()%4;k<len;++k) a+=parts[rng()%11];
+        for(int k=0,len=1+rng()%4;k<len;++k) c+=parts[rng()%11];
         const bool idLabel=rng()%3==0;
         const std::string q=idLabel? "WF|OPID|"+std::to_string(90000+i) : a;
         all.push_back(row(90000+i,q.c_str(),c.c_str()));
@@ -151,7 +159,9 @@ int main() {
         if(mfoc::damagedLegacyQr(retained.qr)) forms.push_back({proj(retained.qr),4});
         for(const auto& [form,bit]:forms){
           const bool serverAmbiguous=serverResolve(all,form).size()>1;
-          assert(serverAmbiguous==bool(retained.ambiguousAliases & bit));
+          const bool flagged=retained.ambiguousAliases & bit;
+          assert(!serverAmbiguous || flagged);                // never misses server ambiguity
+          if(allAscii(all)) assert(serverAmbiguous==flagged); // exact when no UTF-8 is involved
         }
       }
     }
@@ -160,31 +170,49 @@ int main() {
     // Randomized RESOLVE parity: every row in RAM with collision evidence as
     // the cache builds it; for random WF|OP| scans resolve() must give the
     // server's answer -- the unique row, AMBIGUOUS, or NOT_FOUND.
-    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9"};
+    const char* parts[]={"M","m","Ã","Ê"," ","X","x","9","ã","ê"};
     std::mt19937 rng(5);
     for(int round=0; round<600; ++round){
       std::vector<mfoc::Operation> all;
       const int n=1+rng()%5;
       for(int i=0;i<n;++i){
         std::string a="WF|OP|", c;
-        for(int k=0,len=1+rng()%3;k<len;++k) a+=parts[rng()%8];
-        for(int k=0,len=1+rng()%3;k<len;++k) c+=parts[rng()%8];
+        for(int k=0,len=1+rng()%3;k<len;++k) a+=parts[rng()%10];
+        for(int k=0,len=1+rng()%3;k<len;++k) c+=parts[rng()%10];
         all.push_back(row(91000+i,(rng()%4? a : "WF|OPID|"+std::to_string(91000+i)).c_str(),c.c_str()));
       }
       for(auto& r:all) for(const auto& o:all) mfoc::noteCollisions(r,o);
       for(int q=0;q<6;++q){
         std::string scan="WF|OP|";
-        for(int k=0,len=1+rng()%3;k<len;++k) scan+=parts[rng()%8];
+        for(int k=0,len=1+rng()%3;k<len;++k) scan+=parts[rng()%10];
         if(q==0) scan=all[0].qr; else if(q==1) scan=std::string("WF|OP|")+all[0].code;
         else if(q==2) scan=proj(all[0].qr);
         if(!mfoc::legacyQr(scan.c_str())) continue;
         const auto ids=serverResolve(all,scan);
         const int got=mfoc::resolve(all.data(),all.size(),"CUT",scan.c_str());
-        if(ids.empty()) assert(got==mfoc::NOT_FOUND);
-        else if(ids.size()>1) assert(got==mfoc::AMBIGUOUS);
-        else assert(got>=0 && all[got].operationId==*ids.begin());
+        // Safety: a row is returned only if the server returns exactly it.
+        if(got>=0) assert(ids.size()==1 && all[got].operationId==*ids.begin());
+        // Exact parity when no UTF-8 is involved (otherwise the device may
+        // defer to the server with NOT_FOUND/AMBIGUOUS -- fail closed).
+        if(allAscii(all) && ascii(scan)){
+          if(ids.empty()) assert(got==mfoc::NOT_FOUND);
+          else if(ids.size()>1) assert(got==mfoc::AMBIGUOUS);
+          else assert(got>=0);
+        }
       }
     }
+  }
+  {
+    // Review r2: Unicode case variants. Server upper() makes these equal; the
+    // device cannot fold UTF-8, so it must FAIL CLOSED, never pick a row.
+    mfoc::Operation u[]={row(83030,"WF|OP|GHẾ A1","U1"),row(83031,"WF|OP|ghế a1","U2")};
+    for(auto& r:u) for(const auto& o:u) mfoc::noteCollisions(r,o);
+    assert((u[0].ambiguousAliases & 1) && (u[1].ambiguousAliases & 1));
+    assert(mfoc::resolve(u,2,"CUT","WF|OP|GHẾ A1")==mfoc::AMBIGUOUS);
+    assert(mfoc::resolve(u,2,"CUT","WF|OP|ghế a1")==mfoc::AMBIGUOUS);
+    mfoc::Operation one[]={row(83032,"WF|OP|GHẾ A1","U3")};
+    assert(mfoc::resolve(one,1,"CUT","WF|OP|ghế a1")==mfoc::NOT_FOUND);  // miss -> online lookup
+    assert(mfoc::resolve(one,1,"CUT","WF|OP|ghé a1")==mfoc::NOT_FOUND);  // other accent: never matched
   }
   char small[4]; assert(!mfoc::copyIdentity(small,"LONG")); assert(small[0]=='\0');
   std::puts("operation cache identity and migration: PASS");
