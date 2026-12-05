@@ -13,11 +13,11 @@
   - Tests: `tests/host/test_working_set.cpp`; `tools/test_working_set_accept.py`, which runs the REAL extracted code on real JSON with pinned ArduinoJson 7.4.3 (CI clones v7.4.3) and has mutation checks; a `ws_invalid` scenario in the background-job harness.
 - Verified locally at a7aee55: host 31/31, Python 98 OK (1 expected failure). Locked build `es3c28p-n16r8-m910-hugeapp-serial`: app 1,533,520 B, sha256 9336257d…a9c50b3, globals 92,820 B.
 - Independent Codex review: PASS on #78 (baaedbe) and #75 (a7aee55).
-- NOT flashed. No device change. Next steps:
-  - merge #78 (owner);
-  - retarget #75 to main and merge after its CI;
-  - deploy MESFlow #89 before any opted-in firmware;
-  - flash only through the supported procedure, with device preflight.
+- **State 2026-12-05:**
+  - #78 MERGED (d516dcf) and #75 MERGED (34683ce) at their exact heads after green CI; there is no branch protection or required approval on main.
+  - MESFlow #89 is merged and **71.0.0.402 is deployed** to VPS PRODUCTION_TEST (0065), so the server side of `working_set=1` is live.
+  - Main CI artifact `es3c28p-n16r8-m910-hugeapp-serial`: app.bin 1,533,520 B, sha256 1f97cb1b…8b79, build id 20261128.0007.g34683ce3a0.
+- **NOT flashed. No device change.** Next: flash only through the supported procedure, with an actual device preflight (idle/open-session/journal/backup/rollback gates). Then confirm a REPLACE apply and the lookup `cacheable` behaviour on the device.
 
 ## Latest handoff (2026-12-05, -44 "MA CHUA CO CACHE" root cause — draft PR #74)
 - Branch `fix/legacy-qr-ascii-projection-cache-20261205` @ 0f342c2, draft PR #74. Header-only change in `esp/mesflow_operation_cache.h`: `projectionMatches` + `ambiguousAliases` bit 2 (no cache ABI change).
