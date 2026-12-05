@@ -1,0 +1,11 @@
+// TEMPLATE ONLY. Placeholder, never a real password.
+//
+// For an INTERNAL Kimex build on the operator PC only:
+//   cp esp/wifi_defaults.local.h.template esp/wifi_defaults.local.h
+//   chmod 600 esp/wifi_defaults.local.h
+//   edit the value locally (8..63 printable ASCII)
+// esp/wifi_defaults.local.h is git-ignored. Never commit, paste, upload or
+// send it. Public builds never include it. A build still holding the
+// placeholder below fails to compile.
+#pragma once
+#define MESFLOW_FACTORY_WIFI_DEFAULT_PASSWORD "REPLACE_WITH_LOCAL_PASSWORD"

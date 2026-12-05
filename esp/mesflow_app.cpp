@@ -186,6 +186,8 @@ const char* APP_VERSION  = "ESP32-KIOSK-5.6.17-KIMEX-INTEGRATED";
 // Embedded identity the Agent reads from the binary itself at upload.
 extern "C" __attribute__((used)) const char MESFLOW_FW_IDENTITY[] =
     "MESFLOW_FW_IDENTITY:version=" FW_VERSION ";build=" MESFLOW_BUILD_ID ";profile=" MESFLOW_HW_PROFILE ";hw=" HW_MODEL ";end";
+// Optional internal-only factory Wi-Fi default (off in public builds).
+#include "mesflow_factory_wifi_default.h"
 #ifdef CONFIG_IDF_FIRMWARE_CHIP_ID
 static const uint16_t OTA_EXPECTED_CHIP_ID = CONFIG_IDF_FIRMWARE_CHIP_ID;
 #else
@@ -3093,6 +3095,39 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   return ok;
 }
 
+// Internal builds only (mesflow_factory_wifi_default.h). One-shot: fills the
+// still-fresh factory label slots with the local default, then records
+// FACTORY_DEFAULT_KEY so later boots, OTA and resets never re-apply it. A fresh
+// device also gets every slot written so the next boot reads them back as
+// stored. Writes only Wi-Fi keys; a failed write leaves the marker unset and
+// the next boot retries (idempotent). Logs a slot count, never the password.
+static void applyFactoryWifiDefaultOnce(const char* password, bool fresh) {
+  char ss[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP], pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP];
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    strlcpy(ss[k], wifiSsidBuf(k), mfwifi::SSID_CAP);
+    strlcpy(pp[k], wifiPassBuf(k), mfwifi::PASS_CAP);
+  }
+  uint8_t provisioned = wifiProvisioned;
+  const uint8_t changed = mfwifi::applyFactoryDefault(ss, pp, provisioned, password);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) strlcpy(wifiPassBuf(k), pp[k], mfwifi::PASS_CAP);
+  wifiProvisioned = provisioned;
+  Preferences p;
+  const bool opened = p.begin("mesflow_cfg", false);
+  bool ok = opened;
+  for (int8_t k = 0; ok && k < mfwifi::SLOT_COUNT; ++k)
+    if (fresh || (changed & (1u << k))) ok = persistWifiSlot(p, k);
+  if (ok && (fresh || changed)) ok = persistWifiMeta(p);
+  if (ok) {
+    p.putUChar(mfwifi::FACTORY_DEFAULT_KEY, 1);
+    ok = p.getUChar(mfwifi::FACTORY_DEFAULT_KEY, 0) == 1;
+  }
+  if (opened) p.end();
+  int n = 0;
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) n += (changed >> k) & 1;
+  Serial.printf("[WIFI] Factory default (internal build): %d slot(s) initialised, %s [%s]\n", n,
+                ok ? "recorded" : "WRITE FAILED, retry next boot", FACTORY_WIFI_DEFAULT_NOTICE);
+}
+
 bool loadDeviceConfig() {
   prefs.begin("mesflow_cfg", true);
   String ssid = prefs.getString("wifi_ssid", "");
@@ -3111,6 +3146,7 @@ bool loadDeviceConfig() {
   const bool wifiStored = prefs.isKey("wifi_ssid");
   const uint8_t wifiVer = prefs.getUChar("wifi_ver", 0);
   uint8_t provisioned = prefs.getUChar("wifi_prov", 0);
+  const bool fdefConsumed = prefs.getUChar(mfwifi::FACTORY_DEFAULT_KEY, 0) != 0;
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
     char sk[16], pk[16]; wifiSlotKeys(k, sk, pk);
     copyConfigValue(ss[k], sizeof(ss[k]), k == 0 ? ssid : prefs.getString(sk, ""));
@@ -3126,6 +3162,8 @@ bool loadDeviceConfig() {
   }
   wifiProvisioned = provisioned;
   if (migrate) migrateWifiSlotsInNvs();
+  if (FACTORY_WIFI_DEFAULT_PASSWORD && !fdefConsumed)
+    applyFactoryWifiDefaultOnce(FACTORY_WIFI_DEFAULT_PASSWORD, !wifiStored);
   copyConfigValue(SERVER_BASE, sizeof(SERVER_BASE), server);
   migrateOtaConfig(otaAgent);
   copyConfigValue(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), otaAgent);
@@ -8833,6 +8871,8 @@ static void consolePrintHelp() {
   Serial.println("wifi-set {json}           : luu primary va toi da hai fallback (USB)");
   Serial.println("wifi-set {\"slot\":N,...}  : nhap mat khau cho slot N=1..8 (giu SSID neu bo trong; open:true = mang mo)");
   Serial.println("wifi-kimex-set {json}     : 1 mat khau cho 4 WiFi Kimex (USB; dung tools/usb_wifi_group_install.py)");
+  if (FACTORY_WIFI_DEFAULT_PASSWORD)
+    Serial.println("wifi-kimex-default confirm: ap mac dinh noi bo cho 4 WiFi Kimex (USB; ban build noi bo)");
   Serial.println("clear-token               : xoa kiosk token, giu WiFi/server");
   Serial.println("clear-config              : xoa WiFi/server/device/token, giu du lieu offline");
   Serial.println("clear-cache               : xoa worker/operation cache, giu queue/session");
@@ -8860,7 +8900,8 @@ static void clearNamespace(const char* name) {
 
 
 // Clears every stored Wi-Fi password: primary empty (setup portal on boot),
-// factory labels back in slots 3+ unprovisioned. Only Wi-Fi keys are written.
+// factory labels back in slots 3+ unprovisioned, factory default consumed.
+// Only Wi-Fi keys are written.
 static void resetWifiSlotsToFactoryLabels() {
   char ss[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP] = {};
   char pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP] = {};
@@ -8875,6 +8916,8 @@ static void resetWifiSlotsToFactoryLabels() {
   if (!temp.begin("mesflow_cfg", false)) return;
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) persistWifiSlot(temp, k);
   persistWifiMeta(temp);
+  // Intentional clear: an internal build must not restore its default.
+  temp.putUChar(mfwifi::FACTORY_DEFAULT_KEY, 1);
   temp.end();
 }
 
@@ -9186,6 +9229,16 @@ static bool handleConsoleCommand(String line) {
     const bool ok = setFactoryGroupPassword(pw, error);
     for (size_t i = 0; i < pw.length(); ++i) pw.setCharAt(i, '\0');
     if (ok) Serial.println("[WIFI-KIMEX] OK: 4 Kimex networks saved; reboot to apply.");
+    else Serial.printf("[WIFI-KIMEX] REFUSED: %s\n", error.c_str());
+    return true;
+  }
+  // USB only. Explicit local intent to (re)apply an internal build's default
+  // to the 4 Kimex slots; public builds have none. Never prints the password.
+  if (cmd == "wifi-kimex-default confirm") {
+    String error;
+    if (!FACTORY_WIFI_DEFAULT_PASSWORD) Serial.println("[WIFI-KIMEX] REFUSED: no factory default in this build");
+    else if (setFactoryGroupPassword(String(FACTORY_WIFI_DEFAULT_PASSWORD), error))
+      Serial.println("[WIFI-KIMEX] OK: factory default applied to the 4 Kimex networks; reboot to apply.");
     else Serial.printf("[WIFI-KIMEX] REFUSED: %s\n", error.c_str());
     return true;
   }

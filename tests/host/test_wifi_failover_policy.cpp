@@ -98,5 +98,58 @@ int main() {
   for (int k = 0; k < SLOT_COUNT; ++k) assert(!strcmp(pp[k], "fixture-pw"));
   assert(prov == 0xF8);
 
-  puts("wifi failover policy (8 slots, labels, legacy migration): PASS");
+  // --- Optional internal factory default (synthetic dummy password only). ---
+  static_assert(factoryDefaultPasswordValid("dummy-test-pass-0000"), "dummy is valid");
+  static_assert(!factoryDefaultPasswordValid(FACTORY_DEFAULT_PLACEHOLDER), "placeholder refused");
+  static_assert(!factoryDefaultPasswordValid("x-REPLACE_WITH_LOCAL_PASSWORD-x"), "placeholder refused");
+  static_assert(!factoryDefaultPasswordValid("short7c"), "< 8 refused");
+  static_assert(!factoryDefaultPasswordValid(
+      "1234567890123456789012345678901234567890123456789012345678901234"), "64 refused (hex PSK form)");
+  static_assert(!factoryDefaultPasswordValid("tab\tinside-pass"), "control char refused");
+  static_assert(!factoryDefaultPasswordValid(nullptr), "null refused");
+  static_assert(cstrEndsWith("20261128.0007.gabc.kimex-wifi", FACTORY_DEFAULT_BUILD_TAG), "tag");
+  static_assert(!cstrEndsWith("20261128.0007.gabc", FACTORY_DEFAULT_BUILD_TAG), "no tag");
+  const char* DUMMY = "dummy-test-pass-0000";
+
+  // Fresh device: the 4 labels get the default; primary and test label do not.
+  freshDefaults(ss, pp, prov);
+  assert(applyFactoryDefault(ss, pp, prov, DUMMY) == 0x78);
+  assert(prov == 0x78);
+  for (int k = 3; k <= 6; ++k) assert(!strcmp(pp[k], DUMMY) && slotUsable(ss[k], prov, k));
+  assert(pp[0][0] == '\0' && pp[7][0] == '\0' && !slotUsable(ss[7], prov, 7));
+  // Idempotent: a second pass changes nothing.
+  assert(applyFactoryDefault(ss, pp, prov, DUMMY) == 0 && prov == 0x78);
+
+  // Invalid/placeholder password: nothing applied.
+  freshDefaults(ss, pp, prov);
+  assert(applyFactoryDefault(ss, pp, prov, FACTORY_DEFAULT_PLACEHOLDER) == 0 && prov == 0);
+  assert(applyFactoryDefault(ss, pp, prov, "short") == 0 && prov == 0);
+  assert(applyFactoryDefault(ss, pp, prov, nullptr) == 0 && prov == 0);
+
+  // Legacy migrated device: slots 0-2 untouched, labels filled.
+  memset(ss, 0, sizeof(ss)); memset(pp, 0, sizeof(pp));
+  setRow(0, "fixture-primary", "fixture-pass-1"); setRow(1, "KIMEX VN", "fixture-person");
+  prov = 0;
+  migrateLegacy(ss, pp, prov);
+  const uint8_t legacyChanged = applyFactoryDefault(ss, pp, prov, DUMMY);
+  assert(!strcmp(pp[0], "fixture-pass-1") && !strcmp(pp[1], "fixture-person"));  // label in slot 1 is the person's
+  assert(findSsid(ss, "KIMEX VN") == 1);
+  assert(legacyChanged == (prov & 0xF8) && legacyChanged != 0);
+  for (int k = 3; k < SLOT_COUNT; ++k)
+    if (legacyChanged & (1u << k)) assert(!strcmp(pp[k], DUMMY));
+
+  // Person choices win: provisioned password, open network, cleared, renamed.
+  freshDefaults(ss, pp, prov);
+  strcpy(pp[3], "fixture-own-pw"); prov |= 1u << 3;   // KIMEXVN-OFFICE: person password
+  prov |= 1u << 4;                                    // KIMEX VN: explicit open choice
+  ss[5][0] = '\0';                                    // Kimex - Viet Nam: cleared by a person
+  strcpy(ss[6], "fixture-renamed");                   // KIMEX-FACTORY slot reused
+  assert(applyFactoryDefault(ss, pp, prov, DUMMY) == 0);
+  assert(!strcmp(pp[3], "fixture-own-pw") && pp[4][0] == '\0' && pp[5][0] == '\0' && pp[6][0] == '\0');
+  // An unprovisioned slot with a stray password is not overwritten either.
+  freshDefaults(ss, pp, prov);
+  strcpy(pp[6], "fixture-stray");
+  assert(applyFactoryDefault(ss, pp, prov, DUMMY) == 0x38 && !strcmp(pp[6], "fixture-stray"));
+
+  puts("wifi failover policy (8 slots, labels, legacy migration, factory default): PASS");
 }
