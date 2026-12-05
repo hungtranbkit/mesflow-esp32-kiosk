@@ -3033,9 +3033,13 @@ static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const St
   }
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
-  // Same order as the group setter: credentials first, mask last; an
-  // incomplete rollback is reported, never hidden.
-  bool ok = opened && persistWifiSlot(p, k) && persistWifiMeta(p);
+  // Never a provisioned bit over empty credentials after a power loss:
+  // a bit being SET is written after the credentials (as the group setter);
+  // a bit being CLEARED (clear / open->none) is written before them.
+  // An incomplete rollback is reported, never hidden.
+  const bool clearingBit = (oldMask & (1u << k)) && !(wifiProvisioned & (1u << k));
+  bool ok = opened && (clearingBit ? (persistWifiMeta(p) && persistWifiSlot(p, k))
+                                   : (persistWifiSlot(p, k) && persistWifiMeta(p)));
   if (!ok) {
     strlcpy(wifiSsidBuf(k), oldSsid, mfwifi::SSID_CAP);
     strlcpy(wifiPassBuf(k), oldPass, mfwifi::PASS_CAP);

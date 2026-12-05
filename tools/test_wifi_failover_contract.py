@@ -154,5 +154,6 @@ def test_slot_write_credentials_first_and_reports_rollback():
     src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
     fn = src[src.index("static bool setWifiSlotFromRequest("):]
     fn = fn[:fn.index("\n}\n")]
-    assert "opened && persistWifiSlot(p, k) && persistWifiMeta(p)" in fn
+    assert "clearingBit ? (persistWifiMeta(p) && persistWifiSlot(p, k))" in fn
+    assert ": (persistWifiSlot(p, k) && persistWifiMeta(p))" in fn
     assert "rollback incomplete" in fn and "rollbackOk = false" in fn
