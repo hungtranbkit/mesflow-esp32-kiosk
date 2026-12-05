@@ -184,3 +184,14 @@ def test_reset_failure_restores_ram():
     fn = src[src.index("static bool resetWifiSlotsToFactoryLabels() {"):]
     fn = fn[:fn.index("\n}\n")]
     assert fn.count("restoreRam();") == 2  # begin failure + write failure
+
+
+
+def test_rollback_never_restores_bit_over_unrestored_credentials():
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    assert "wifiProvisioned = static_cast<uint8_t>(oldMask & ~unrestored);" in src
+    slot = src[src.index("static bool setWifiSlotFromRequest("):]
+    slot = slot[:slot.index("\n}\n")]
+    i = slot.index("if (opened && !persistWifiSlot(p, k)) {")
+    assert "wifiProvisioned &= static_cast<uint8_t>(~(1u << k));" in slot[i:i + 200]
+    assert slot.index("wifiProvisioned &= static_cast<uint8_t>(~(1u << k));") < slot.index("if (opened && !persistWifiMeta(p)) rollbackOk = false;")

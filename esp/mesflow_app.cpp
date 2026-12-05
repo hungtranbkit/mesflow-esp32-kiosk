@@ -3055,7 +3055,13 @@ static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const St
     strlcpy(wifiPassBuf(k), oldPass, mfwifi::PASS_CAP);
     wifiProvisioned = oldMask;
     bool rollbackOk = opened;
-    if (opened && !persistWifiSlot(p, k)) rollbackOk = false;
+    // A slot whose old credentials were not verifiably restored keeps its bit
+    // CLEARED (unprovisioned, never joined), never a bit over empty/partial
+    // credentials (review #77 round 10).
+    if (opened && !persistWifiSlot(p, k)) {
+      rollbackOk = false;
+      wifiProvisioned &= static_cast<uint8_t>(~(1u << k));
+    }
     if (opened && !persistWifiMeta(p)) rollbackOk = false;
     error = rollbackOk ? "Wi-Fi slot write failed; previous value kept"
                        : "Wi-Fi slot write failed AND rollback incomplete; re-run before reboot";
@@ -3111,12 +3117,17 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
     // password; the rotation procedure keeps the old one valid until every
     // board is re-provisioned, so a mixed state still connects.)
     bool rollbackOk = opened;
+    uint8_t unrestored = 0;
     for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {   // slots first, mask last (reverse order)
       strlcpy(wifiSsidBuf(target[i]), oldSsid[i], mfwifi::SSID_CAP);
       strlcpy(wifiPassBuf(target[i]), oldPass[i], mfwifi::PASS_CAP);
-      if (opened && !persistWifiSlot(p, target[i])) rollbackOk = false;
+      if (opened && !persistWifiSlot(p, target[i])) {
+        rollbackOk = false;
+        unrestored |= static_cast<uint8_t>(1u << target[i]);
+      }
     }
-    wifiProvisioned = oldMask;
+    // Slots not verifiably restored stay unprovisioned (round 10).
+    wifiProvisioned = static_cast<uint8_t>(oldMask & ~unrestored);
     if (opened && !persistWifiMeta(p)) rollbackOk = false;
     error = rollbackOk ? "Wi-Fi save failed; previous settings kept"
                        : "Wi-Fi save failed AND rollback incomplete; re-run provisioning before reboot";
