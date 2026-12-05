@@ -8874,7 +8874,8 @@ static void clearNamespace(const char* name) {
 
 // Clears every stored Wi-Fi password: primary empty (setup portal on boot),
 // factory labels back in slots 3+ unprovisioned. Only Wi-Fi keys are written.
-static void resetWifiSlotsToFactoryLabels() {
+// Returns false if any NVS write failed: callers must not claim "cleared".
+static bool resetWifiSlotsToFactoryLabels() {
   char ss[mfwifi::SLOT_COUNT][mfwifi::SSID_CAP] = {};
   char pp[mfwifi::SLOT_COUNT][mfwifi::PASS_CAP] = {};
   uint8_t provisioned = 0;
@@ -8885,10 +8886,13 @@ static void resetWifiSlotsToFactoryLabels() {
   }
   wifiProvisioned = provisioned;
   Preferences temp;
-  if (!temp.begin("mesflow_cfg", false)) return;
-  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) persistWifiSlot(temp, k);
-  persistWifiMeta(temp);
+  if (!temp.begin("mesflow_cfg", false)) return false;
+  bool ok = true;
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(temp, k) && ok;
+  ok = persistWifiMeta(temp) && ok;
   temp.end();
+  if (!ok) Serial.println("[WIFI] RESET FAILED: NVS write error; stored Wi-Fi may be unchanged");
+  return ok;
 }
 
 static void forceSetupOnNextBoot() {
@@ -8899,7 +8903,10 @@ static void forceSetupOnNextBoot() {
 
 static void consoleClearWifi() {
   Serial.println("[CONSOLE] Dang xoa WiFi...");
-  resetWifiSlotsToFactoryLabels();
+  if (!resetWifiSlotsToFactoryLabels()) {
+    Serial.println("[CONSOLE] XOA WIFI THAT BAI (NVS). Khong reboot; thu lai.");
+    return;
+  }
   Serial.println("[CONSOLE] Da xoa WiFi. Reboot vao Setup Portal.");
   delay(700);
   ESP.restart();
