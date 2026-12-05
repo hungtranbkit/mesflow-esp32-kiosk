@@ -35,7 +35,9 @@ def test_no_compiled_wifi_password_and_no_password_in_logs():
     assert "pass" not in policy.split("FACTORY_LABELS[FACTORY_LABEL_COUNT] = {", 1)[1].split("};", 1)[0].lower()
     for start, end in (('if (cmd.startsWith("wifi-set "))', 'if (cmd == "restart"'),
                        ("static void consolePrintStatus() {", "\n}\n"),
-                       ("static bool setWifiSlotFromRequest(", "\n}\n")):
+                       ("static bool setWifiSlotFromRequest(", "\n}\n"),
+                       ("static bool setFactoryGroupPassword(", "\n}\n"),
+                       ("static void handlePhoneKimexGroupSave() {", "\n}\n")):
         block = source.split(start, 1)[1].split(end, 1)[0]
         for line in block.splitlines():
             if "printf" in line or "println" in line:
@@ -106,3 +108,12 @@ def test_heartbeat_dns_begin_failure_uses_live_wifi_association_not_dns_result()
     source = SOURCE.read_text()
     heartbeat = source[source.index("bool sendHeartbeat() {"):source.index("static bool otaEvent(")]
     assert 'recordServerResult(false, WiFi.status() != WL_CONNECTED, -2, "HB-begin");' in heartbeat
+
+
+def test_kimex_group_is_post_only_and_never_echoes_password():
+    source = SOURCE.read_text()
+    assert 'setupWeb.on("/api/config/kimex-group", HTTP_POST, handlePhoneKimexGroupSave);' in source
+    handler = source.split("static void handlePhoneKimexGroupSave() {", 1)[1].split("\n}\n", 1)[0]
+    assert 'response["password"]' not in handler and "setupWeb.arg(\"password\")" not in handler
+    page = source.split("static String setupPage() {", 1)[1].split("\n}\n", 1)[0]
+    assert "Cấu hình 4 WiFi Kimex" in page and "p.value=''" in page

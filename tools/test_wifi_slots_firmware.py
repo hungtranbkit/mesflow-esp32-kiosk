@@ -45,6 +45,7 @@ struct Preferences {
 '''
 
 MAIN = r'''
+static int findSlot(const char* s) { for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) if (!strcmp(wifiSsidBuf(k), s)) return k; return -1; }
 static void legacyDevice() {
   nvs.clear(); u8.clear(); writes.clear(); failKey.clear(); serialOut.clear();
   nvs = {{"wifi_ssid", "fixture-primary"}, {"wifi_pass", "SECRET-PRIMARY"},
@@ -124,6 +125,54 @@ int main() {
   assert(nvs["wifi_pass"].empty() && nvs["wifi_pass2"].empty() && nvs["wifi_ssid4"] == "KIMEXVN-OFFICE");
   assert(nvs["server"] == "https://fixture.example" && nvs["device_id"] == "FIXTURE-1");
 
+  // 10. Kimex group: one password -> exactly the 4 factory SSIDs, others intact.
+  legacyDevice(); migrateWifiSlotsInNvs();
+  assert(setWifiSlotFromRequest(7, true, "fixture-extra", "SECRET-EXTRA-PW", false, false, err));
+  const auto keep = nvs; writes.clear();
+  assert(!setFactoryGroupPassword("short", err) && writes.empty());           // validated before writes
+  assert(!setFactoryGroupPassword(std::string(65, 'x'), err) && writes.empty());
+  assert(setFactoryGroupPassword("SECRET-GROUP-PW", err));
+  const char* labels[4] = {"KIMEXVN-OFFICE", "KIMEX VN", "Kimex - Viet Nam", "KIMEX-FACTORY"};
+  for (int i = 0; i < 4; ++i) {
+    assert(!strcmp(wifiSsidBuf(3 + i), labels[i]) && wifiSlotUsable(3 + i));
+    assert(nvs["wifi_ssid" + std::to_string(4 + i)] == labels[i] && nvs["wifi_pass" + std::to_string(4 + i)] == "SECRET-GROUP-PW");
+  }
+  for (const auto& w : writes)
+    assert(w == "wifi_prov" || w == "wifi_ver" || (w.size() == 10 && w[9] >= '4' && w[9] <= '7'));
+  for (const char* k : {"wifi_ssid", "wifi_pass", "wifi_ssid2", "wifi_pass2", "wifi_ssid8", "wifi_pass8", "server", "device_id", "station"})
+    assert(nvs[k] == keep.at(k));
+  assert(u8["wifi_prov"] == 0xF8);
+
+  // 11. Reboot persistence: reload the v2 view from NVS only (schema 2 -> no re-migration).
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) { wifiSsidBuf(k)[0] = wifiPassBuf(k)[0] = '\0'; }
+  wifiProvisioned = 0;
+  assert(u8["wifi_ver"] == mfwifi::SLOT_SCHEMA_VERSION);
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
+    char sk[16], pk[16]; wifiSlotKeys(k, sk, pk);
+    strlcpy(wifiSsidBuf(k), nvs[sk].c_str(), 33); strlcpy(wifiPassBuf(k), nvs[pk].c_str(), 65);
+  }
+  wifiProvisioned = u8["wifi_prov"];
+  int usableAfter = 0; for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) usableAfter += wifiSlotUsable(k);
+  assert(usableAfter == 7 && !strcmp(wifiPassBuf(0), "SECRET-PRIMARY"));
+
+  // 12. Partial save failure: every touched slot and the mask roll back.
+  const auto saved = nvs; const auto savedMask = u8["wifi_prov"];
+  failKey = "wifi_pass6";
+  assert(!setFactoryGroupPassword("SECRET-OTHER-PW", err));
+  failKey.clear();
+  for (const auto& kv : saved) assert(nvs[kv.first] == kv.second);
+  assert(u8["wifi_prov"] == savedMask && !strcmp(wifiPassBuf(3), "SECRET-GROUP-PW"));
+
+  // 13. Missing labels get free slots 4-8; no capacity -> refused with no write.
+  legacyDevice(); migrateWifiSlotsInNvs();
+  assert(setWifiSlotFromRequest(3, false, "", "", false, true, err));   // label removed by a person
+  assert(setFactoryGroupPassword("SECRET-GROUP-PW", err));
+  assert(findSlot("KIMEXVN-OFFICE") >= 3 && wifiSlotUsable(findSlot("KIMEXVN-OFFICE")));
+  legacyDevice(); migrateWifiSlotsInNvs();
+  for (int8_t k = 3; k < 8; ++k) assert(setWifiSlotFromRequest(k, true, ("fixture-full-" + std::to_string(k)).c_str(), "SECRET-FULL-PW", false, false, err));
+  writes.clear();
+  assert(!setFactoryGroupPassword("SECRET-GROUP-PW", err) && writes.empty());
+
   // 9. No password ever reached Serial.
   assert(serialOut.find("SECRET") == std::string::npos);
   puts("wifi slots firmware: migration, persistence, local provisioning, rollback, no leak PASS");
@@ -141,7 +190,8 @@ def test_wifi_slot_firmware_paths(tmp_path):
         "static bool persistWifiMeta(Preferences& p) {",
         "static void migrateWifiSlotsInNvs() {",
         "static bool setWifiSlotFromRequest(",
-        "static void resetWifiSlotsToFactoryLabels() {")]
+        "static void resetWifiSlotsToFactoryLabels() {",
+        "static bool setFactoryGroupPassword(const String& password, String& error) {")]
     cpp = tmp_path / "slots.cpp"
     cpp.write_text(PREFIX.replace("#include <map>", "#include <map>\n#include <vector>") + globals_ + keys + "\n" + "\n".join(parts) + MAIN)
     binary = tmp_path / "slots"

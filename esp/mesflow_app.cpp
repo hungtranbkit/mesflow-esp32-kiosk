@@ -3045,6 +3045,54 @@ static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const St
   return ok;
 }
 
+// "Cấu hình 4 WiFi Kimex": one locally entered password applied to exactly the
+// four factory SSIDs. Capacity and password are validated before any write; the
+// matching slots (or empty slots 4-8 for a missing label) are written in one
+// session; any failed write restores every touched slot and the mask.
+static bool setFactoryGroupPassword(const String& password, String& error) {
+  if (password.length() < 8 || password.length() >= mfwifi::PASS_CAP) {
+    error = "Password must be 8..64 characters"; return false;
+  }
+  int8_t target[mfwifi::FACTORY_LABEL_COUNT];
+  bool taken[mfwifi::SLOT_COUNT] = {};
+  for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {
+    target[i] = -1;
+    for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k)
+      if (!strncmp(wifiSsidBuf(k), mfwifi::FACTORY_LABELS[i], mfwifi::SSID_CAP)) { target[i] = k; taken[k] = true; break; }
+  }
+  for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {
+    for (int8_t k = mfwifi::LEGACY_SLOT_COUNT; target[i] < 0 && k < mfwifi::SLOT_COUNT; ++k)
+      if (!wifiSsidBuf(k)[0] && !taken[k]) { target[i] = k; taken[k] = true; }
+    if (target[i] < 0) { error = "No free Wi-Fi slot for the Kimex networks"; return false; }
+  }
+  char oldSsid[mfwifi::FACTORY_LABEL_COUNT][mfwifi::SSID_CAP], oldPass[mfwifi::FACTORY_LABEL_COUNT][mfwifi::PASS_CAP];
+  const uint8_t oldMask = wifiProvisioned;
+  for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {
+    strlcpy(oldSsid[i], wifiSsidBuf(target[i]), mfwifi::SSID_CAP);
+    strlcpy(oldPass[i], wifiPassBuf(target[i]), mfwifi::PASS_CAP);
+    strlcpy(wifiSsidBuf(target[i]), mfwifi::FACTORY_LABELS[i], mfwifi::SSID_CAP);
+    strlcpy(wifiPassBuf(target[i]), password.c_str(), mfwifi::PASS_CAP);
+    wifiProvisioned |= static_cast<uint8_t>(1u << target[i]);
+  }
+  Preferences p;
+  const bool opened = p.begin("mesflow_cfg", false);
+  bool ok = opened;
+  for (int8_t i = 0; ok && i < mfwifi::FACTORY_LABEL_COUNT; ++i) ok = persistWifiSlot(p, target[i]);
+  if (ok) ok = persistWifiMeta(p);
+  if (!ok) {
+    for (int8_t i = 0; i < mfwifi::FACTORY_LABEL_COUNT; ++i) {
+      strlcpy(wifiSsidBuf(target[i]), oldSsid[i], mfwifi::SSID_CAP);
+      strlcpy(wifiPassBuf(target[i]), oldPass[i], mfwifi::PASS_CAP);
+      if (opened) persistWifiSlot(p, target[i]);
+    }
+    wifiProvisioned = oldMask;
+    if (opened) persistWifiMeta(p);
+    error = "Wi-Fi save failed; previous settings kept";
+  }
+  if (opened) p.end();
+  return ok;
+}
+
 bool loadDeviceConfig() {
   prefs.begin("mesflow_cfg", true);
   String ssid = prefs.getString("wifi_ssid", "");
@@ -3807,7 +3855,11 @@ static String setupPage() {
   page += F("<label class='open-network'><input id='open' type='checkbox'> Mạng không mật khẩu</label>");
   page += F("<button type='button' onclick='saveCfg()'>Lưu, kiểm tra và khởi động lại</button>");
   page += F("<button type='button' class='secondary' onclick='cancelSetup()'>Quay lại, không lưu</button>");
+  page += F("<h2>Cấu hình 4 WiFi Kimex</h2><div class='hint'>Một mật khẩu cho KIMEXVN-OFFICE, KIMEX VN, Kimex - Viet Nam, KIMEX-FACTORY. Các WiFi khác giữ nguyên.</div>");
+  page += F("<label for='kpass'>Mật khẩu WiFi Kimex</label><input id='kpass' type='password' autocomplete='new-password'>");
+  page += F("<button type='button' onclick='saveKimex()'>Lưu 4 WiFi Kimex và khởi động lại</button>");
   page += F("<div id='status' class='status' role='status'>Sẵn sàng.</div></div><script>");
+  page += F("async function saveKimex(){let s=document.getElementById('status'),p=document.getElementById('kpass');s.textContent='Đang lưu...';try{let r=await fetch('/api/config/kimex-group',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:p.value})});p.value='';let j=await r.json();s.textContent=j.message}catch(x){s.textContent='Lỗi lưu: '+x}}");
   page += F("async function cancelSetup(){let s=document.getElementById('status');try{let r=await fetch('/api/config/cancel',{method:'POST',headers:{'X-Setup-Cancel':'");
   page += setupCancelNonce;
   page += F("'}});let j=await r.json();s.textContent=j.message}catch(x){s.textContent='Nhấn # trên máy để quay lại.'}}");
@@ -3901,6 +3953,20 @@ static void handlePhoneSlotSave() {
                                    doc["open"] | false, false, error);
   response["ok"] = ok;
   response["message"] = ok ? "Đã lưu vị trí Wi-Fi. ESP32 sẽ khởi động lại sau 2 giây." : error;
+  String body; serializeJson(response, body);
+  setupWeb.send(ok ? 200 : 400, "application/json", body);
+  if (ok) { delay(1200); ESP.restart(); }
+}
+
+static void handlePhoneKimexGroupSave() {
+  DynamicJsonDocument doc(512);
+  DynamicJsonDocument response(256);
+  String error;
+  bool ok = false;
+  if (deserializeJson(doc, setupWeb.arg("plain"))) error = "JSON không hợp lệ";
+  else ok = setFactoryGroupPassword(String(doc["password"] | ""), error);
+  response["ok"] = ok;
+  response["message"] = ok ? "Đã lưu 4 WiFi Kimex. ESP32 sẽ khởi động lại sau 2 giây." : error;
   String body; serializeJson(response, body);
   setupWeb.send(ok ? 200 : 400, "application/json", body);
   if (ok) { delay(1200); ESP.restart(); }
@@ -4017,6 +4083,7 @@ void startSetupPortal(const char* reason) {
     setupWeb.on("/api/wifi/scan", HTTP_GET, handleWifiScan);
     setupWeb.on("/api/config/save", HTTP_POST, handlePhoneConfigSave);
     setupWeb.on("/api/config/slot", HTTP_POST, handlePhoneSlotSave);
+    setupWeb.on("/api/config/kimex-group", HTTP_POST, handlePhoneKimexGroupSave);
     setupWeb.on("/api/config/cancel", HTTP_POST, handlePhoneConfigCancel);
     setupWeb.on("/generate_204", HTTP_ANY, sendSetupRedirect);
     setupWeb.on("/hotspot-detect.html", HTTP_ANY, sendSetupRedirect);
