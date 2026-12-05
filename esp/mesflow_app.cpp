@@ -49,6 +49,7 @@
 #define MESFLOW_SCANNER_AB_DIAGNOSTIC 0
 #endif
 #include "mesflow_wifi_failover_policy.h"
+#include "mesflow_bind_status.h"
 #include "mesflow_kiosk_sleep_policy.h"
 #include "mesflow_sleep_ota_gate.h"
 #include <esp_sleep.h>
@@ -3167,6 +3168,9 @@ static bool validServerBase(const String& value) {
 // that issued it; alt_srv/alt_token/alt_station = one spare credential kept
 // when the kiosk is moved to another server (e.g. production -> staging).
 bool enrollmentPending = false;
+// Last connect refusal that needs a person (admin re-approval, lock, ...).
+// Shown on the READY screen; cleared by a successful bind or enrollment.
+mfbind::Block bindBlock = mfbind::Block::NONE;
 char enrollmentCode[7] = "";
 static mfidentity::DisplayChanges identityDisplayChanges;
 
@@ -4227,6 +4231,7 @@ static String buildRemoteStatusText() {
   }
   out += "Bound    : " + String(rt.bound ? "YES" : "NO") + "\n";
   if (enrollmentPending) out += "Enroll   : PENDING code=" + String(enrollmentCode) + "\n";
+  if (bindBlock != mfbind::Block::NONE) out += "BindBlock: " + String(mfbind::name(bindBlock)) + "\n";
   out += "Online   : " + String(rt.online ? "YES" : "NO") + "\n";
   out += "Token    : " + maskedToken(rt.kioskToken) + "\n";
   out += "UI state : " + String(stateName(uiState)) + "\n";
@@ -5937,6 +5942,20 @@ void drawReady(uint8_t frame) {
     drawFooter("", "");
     return;
   }
+  if (!rt.bound && bindBlock != mfbind::Block::NONE) {
+    // The server refused this kiosk: scans cannot work until an admin acts.
+    // Name + 8-char identity prefix (public id, never the token or secret).
+    char idLine[48];
+    snprintf(idLine, sizeof(idLine), "%s  ID %.8s", DEVICE_NAME, DEVICE_UUID);
+    tft.fillScreen(C_BG);
+    drawIndustrialHeader(C_ERR);
+    drawPageTitle(mfbind::title(bindBlock), C_ERR);
+    drawCenteredTextFit("Quét thẻ chưa dùng được", SCREEN_LEFT_MARGIN, 104, 216, 30, FONT_SECTION, FONT_SECTION, 1, C_TEXT);
+    drawCenteredTextFit(idLine, SCREEN_LEFT_MARGIN, 140, 216, 30, FONT_SECTION, FONT_SECTION, 1, C_TEXT);
+    drawCenteredTextFit(mfbind::instruction(bindBlock), SCREEN_LEFT_MARGIN, 178, 216, 40, FONT_HEADER, FONT_HEADER, 2, C_WARN);
+    drawFooter("mesflow.net > Trạm kiosk", "");
+    return;
+  }
   tft.fillScreen(C_BG);
   drawIndustrialHeader(rt.online ? C_OK : C_ERR);
   drawPageTitle(rt.online ? "QUÉT THẺ NHÂN VIÊN" : "MẤT KẾT NỐI", rt.online ? C_TEXT : C_ERR);
@@ -7629,9 +7648,21 @@ bool bindKiosk() {
       const char* serverCode = response["enrollment_code"] | "";
       const bool changed = !enrollmentPending || strcmp(enrollmentCode, local) != 0;
       enrollmentPending = true; safeCopy(enrollmentCode, sizeof(enrollmentCode), local);
+      bindBlock = mfbind::Block::NONE;
       Serial.printf("[BIND] ENROLLMENT_PENDING code=%s server_code=%s%s\n", local, serverCode,
                     strcmp(local, serverCode) == 0 ? "" : " (KHAC MA: khong duyet!)");
       if (changed && (uiState == UiState::READY || uiState == UiState::OFFLINE)) redrawProductionUi();
+    }
+    // Show refusals that need an admin instead of failing silently. A
+    // transport failure (no HTTP answer) keeps the previous classification.
+    if (rt.lastHttpStatus == 401 || rt.lastHttpStatus == 403) {
+      const mfbind::Block block = enrollmentPending ? mfbind::Block::NONE
+          : mfbind::classify(rt.lastHttpStatus, errCode, response["message"] | "");
+      if (block != bindBlock) {
+        bindBlock = block;
+        Serial.printf("[BIND] BLOCKED reason=%s (admin action needed; no auto-retry change)\n", mfbind::name(block));
+        if (uiState == UiState::READY || uiState == UiState::OFFLINE) redrawProductionUi();
+      }
     }
     Serial.println("[BIND] That bai; kiosk van vao READY va se thu lai nen.");
     remoteLogf("BIND failed HTTP=%d error=%s", rt.lastHttpStatus, rt.lastError);
@@ -7666,6 +7697,7 @@ bool bindKiosk() {
   }
   rt.bound = true;
   enrollmentPending = false; enrollmentCode[0] = '\0';
+  bindBlock = mfbind::Block::NONE;
   if (wasEnrollmentPending) identityDisplayChanges.approved();
   // Keep the server-approved station consistent across both existing NVS namespaces.
   // This is a persistence fix only; Multi-OP and scanner logic are unchanged.
@@ -8791,6 +8823,7 @@ static void consolePrintStatus() {
   }
   Serial.printf("Bound    : %s\n", rt.bound ? "YES" : "NO");
   if (enrollmentPending) Serial.printf("Enroll   : PENDING code=%s\n", enrollmentCode);
+  if (bindBlock != mfbind::Block::NONE) Serial.printf("BindBlock: %s\n", mfbind::name(bindBlock));
   Serial.printf("Token    : %s\n", rt.kioskToken[0] ? "STORED" : "EMPTY");
   Serial.printf("Pending  : %s\n", hasPendingTransaction() ? "YES" : "NO");
   Serial.printf("OfflineQ : %u\n", countPendingOfflineEvents());
@@ -9444,7 +9477,17 @@ void handleSerialLine(String line) {
       if (!mfls::recordWorkflowLookup(lastScan.workflowOutcome,
               [&]() { return offlineLookupWorker(line.c_str()); })) return;
     } else {
-      if (!rt.bound && !bindKiosk()) return;
+      if (!rt.bound && !bindKiosk()) {
+        if (mfbind::scanAnsweredByBlockScreen(rt.bound, bindBlock)) {
+          Serial.printf("[SCAN EMP] BLOCKED reason=%s; scan not processed\n", mfbind::name(bindBlock));
+          setUi(UiState::READY);  // the READY screen now shows the block + admin instruction
+        } else if (!enrollmentPending) {
+          setError(rt.lastHttpStatus, "CHƯA KẾT NỐI ĐƯỢC MÁY CHỦ");
+        } else {
+          setUi(UiState::READY);  // enrollment code screen
+        }
+        return;
+      }
       clearRuntimeSelection();
       if (!lookupQr(line.c_str(), true)) return;   // fills openOps (server + unsynced local) and picks the screen
       mfls::recordWorkflowOutcome(lastScan.workflowOutcome, true);
