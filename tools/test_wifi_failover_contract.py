@@ -148,3 +148,11 @@ def test_group_write_persists_mask_before_slots_and_reports_rollback():
     fn = fn[:fn.index("\nbool loadDeviceConfig()")]
     assert fn.index("ok = ok && persistWifiMeta(p);") < fn.index("ok = persistWifiSlot(p, target[i]);")
     assert "rollback incomplete" in fn and "rollbackOk = false" in fn
+
+
+def test_slot_write_mask_first_and_reports_rollback():
+    src = (Path(__file__).resolve().parents[1] / "esp/mesflow_app.cpp").read_text(encoding="utf-8")
+    fn = src[src.index("static bool setWifiSlotFromRequest("):]
+    fn = fn[:fn.index("\n}\n")]
+    assert "opened && persistWifiMeta(p) && persistWifiSlot(p, k)" in fn
+    assert "rollback incomplete" in fn and "rollbackOk = false" in fn

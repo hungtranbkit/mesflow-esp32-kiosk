@@ -3033,13 +3033,18 @@ static bool setWifiSlotFromRequest(int8_t k, bool hasSsid, String ssid, const St
   }
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
-  bool ok = opened && persistWifiSlot(p, k) && persistWifiMeta(p);
+  // Same order as the group setter: mask first, then the slot; rollback in
+  // reverse, and an incomplete rollback is reported, never hidden.
+  bool ok = opened && persistWifiMeta(p) && persistWifiSlot(p, k);
   if (!ok) {
     strlcpy(wifiSsidBuf(k), oldSsid, mfwifi::SSID_CAP);
     strlcpy(wifiPassBuf(k), oldPass, mfwifi::PASS_CAP);
     wifiProvisioned = oldMask;
-    if (opened) { persistWifiSlot(p, k); persistWifiMeta(p); }
-    error = "Wi-Fi slot write failed; previous value kept";
+    bool rollbackOk = opened;
+    if (opened && !persistWifiSlot(p, k)) rollbackOk = false;
+    if (opened && !persistWifiMeta(p)) rollbackOk = false;
+    error = rollbackOk ? "Wi-Fi slot write failed; previous value kept"
+                       : "Wi-Fi slot write failed AND rollback incomplete; re-run before reboot";
   }
   if (opened) p.end();
   return ok;
