@@ -76,6 +76,52 @@ inline void migrateLegacy(char (*ssid)[SSID_CAP], char (*pass)[PASS_CAP], uint8_
   addLabels(ssid, pass, provisioned, FACTORY_LABELS, FACTORY_LABEL_COUNT);
 }
 
+// ---- Optional default network (private internal builds only) --------------
+// Public/CI/OTA builds have no default (see mesflow_factory_wifi_default.h). An
+// opted-in internal build seeds the PRIMARY slot with DEFAULT_NETWORK_SSID and
+// the locally supplied password, and ONLY on a device whose NVS has never held
+// Wi-Fi (no "wifi_ssid" key: first boot after a fresh/erased flash). Every
+// intentional clear stores an empty "wifi_ssid", so a cleared/reset device is
+// never re-seeded; stored Wi-Fi (incl. a wrong password or an absent AP) is
+// never touched. Rollback-safe: older firmware reads slot 0 as a normal network.
+constexpr const char* DEFAULT_NETWORK_SSID = "mesflow";
+constexpr const char* FACTORY_DEFAULT_PLACEHOLDER = "REPLACE_WITH_LOCAL_PASSWORD";
+constexpr const char* FACTORY_DEFAULT_BUILD_TAG = ".kimex-wifi";
+
+constexpr size_t cstrLen(const char* s) { size_t n = 0; while (s[n]) ++n; return n; }
+constexpr bool cstrContains(const char* s, const char* needle) {
+  const size_t n = cstrLen(s), m = cstrLen(needle);
+  for (size_t i = 0; i + m <= n; ++i) {
+    size_t j = 0;
+    while (j < m && s[i + j] == needle[j]) ++j;
+    if (j == m) return true;
+  }
+  return false;
+}
+constexpr bool cstrEndsWith(const char* s, const char* tail) {
+  const size_t n = cstrLen(s), m = cstrLen(tail);
+  if (m > n) return false;
+  for (size_t j = 0; j < m; ++j) if (s[n - m + j] != tail[j]) return false;
+  return true;
+}
+// WPA2 passphrase: 8..63 printable ASCII; never the template placeholder.
+constexpr bool factoryDefaultPasswordValid(const char* pw) {
+  if (!pw) return false;
+  const size_t n = cstrLen(pw);
+  if (n < 8 || n > 63) return false;
+  for (size_t i = 0; i < n; ++i) if (pw[i] < 0x20 || pw[i] > 0x7E) return false;
+  return !cstrContains(pw, FACTORY_DEFAULT_PLACEHOLDER);
+}
+
+// Call only for a fresh device, after freshDefaults(). Fills the empty primary
+// slot; returns false (nothing changed) for an invalid password or a set slot 0.
+inline bool seedDefaultNetwork(char (*ssid)[SSID_CAP], char (*pass)[PASS_CAP], const char* password) {
+  if (!factoryDefaultPasswordValid(password) || ssid[0][0] || pass[0][0]) return false;
+  strncpy(ssid[0], DEFAULT_NETWORK_SSID, SSID_CAP - 1); ssid[0][SSID_CAP - 1] = '\0';
+  strncpy(pass[0], password, PASS_CAP - 1); pass[0][PASS_CAP - 1] = '\0';
+  return true;
+}
+
 inline int8_t chooseKnownNetwork(const bool configured[SLOT_COUNT], const int32_t strongestRssi[SLOT_COUNT]) {
   for (int8_t i = 0; i < SLOT_COUNT; ++i)
     if (configured[i] && strongestRssi[i] >= GOOD_RSSI_DBM) return i;

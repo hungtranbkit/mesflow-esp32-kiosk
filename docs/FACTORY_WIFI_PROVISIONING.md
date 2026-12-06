@@ -1,6 +1,6 @@
 # Factory Wi-Fi provisioning (4 Kimex networks)
 
-The firmware has 8 Wi-Fi slots (see `esp/mesflow_wifi_failover_policy.h`). Slots 4–7 carry the public factory SSID labels `KIMEXVN-OFFICE`, `KIMEX VN`, `Kimex - Viet Nam` and `KIMEX-FACTORY`. They start **without a password** and are never joined until one is provisioned locally. No Wi-Fi password exists in source, in the build or in `app.bin`.
+The firmware has 8 Wi-Fi slots (see `esp/mesflow_wifi_failover_policy.h`). Slots 4–7 carry the public factory SSID labels `KIMEXVN-OFFICE`, `KIMEX VN`, `Kimex - Viet Nam` and `KIMEX-FACTORY`. They start **without a password** and are never joined until one is provisioned locally. No Wi-Fi password exists in source, in a public build or in a public `app.bin`. The only exception is the opt-in **private internal build** described at the end, which is never distributed.
 
 ## Operator workflow: USB, one board at a time, repeatable
 1. On the operator PC, create the private config **once**, outside any git checkout:
@@ -48,3 +48,46 @@ On the kiosk: hold `*` for 10 s (or recovery menu → 3, or maintenance → 1). 
 ## OTA and rotation
 - App-only OTA and app-only serial flashing write only the application partition. NVS (Wi-Fi slots, identity, token) and LittleFS (journal) are preserved. Covered by `test_ota_phase1.py`, `test_verify_ota_release.py`, `test_serial_release.py`, `test_wifi_failover_contract.py::test_app_only_ota_never_writes_wifi_or_config_namespace`.
 - Firmware updates never carry Wi-Fi passwords. **Rotating the shared password** needs authenticated per-device configuration while the kiosk is still reachable: this USB installer at each board, or a future authenticated server-side channel. It is never done through plaintext OTA. Keep the old password valid on the APs until every kiosk has been re-provisioned and is confirmed online, then retire it.
+
+## Optional: private internal build with the default network `mesflow` (opt-in, 5.6.20+)
+Use this to skip per-device Wi-Fi entry on fresh boards. It is **off** unless you opt in. Public, CI and OTA builds never contain it and stay secret-free.
+
+**The password can be extracted.** An internal binary holds the password as plain bytes. Anyone with the `app.bin`, or with USB access to a flashed board (flash/NVS are not encrypted), can read it. Treat every internal binary like the password itself:
+- never upload it to GitHub (artifacts, releases, issues), the Deploy Agent, OTA, release manifests, chat or shared drives;
+- keep it only on the operator PC and flash it locally by USB;
+- delete it when done (`rm -rf dist/private-internal-wifi`).
+
+Guards:
+- the build script refuses an internal build in OTA mode and in CI;
+- `tools/verify_ota_release.py` and `tools/make_legacy_ota_zip.py` reject a private binary;
+- the binary carries the `MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT` marker, its build id ends with `.kimex-wifi`, and its manifest says `distribution: PRIVATE-LOCAL-USB-ONLY`.
+
+### Local build (operator PC only)
+```sh
+cp esp/wifi_defaults.local.h.template esp/wifi_defaults.local.h
+chmod 600 esp/wifi_defaults.local.h
+$EDITOR esp/wifi_defaults.local.h   # the admin-issued "mesflow" password; never paste it anywhere else
+# A/B boards (es3c28p-n16r8-m910-gm65uart1), fresh USB flash:
+MESFLOW_INTERNAL_WIFI_DEFAULT=1 ./scripts/build-ota-release.sh --private-usb-profile es3c28p-n16r8-m910-gm65uart1
+# huge_app boards, app-only USB:
+MESFLOW_INTERNAL_WIFI_DEFAULT=1 ./scripts/build-serial-release.sh es3c28p-n16r8-m910-hugeapp-serial
+# -> dist/private-internal-wifi/stage/<profile>/app.bin
+```
+`esp/wifi_defaults.local.h` is git-ignored. The build stops (fail-closed) in any of these cases:
+- the file is missing, a link, not yours, readable by others, tracked or not ignored;
+- the value is still the placeholder, or is not 8–63 printable ASCII;
+- the build id is not tagged.
+
+`MESFLOW_INTERNAL_WIFI_DEFAULT` accepts only `0` or `1`. Without it, the file is never read, even if it exists.
+
+**A/B fresh flash:** the `--private-usb-profile` app goes at the first app slot (`app_offset` in its manifest, 0x10000). It boots only when otadata is blank, i.e. in a full fresh flash (bootloader + partition table + boot_app0 + app, LittleFS image per the A/B migration procedure). Never flash it app-only over a board that has already done an OTA: otadata may select the other slot.
+
+### What the firmware does
+- **Only on never-configured NVS.** At boot, if `mesflow_cfg` has no `wifi_ssid` key, the primary slot gets SSID `mesflow` and the default password. All 8 slots plus meta are stored, with `wifi_ssid` written **last** as the commit point. If a write fails, the device still reads as fresh and the next boot retries. The log shows only the SSID label, never the password.
+- **Never overwrites stored Wi-Fi.** A board with any stored Wi-Fi keeps it byte-for-byte: a wrong password, an absent AP, a person-entered network, legacy 3-slot NVS. The same holds for every non-Wi-Fi key (server, identity, token, pairing, calibration, queue) and across reboot, app-only OTA and USB app-only flashing.
+- **Intentional clears stay cleared.** `clear-wifi`, `clear-config`, `factory-reset` and the remote `factory-reset confirm` store an empty primary, so the default never comes back on its own. The board opens the setup portal as before. Use the portal or USB `wifi-set` to configure it again.
+- **Manual changes win.** The portal and USB `wifi-set` overwrite the primary normally; the default is never re-applied afterwards.
+- **Rollback.** Older firmware reads slot 0 as a normal configured network.
+- **Rotation.** Already-initialised boards are not changed by reflashing. Use the portal, USB `wifi-set` or the installer per board.
+
+Tests (synthetic dummy password only): `tools/test_factory_wifi_default.py`, `tests/host/test_wifi_failover_policy.cpp`.
