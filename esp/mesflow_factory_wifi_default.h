@@ -1,8 +1,8 @@
 #pragma once
-// Optional factory Wi-Fi default for INTERNAL Kimex builds only: the primary
-// network "mesflow" (mfwifi::DEFAULT_NETWORK_SSID) is seeded on a device whose
-// NVS has never held Wi-Fi; stored Wi-Fi is never changed (mesflow_app.cpp,
-// loadDeviceConfig / seedFreshWifiDefault).
+// Optional factory Wi-Fi default for INTERNAL Kimex builds only: the shared
+// password is given to the 4 Kimex factory SSID slots (mfwifi::FACTORY_LABELS)
+// on a device whose NVS has never held Wi-Fi; stored Wi-Fi is never changed
+// (mesflow_app.cpp, loadDeviceConfig / persistSeededWifiDefault).
 //
 // Public builds (the default, CI, OTA releases): MESFLOW_FACTORY_WIFI_DEFAULT
 // is not defined, wifi_defaults.local.h is never included even if it exists

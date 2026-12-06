@@ -3183,12 +3183,12 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   return ok;
 }
 
-// Internal builds only (mesflow_factory_wifi_default.h). Persists the primary
-// default network seeded in RAM on a device whose NVS never held Wi-Fi. Commit
+// Internal builds only (mesflow_factory_wifi_default.h). Persists the 4 Kimex
+// factory slots seeded in RAM on a device whose NVS never held Wi-Fi. Commit
 // point = "wifi_ssid", written LAST: until it sticks the device still reads as
-// fresh and the next boot retries. Writes only Wi-Fi keys. Logs the public SSID
-// label only, never the password.
-static void persistSeededWifiDefault() {
+// fresh and the next boot retries. Writes only Wi-Fi keys. Logs a slot count
+// only, never the password.
+static void persistSeededWifiDefault(int n) {
   Preferences p;
   const bool opened = p.begin("mesflow_cfg", false);
   bool ok = opened;
@@ -3197,9 +3197,8 @@ static void persistSeededWifiDefault() {
   ok = ok && putVerifiedString(p, "wifi_pass", wifiPassBuf(0));
   ok = ok && putVerifiedString(p, "wifi_ssid", wifiSsidBuf(0));
   if (opened) p.end();
-  Serial.printf("[WIFI] Default network %s seeded (internal build, fresh NVS): %s [%s]\n",
-                mfwifi::DEFAULT_NETWORK_SSID, ok ? "stored" : "WRITE FAILED, retry next boot",
-                FACTORY_WIFI_DEFAULT_NOTICE);
+  Serial.printf("[WIFI] Kimex factory networks seeded (internal build, fresh NVS): %d slot(s) %s [%s]\n",
+                n, ok ? "stored" : "WRITE FAILED, retry next boot", FACTORY_WIFI_DEFAULT_NOTICE);
 }
 
 bool loadDeviceConfig() {
@@ -3227,11 +3226,11 @@ bool loadDeviceConfig() {
   }
   prefs.end();
   const bool migrate = wifiStored && wifiVer < mfwifi::SLOT_SCHEMA_VERSION;
-  bool seeded = false;
+  uint8_t seeded = 0;
   if (!wifiStored) {
     mfwifi::freshDefaults(ss, pp, provisioned);
-    // Internal build only: never-configured NVS -> primary default network.
-    seeded = FACTORY_WIFI_DEFAULT_PASSWORD && mfwifi::seedDefaultNetwork(ss, pp, FACTORY_WIFI_DEFAULT_PASSWORD);
+    // Internal build only: never-configured NVS -> the 4 Kimex factory networks.
+    seeded = FACTORY_WIFI_DEFAULT_PASSWORD ? mfwifi::seedFactoryLabels(ss, pp, provisioned, FACTORY_WIFI_DEFAULT_PASSWORD) : 0;
   }
   else if (migrate) mfwifi::migrateLegacy(ss, pp, provisioned);
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
@@ -3240,7 +3239,7 @@ bool loadDeviceConfig() {
   }
   wifiProvisioned = provisioned;
   if (migrate) migrateWifiSlotsInNvs();
-  if (seeded) persistSeededWifiDefault();
+  if (seeded) persistSeededWifiDefault(__builtin_popcount(seeded));
   copyConfigValue(SERVER_BASE, sizeof(SERVER_BASE), server);
   migrateOtaConfig(otaAgent);
   copyConfigValue(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), otaAgent);

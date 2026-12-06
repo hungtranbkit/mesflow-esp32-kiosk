@@ -110,23 +110,27 @@ int main() {
   static_assert(cstrEndsWith("20261206.0001.gabc.kimex-wifi", FACTORY_DEFAULT_BUILD_TAG), "tag");
   static_assert(!cstrEndsWith("20261206.0001.gabc", FACTORY_DEFAULT_BUILD_TAG), "no tag");
   const char* DUMMY = "dummy-test-pass-0000";
-  // Fresh device: primary = "mesflow" + default, labels unchanged and unprovisioned.
+  // Fresh device: the 4 Kimex labels (slots 3-6) get the default; primary and
+  // the test-network label stay empty/unprovisioned.
   freshDefaults(ss, pp, prov);
-  assert(seedDefaultNetwork(ss, pp, DUMMY));
-  assert(!strcmp(ss[0], DEFAULT_NETWORK_SSID) && !strcmp(ss[0], "mesflow") && !strcmp(pp[0], DUMMY));
-  assert(slotUsable(ss[0], prov, 0) && prov == 0);
-  for (int k = 1; k < SLOT_COUNT; ++k) assert(pp[k][0] == '\0' && !slotUsable(ss[k], prov, k));
-  // Never overwrites a set primary (idempotent).
-  assert(!seedDefaultNetwork(ss, pp, "other-dummy-pass-1"));
-  assert(!strcmp(pp[0], DUMMY));
-  setRow(0, "fixture-own", "fixture-own-pass");
-  assert(!seedDefaultNetwork(ss, pp, DUMMY) && !strcmp(ss[0], "fixture-own") && !strcmp(pp[0], "fixture-own-pass"));
-  setRow(0, "", "fixture-stray");
-  assert(!seedDefaultNetwork(ss, pp, DUMMY) && ss[0][0] == '\0');
+  assert(seedFactoryLabels(ss, pp, prov, DUMMY) == 0x78 && prov == 0x78);
+  for (int k = 3; k <= 6; ++k) assert(!strcmp(pp[k], DUMMY) && slotUsable(ss[k], prov, k));
+  assert(!strcmp(ss[3], "KIMEXVN-OFFICE") && !strcmp(ss[4], "KIMEX VN") && !strcmp(ss[5], "Kimex - Viet Nam") &&
+         !strcmp(ss[6], "KIMEX-FACTORY"));
+  assert(ss[0][0] == '\0' && pp[0][0] == '\0' && pp[7][0] == '\0' && !slotUsable(ss[7], prov, 7));
+  // Idempotent; never overwrites a person's password / open choice / cleared / renamed slot.
+  assert(seedFactoryLabels(ss, pp, prov, "other-dummy-pass-1") == 0 && !strcmp(pp[3], DUMMY));
+  freshDefaults(ss, pp, prov);
+  strcpy(pp[3], "fixture-own-pw"); prov |= 1u << 3;
+  prov |= 1u << 4;
+  ss[5][0] = '\0';
+  strcpy(ss[6], "fixture-renamed");
+  assert(seedFactoryLabels(ss, pp, prov, DUMMY) == 0);
+  assert(!strcmp(pp[3], "fixture-own-pw") && pp[4][0] == '\0' && pp[5][0] == '\0' && pp[6][0] == '\0');
   // Invalid/placeholder password: nothing applied.
   freshDefaults(ss, pp, prov);
-  assert(!seedDefaultNetwork(ss, pp, FACTORY_DEFAULT_PLACEHOLDER) && ss[0][0] == '\0');
-  assert(!seedDefaultNetwork(ss, pp, "short") && !seedDefaultNetwork(ss, pp, nullptr) && ss[0][0] == '\0');
+  assert(seedFactoryLabels(ss, pp, prov, FACTORY_DEFAULT_PLACEHOLDER) == 0 && prov == 0);
+  assert(seedFactoryLabels(ss, pp, prov, "short") == 0 && seedFactoryLabels(ss, pp, prov, nullptr) == 0 && prov == 0);
 
-  puts("wifi failover policy (8 slots, labels, legacy migration, default network): PASS");
+  puts("wifi failover policy (8 slots, labels, legacy migration, Kimex factory default): PASS");
 }

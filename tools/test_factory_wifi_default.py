@@ -1,4 +1,4 @@
-"""Optional internal default network "mesflow": firmware boot path (real
+"""Optional internal Kimex factory default (4 label SSIDs): firmware boot path (real
 functions, in-memory NVS), compile gate, build-script opt-in guard, OTA/legacy
 packaging refusal and repo hygiene.
 
@@ -28,13 +28,14 @@ GXX = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror"]
 HARNESS_MAIN = r"""
 static const char* FACTORY_WIFI_DEFAULT_PASSWORD = nullptr;  // toggled: public (nullptr) / internal
 static void copyConfigValue(char* d, size_t n, const String& v) { strlcpy(d, v.c_str(), n); }
-static bool bootWifi() {   // returns loadDeviceConfig()'s "primary configured" result
+static bool bootWifi() {   // returns setup()'s gate: any usable Wi-Fi slot (wifiAnyUsable)
   Preferences prefs;
   prefs.begin("mesflow_cfg", true);
   String ssid = prefs.getString("wifi_ssid", "");
   String pass = prefs.getString("wifi_pass", "");
 @@WIFI_BLOCK@@
-  return WIFI_SSID[0] != '\0';
+  for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) if (wifiSlotUsable(k)) return true;
+  return false;
 }
 static std::string pw(int k) { return k == 0 ? nvs["wifi_pass"] : nvs["wifi_pass" + std::to_string(k + 1)]; }
 static int usable() { int n = 0; for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) n += wifiSlotUsable(k); return n; }
@@ -67,25 +68,30 @@ int main() {
   wipe(); ramClear(); FACTORY_WIFI_DEFAULT_PASSWORD = nullptr;
   assert(!bootWifi() && writes.empty() && usable() == 0);
 
-  // B. Internal build, fresh NVS (first boot after a fresh flash): primary
-  //    "mesflow" seeded and stored; wifi_ssid is the LAST (commit) write.
+  // B. Internal build, fresh NVS (first boot after a fresh flash): the 4 Kimex
+  //    SSIDs (slots 4-7) get the shared password and are stored; primary stays
+  //    empty; wifi_ssid is the LAST (commit) write.
   wipe(); ramClear(); FACTORY_WIFI_DEFAULT_PASSWORD = DUMMY;
   assert(bootWifi());
-  assert(!strcmp(WIFI_SSID, "mesflow") && !strcmp(WIFI_PASSWORD, DUMMY) && usable() == 1 && wifiProvisioned == 0);
-  assert(nvs["wifi_ssid"] == "mesflow" && pw(0) == DUMMY && u8["wifi_ver"] == 2 && u8["wifi_prov"] == 0);
-  assert(nvs["wifi_ssid4"] == "KIMEXVN-OFFICE" && pw(3).empty() && nvs["wifi_ssid8"] == "panda" && pw(7).empty());
+  assert(WIFI_SSID[0] == '\0' && usable() == 4 && wifiProvisioned == 0x78);
+  assert(nvs["wifi_ssid4"] == "KIMEXVN-OFFICE" && nvs["wifi_ssid5"] == "KIMEX VN" &&
+         nvs["wifi_ssid6"] == "Kimex - Viet Nam" && nvs["wifi_ssid7"] == "KIMEX-FACTORY");
+  for (int k = 3; k <= 6; ++k) assert(pw(k) == DUMMY);
+  assert(nvs.count("wifi_ssid") && nvs["wifi_ssid"].empty() && pw(0).empty() && u8["wifi_ver"] == 2 && u8["wifi_prov"] == 0x78);
+  assert(nvs["wifi_ssid8"] == "panda" && pw(7).empty());
   assert(onlyWifiWrites() && writes.back() == "wifi_ssid");
   // B2. Reboots and app-only OTA (NVS kept): nothing rewritten.
-  reboots(3, 1);
-  // B3. Public firmware OTA'd over it: keeps the stored "mesflow", writes nothing.
-  FACTORY_WIFI_DEFAULT_PASSWORD = nullptr; reboots(2, 1);
-  assert(!strcmp(WIFI_SSID, "mesflow") && !strcmp(WIFI_PASSWORD, DUMMY));
+  reboots(3, 4);
+  // B3. Public firmware OTA'd over it: keeps the stored Kimex slots, writes nothing.
+  FACTORY_WIFI_DEFAULT_PASSWORD = nullptr; reboots(2, 4);
+  assert(pw(4) == DUMMY);
   FACTORY_WIFI_DEFAULT_PASSWORD = DUMMY;
 
-  // C. Manual change after seeding (portal / USB wifi-set on slot 1): kept forever.
+  // C. Manual change after seeding (portal / USB wifi-set): kept forever.
   assert(setWifiSlotFromRequest(0, true, "fixture-site", "fixture-site-pass", false, false, err));
-  reboots(2, 1);
-  assert(!strcmp(WIFI_SSID, "fixture-site") && nvs["wifi_pass"] == "fixture-site-pass");
+  assert(setWifiSlotFromRequest(4, false, "", "fixture-kimex-new", false, false, err));
+  reboots(2, 5);
+  assert(!strcmp(WIFI_SSID, "fixture-site") && nvs["wifi_pass"] == "fixture-site-pass" && pw(4) == "fixture-kimex-new");
 
   // D. Existing configured device (schema 2) flashed/OTA'd to the internal build:
   //    Wi-Fi, server, identity, other keys byte-identical, no write.
@@ -97,7 +103,7 @@ int main() {
   assert(nvs["server"] == "https://fixture.example" && u8["kp_cal"] == 3 && u8["other_flag"] == 7);
 
   // D2. Wrong stored password / AP absent: the stored config is what it is; boots never replace it.
-  wipe(); nvs = {{"wifi_ssid", "mesflow"}, {"wifi_pass", "fixture-wrong-pass"}}; u8 = {{"wifi_ver", 2}, {"wifi_prov", 0}};
+  wipe(); nvs = {{"wifi_ssid", "fixture-ssid"}, {"wifi_pass", "fixture-wrong-pass"}}; u8 = {{"wifi_ver", 2}, {"wifi_prov", 0}};
   for (int k = 1; k < mfwifi::SLOT_COUNT; ++k) { nvs["wifi_ssid" + std::to_string(k + 1)] = ""; nvs["wifi_pass" + std::to_string(k + 1)] = ""; }
   reboots(3, 1);
   assert(!strcmp(WIFI_PASSWORD, "fixture-wrong-pass"));
@@ -105,7 +111,7 @@ int main() {
   reboots(2, 1);
   assert(!strcmp(WIFI_SSID, "fixture-absent-ap"));
   // ... and the manual fix still works (USB wifi-set / portal path).
-  assert(setWifiSlotFromRequest(0, true, "mesflow", "fixture-fixed-pass", false, false, err));
+  assert(setWifiSlotFromRequest(0, true, "fixture-ssid", "fixture-fixed-pass", false, false, err));
   reboots(1, 1);
   assert(nvs["wifi_pass"] == "fixture-fixed-pass");
 
@@ -117,7 +123,7 @@ int main() {
   assert(onlyWifiWrites() && nvs["wifi_ssid"] == "fixture-primary" && u8["other_flag"] == 7);
 
   // F. Intentional clears are never undone: clear-wifi, then clear-config/factory-reset.
-  wipe(); ramClear(); bootWifi(); assert(usable() == 1);
+  wipe(); ramClear(); bootWifi(); assert(usable() == 4);
   assert(resetWifiSlotsToFactoryLabels());
   for (int boot = 0; boot < 2; ++boot) { writes.clear(); ramClear(); assert(!bootWifi() && usable() == 0 && writes.empty()); }
   wipe(); assert(resetWifiSlotsToFactoryLabels());   // namespace wiped, then forceSetupOnNextBoot()
@@ -129,8 +135,8 @@ int main() {
   assert(!nvs.count("wifi_ssid") && serialOut.find("retry next boot") != std::string::npos);
   failKey = "wifi_ssid"; writes.clear(); ramClear(); bootWifi(); assert(!nvs.count("wifi_ssid"));
   failKey.clear(); writes.clear(); ramClear();
-  assert(bootWifi() && nvs["wifi_ssid"] == "mesflow" && pw(0) == DUMMY);
-  reboots(1, 1);
+  assert(bootWifi() && nvs.count("wifi_ssid") && pw(3) == DUMMY && pw(6) == DUMMY);
+  reboots(1, 4);
 
   // H. Invalid default at runtime (defence in depth): nothing applied.
   wipe(); ramClear(); FACTORY_WIFI_DEFAULT_PASSWORD = "REPLACE_WITH_LOCAL_PASSWORD";
@@ -140,8 +146,8 @@ int main() {
   assert(serialOut.find("dummy") == std::string::npos && serialOut.find("fixture-") == std::string::npos);
   assert(serialOut.find("REPLACE") == std::string::npos);
   assert(serialOut.find("MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT") != std::string::npos);
-  assert(serialOut.find("Default network mesflow seeded") != std::string::npos);
-  puts("default network firmware: fresh seed, reboot/OTA keep, manual edit, existing, wrong pass, legacy, clears, retry, no leak PASS");
+  assert(serialOut.find("Kimex factory networks seeded (internal build, fresh NVS): 4 slot(s) stored") != std::string::npos);
+  puts("kimex factory default firmware: fresh seed, reboot/OTA keep, manual edit, existing, wrong pass, legacy, clears, retry, no leak PASS");
 }
 """
 
@@ -149,10 +155,10 @@ int main() {
 def _wifi_block() -> str:
     body = function(SOURCE, "bool loadDeviceConfig() {")
     start = body.index("  // Wi-Fi slots: fresh device")
-    end_marker = "  if (seeded) persistSeededWifiDefault();\n"
+    end_marker = "  if (seeded) persistSeededWifiDefault(__builtin_popcount(seeded));\n"
     end = body.index(end_marker) + len(end_marker)
     block = body[start:end]
-    assert "prefs.end();" in block and "migrateWifiSlotsInNvs()" in block and "seedDefaultNetwork" in block
+    assert "prefs.end();" in block and "migrateWifiSlotsInNvs()" in block and "seedFactoryLabels" in block
     return block
 
 
@@ -167,7 +173,7 @@ def test_firmware_boot_path_with_real_functions(tmp_path):
         "static void migrateWifiSlotsInNvs() {",
         "static bool setWifiSlotFromRequest(",
         "static bool resetWifiSlotsToFactoryLabels() {",
-        "static void persistSeededWifiDefault() {")]
+        "static void persistSeededWifiDefault(int n) {")]
     prefix = PREFIX.replace("#include <map>", "#include <map>\n#include <vector>")
     prefix += 'static const char* const FACTORY_WIFI_DEFAULT_NOTICE = "MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT:do-not-distribute";\n'
     prefix = prefix.replace('assert(std::string(ns) == "mesflow_cfg" && !ro);',
@@ -193,9 +199,9 @@ def test_every_clear_path_stores_an_empty_primary_so_no_reseed():
 def test_seed_is_gated_on_never_stored_wifi_and_logs_no_password():
     block = _wifi_block()
     gate = block.split("if (!wifiStored) {", 1)[1].split("}", 1)[0]
-    assert "FACTORY_WIFI_DEFAULT_PASSWORD && mfwifi::seedDefaultNetwork(ss, pp, FACTORY_WIFI_DEFAULT_PASSWORD)" in gate
-    assert block.count("seedDefaultNetwork") == 1
-    fn = function(SOURCE, "static void persistSeededWifiDefault() {")
+    assert "mfwifi::seedFactoryLabels(ss, pp, provisioned, FACTORY_WIFI_DEFAULT_PASSWORD)" in gate
+    assert block.count("seedFactoryLabels") == 1
+    fn = function(SOURCE, "static void persistSeededWifiDefault(int n) {")
     for line in fn.splitlines():
         if "printf" in line or "println" in line or line.strip().startswith(("mfwifi::DEFAULT", "FACTORY_WIFI_DEFAULT_NOTICE")):
             assert "wifiPassBuf" not in line and "FACTORY_WIFI_DEFAULT_PASSWORD" not in line, line
@@ -249,7 +255,7 @@ def test_public_build_has_no_default_even_with_a_local_header_on_disk(tmp_path):
 def test_private_marker_is_referenced_so_the_linker_keeps_it():
     gate = (ROOT / "esp/mesflow_factory_wifi_default.h").read_text()
     assert "FACTORY_WIFI_DEFAULT_NOTICE = MESFLOW_PRIVATE_BUILD_MARKER;" in gate
-    assert "FACTORY_WIFI_DEFAULT_NOTICE" in function(SOURCE, "static void persistSeededWifiDefault() {")
+    assert "FACTORY_WIFI_DEFAULT_NOTICE" in function(SOURCE, "static void persistSeededWifiDefault(int n) {")
 
 
 def test_internal_dummy_build_compiles_and_is_marked(tmp_path):

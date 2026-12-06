@@ -1,8 +1,8 @@
-# v5.6.20 - Default network "mesflow" for private internal builds (QA candidate, not released)
+# v5.6.20 - Kimex factory Wi-Fi default for private internal builds + same-SSID strongest AP / roaming (QA candidate, not released)
 
 - Based on 5.6.19 (PR #83, keypad grid test); every 5.6.19 behaviour is kept.
 - **Public / CI / OTA builds: no functional change.** They contain no Wi-Fi password, and a fresh device still opens the setup portal.
-- **Private internal build only** (`MESFLOW_INTERNAL_WIFI_DEFAULT=1`, password from the git-ignored `esp/wifi_defaults.local.h`): if the NVS has **never** held Wi-Fi (no `wifi_ssid` key, i.e. the first boot after a fresh/erased flash), the primary slot is seeded with SSID `mesflow` + that password and stored. The kiosk then connects without per-device setup.
+- **Private internal build only** (`MESFLOW_INTERNAL_WIFI_DEFAULT=1`, password only in the git-ignored `esp/wifi_defaults.local.h`): if the NVS has **never** held Wi-Fi (no `wifi_ssid` key, i.e. the first boot after a fresh/erased flash), the 4 Kimex SSID slots (`KIMEXVN-OFFICE`, `KIMEX VN`, `Kimex - Viet Nam`, `KIMEX-FACTORY`) get the shared password and are stored. The primary slot stays empty. The kiosk then connects through the existing multi-SSID selection without per-device setup. (Admin correction, 2026-12-06: this replaces the earlier mesflow-only seed, which was never built with a real secret.)
 - **Never overwritten:** stored Wi-Fi (including a wrong password or an absent AP), OTA/reboot, legacy 3-slot NVS, pairing/token, device ID, server, calibration, queue. `clear-wifi`, `clear-config` and `factory-reset` store an empty primary, so the default never returns after an intentional clear. Manual edits (portal, USB `wifi-set`) work as before.
 - Build: `--private-usb-profile <A/B profile>` (fresh USB flash) or `--serial-profile <huge_app profile>`. Both are refused in OTA mode and in CI. `verify_ota_release.py` and `make_legacy_ota_zip.py` refuse a private binary.
 
@@ -21,3 +21,6 @@ Roaming while connected (`esp/mesflow_wifi_roam_policy.h`):
 - **DHCP failure** (associated but no IP on 2 consecutive reconnect checks): one async scan, then **one** attempt pinned to the strongest *other* AP of the SSID. The next reconnect check starts unpinned again.
 
 Unchanged: NVS, credentials, slots, identity, token, calibration and the offline queue. The new code has no NVS or queue access. Thresholds are proposals to tune on hardware.
+
+## Build 20261206.0003
+The private default now seeds the 4 Kimex SSIDs instead of a primary `mesflow`. Public binaries are unaffected because the seed code is compiled out.
