@@ -22,6 +22,11 @@
   - The job stays **PENDING**: 40D0 never polls `/agent/api/esp-ota/check`, because it has no effective Agent URL.
   - The live app does not set `MESFLOW_OTA_AGENT_URL`, so heartbeats advertise none; the other kiosks still use their stored Agent.
   - Nothing was installed. Unblocking needs an approved config change (40D0 Agent URL, or the server env), or a job cancel.
+  - **06:28: the admin-approved per-kiosk Agent `https://deploy.mesflow.net/agent` cannot be applied on 5.6.18.**
+    - Maintenance `/maintenance/api-url` is the only per-kiosk setter. It stores the Agent as MANUAL, and `mfota::manualAgentAllowedForServer` requires the same host as the server `https://mesflow.net`, so it returns 409.
+    - USB provisioning has no Agent field.
+    - `https://mesflow.net/agent` reaches the same Agent and is accepted, but needs a new admin decision.
+    - Nothing changed. Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-AGENT-URL-40D0.md`.
   - Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-CANARY-40D0.md`.
   - The 5.6.18 console treats `status`/`config` as input; use listen-only.
 
