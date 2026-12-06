@@ -159,15 +159,15 @@ char DEVICE_NAME[64]     = "ESP32 Kiosk Demo 01";
 char STATION_CODE[40]    = "LASER-01";
 char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
-#define FW_VERSION "5.6.19"
-#define FW_BUILD "20261205.0002"
+#define FW_VERSION "5.6.20"
+#define FW_BUILD "20261206.0001"
 #if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
 #define HW_MODEL "JC4827W543-COMPILE-ONLY"
 #else
 #define HW_MODEL "ES3C28P"
 #endif
 static const char* USB_PROVISION_PROTOCOL = "MESFLOW-KIOSK-USB-ENROLLMENT-V1";
-const char* APP_VERSION  = "ESP32-KIOSK-5.6.19-KIMEX-INTEGRATED";
+const char* APP_VERSION  = "ESP32-KIOSK-5.6.20-KIMEX-INTEGRATED";
 // Hardware profile + build id are injected per profile by
 // scripts/build-ota-release.sh (generated mesflow_build_profile.h). A plain
 // build has NO profile: the Agent then blocks it as PROFILE_REQUIRED instead
@@ -192,6 +192,8 @@ const char* APP_VERSION  = "ESP32-KIOSK-5.6.19-KIMEX-INTEGRATED";
 // Embedded identity the Agent reads from the binary itself at upload.
 extern "C" __attribute__((used)) const char MESFLOW_FW_IDENTITY[] =
     "MESFLOW_FW_IDENTITY:version=" FW_VERSION ";build=" MESFLOW_BUILD_ID ";profile=" MESFLOW_HW_PROFILE ";hw=" HW_MODEL ";end";
+// Optional internal-only default network (off in public builds).
+#include "mesflow_factory_wifi_default.h"
 #ifdef CONFIG_IDF_FIRMWARE_CHIP_ID
 static const uint16_t OTA_EXPECTED_CHIP_ID = CONFIG_IDF_FIRMWARE_CHIP_ID;
 #else
@@ -3180,6 +3182,25 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   return ok;
 }
 
+// Internal builds only (mesflow_factory_wifi_default.h). Persists the primary
+// default network seeded in RAM on a device whose NVS never held Wi-Fi. Commit
+// point = "wifi_ssid", written LAST: until it sticks the device still reads as
+// fresh and the next boot retries. Writes only Wi-Fi keys. Logs the public SSID
+// label only, never the password.
+static void persistSeededWifiDefault() {
+  Preferences p;
+  const bool opened = p.begin("mesflow_cfg", false);
+  bool ok = opened;
+  for (int8_t k = 1; ok && k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(p, k);
+  ok = ok && persistWifiMeta(p);
+  ok = ok && putVerifiedString(p, "wifi_pass", wifiPassBuf(0));
+  ok = ok && putVerifiedString(p, "wifi_ssid", wifiSsidBuf(0));
+  if (opened) p.end();
+  Serial.printf("[WIFI] Default network %s seeded (internal build, fresh NVS): %s [%s]\n",
+                mfwifi::DEFAULT_NETWORK_SSID, ok ? "stored" : "WRITE FAILED, retry next boot",
+                FACTORY_WIFI_DEFAULT_NOTICE);
+}
+
 bool loadDeviceConfig() {
   prefs.begin("mesflow_cfg", true);
   String ssid = prefs.getString("wifi_ssid", "");
@@ -3205,7 +3226,12 @@ bool loadDeviceConfig() {
   }
   prefs.end();
   const bool migrate = wifiStored && wifiVer < mfwifi::SLOT_SCHEMA_VERSION;
-  if (!wifiStored) mfwifi::freshDefaults(ss, pp, provisioned);
+  bool seeded = false;
+  if (!wifiStored) {
+    mfwifi::freshDefaults(ss, pp, provisioned);
+    // Internal build only: never-configured NVS -> primary default network.
+    seeded = FACTORY_WIFI_DEFAULT_PASSWORD && mfwifi::seedDefaultNetwork(ss, pp, FACTORY_WIFI_DEFAULT_PASSWORD);
+  }
   else if (migrate) mfwifi::migrateLegacy(ss, pp, provisioned);
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
     strlcpy(wifiSsidBuf(k), ss[k], mfwifi::SSID_CAP);
@@ -3213,6 +3239,7 @@ bool loadDeviceConfig() {
   }
   wifiProvisioned = provisioned;
   if (migrate) migrateWifiSlotsInNvs();
+  if (seeded) persistSeededWifiDefault();
   copyConfigValue(SERVER_BASE, sizeof(SERVER_BASE), server);
   migrateOtaConfig(otaAgent);
   copyConfigValue(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), otaAgent);

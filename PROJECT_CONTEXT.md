@@ -1,5 +1,33 @@
 # ESP Kiosk project context
 
+## Latest handoff — 5.6.20 default network "mesflow" for private builds (2026-12-06, draft PR #84)
+- **Branch:** `feat/wifi-mesflow-default-20261206` @ 55680e2, stacked on #83 (5.6.19, the build OTA'd to kiosk 4). Draft PR #84, NOT merged.
+- **Mechanism (reused from draft #79):**
+  - opt-in `MESFLOW_INTERNAL_WIFI_DEFAULT=1`;
+  - password only in the git-ignored `esp/wifi_defaults.local.h` (0600);
+  - `.kimex-wifi` build tag and `MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT` marker;
+  - refused in OTA mode and in CI.
+- **Behaviour:**
+  - `loadDeviceConfig()` seeds slot 0 = `mesflow` (`mfwifi::DEFAULT_NETWORK_SSID`) only when `mesflow_cfg` has no `wifi_ssid` key;
+  - `persistSeededWifiDefault()` writes slots 1-7, then meta, then `wifi_pass`, then `wifi_ssid` LAST (commit point).
+- **Preserve these invariants:**
+  - every clear goes through `resetWifiSlotsToFactoryLabels()`, which stores an empty `wifi_ssid`, so a cleared board is never re-seeded;
+  - stored Wi-Fi is never touched.
+- **New build mode** `--private-usb-profile <A/B profile>`: a private app for a FRESH USB flash only (blank otadata, app at 0x10000), with no zip produced. `make_legacy_ota_zip.py` and `verify_ota_release.py` refuse private binaries.
+- **Verified locally:**
+  - CI Python list 299 passed;
+  - all CI host steps pass;
+  - harness `tools/test_factory_wifi_default.py` uses real firmware functions and catches 3 mutations;
+  - locked public build: app `ae8ff193…125534`, legacy zip `ba899cc9…5ebb6c`, RELEASE_VERIFY PASS, no marker;
+  - private build with the DUMMY header: OK, then deleted.
+- **Artifacts:** `~/workspace/task-artifacts/esp-wifi-default-5619-20261206/`.
+- **Open items:**
+  - BLOCKER: the admin must issue the real `mesflow` password over a secure channel;
+  - Codex review is pending (usage limit);
+  - not flashed / not OTA'd;
+  - a fresh board still needs server URL/enrollment;
+  - #79 (Kimex label default) remains a separate draft; this PR does not include its label seeding or `wifi-kimex-default` command.
+
 ## Latest handoff — offline op cache: resolver parity + server working set (2026-12-05)
 - #74 (projection resolver for -44) was MERGED by the owner account at 50c7fe4. Independent review then found further parity defects, now fixed in follow-up **PR #78** (`fix/legacy-qr-casefold-utf8-evidence-20261205` @ baaedbe):
   - `resolve()` folds ASCII case like the server's `upper()`;
