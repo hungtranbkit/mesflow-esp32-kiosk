@@ -1,5 +1,32 @@
 # ESP Kiosk project context
 
+## Latest handoff — 5.6.21 recovery-menu test shortcuts (2026-12-07, branch feat/recovery-menu-test-shortcuts-20261207)
+- **Base:** main 0f93117 (5.6.18). 5.6.19 (#83) and 5.6.20 (#84) stay open and unmerged, so this uses the next free version: **5.6.21**, build 20261207.0001.
+- **Conflict:** #83 also changes the recovery menu (6→9 grid keypad test), so expect a conflict in `drawRecoveryMenu` / `handleRecoveryMenuKey`.
+- **MENU KHÔI PHỤC:**
+  - Items: 1 Thử lại mạng, 2 Đồng bộ lại, 3 Cài đặt Wi-Fi, 4 **Kiểm tra bàn phím**, 5 Khởi động lại, 6 Thông tin thiết bị, 7 Bảo trì, 8 **Kiểm tra máy quét**.
+  - Layout: 8 rows of 26 px (y 62–270, MF_FONT_16 line height 21).
+  - Footer: `* GIỮ: WI-FI` / `# QUAY LẠI`. `#` and `*` close the menu; `4` no longer does.
+- **4 (keypad test):** reuses `startKeypadTestMode()`, still READY-only with no pending transaction. On refusal it shows a notice and reopens the menu.
+  - Exits are the existing ones: page-0 `*`, the last-page `#`, USB `keypad-test stop`, and the 10-minute idle timeout.
+  - New exit: hold `*` → `openRecoveryMenu()` stops the test first. A countdown abort redraws the test page.
+  - **Offline not enabled.** An OFFLINE→READY transition (`setUi(READY)` near `setupResumePending`) would leave the test running behind a READY screen.
+- **8 (scanner test):** the same QR diagnostic as before; 6 > 8 is kept.
+  - During the scanner rest window, `finishSuppressedScannerFrame()` records the frame DIAG_ONLY when the diagnostic screen is open. It never dispatches.
+- **While either test owns the LCD:**
+  - `serviceStateWatchdog()` does not recover, so no STUCK_STATE event is emitted;
+  - `drawReady()` does not paint over the test.
+- **Tests:**
+  - new `tools/test_recovery_menu_shortcuts.py`: real menu bodies, layout and watchdog; 5 mutations all killed. Added to CI;
+  - `test_scanner_uart_firmware`: rest + diagnostic behaviour plus a mutation;
+  - qr_diag and setup_portal contracts adjusted.
+- **Verified locally at 9dd533b:**
+  - all CI host steps rc=0; pytest 268 passed;
+  - `build-ota-release.sh` rc=0: app 1,553,968 B, sha256 af4ce6201d723d113d2d9060ad261bd96565ceeb37e28dbdf0cae637305745f0;
+  - zip `esp-kiosk-5.6.21+20261207.0001.g9dd533bd1c.ota.zip`, sha256 8b8232af672e53d1ec037b63ed1fa14c8e7e064b866dc3cbd0ceefc28d118df6, RELEASE_VERIFY PASS;
+  - JC4827 compile rc=0.
+- **Not done:** no flash, no OTA, no LCD check on hardware. 40D0 was deliberately left on 5.6.18 because the admin is testing on it.
+
 ## Latest handoff — offline op cache: resolver parity + server working set (2026-12-05)
 - #74 (projection resolver for -44) was MERGED by the owner account at 50c7fe4. Independent review then found further parity defects, now fixed in follow-up **PR #78** (`fix/legacy-qr-casefold-utf8-evidence-20261205` @ baaedbe):
   - `resolve()` folds ASCII case like the server's `upper()`;
