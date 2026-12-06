@@ -70,7 +70,7 @@ def test_selection_and_reconnect_cover_every_slot_and_skip_unprovisioned():
 def test_setup_cancel_resumes_with_configured_active_slot_without_rewriting_nvs():
     source = SOURCE.read_text()
     cancel = source.split("static void cancelSetupPortal() {", 1)[1].split("static void serviceSetupPortalInput()", 1)[0]
-    assert "WiFi.begin(WIFI_SSID, WIFI_PASSWORD)" in cancel
+    assert "wifiStartStation(WIFI_SSID, WIFI_PASSWORD)" in cancel
     assert "saveDeviceConfig()" not in cancel
 
 

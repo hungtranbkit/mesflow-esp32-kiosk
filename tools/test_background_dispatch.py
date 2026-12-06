@@ -96,6 +96,13 @@ bool canSendHeartbeat() { return true; }
 void sendHeartbeat() { ++heartbeats; lastHeartbeatAt = now; now += 25; }
 void scheduleOtaCheck() { ++otaSchedules; }
 void serviceWifiPreferredNetwork() {}
+// Same-SSID roam / DHCP-retry hooks (covered by test_wifi_roam_firmware.py).
+bool wifiScanBusy() { return false; }
+bool wifiNoIpScanPending() { return false; }
+void wifiNoteLinkDown() {}
+void wifiNoteLinkUp() {}
+bool wifiServiceNoIpScan() { return false; }
+void wifiReconnectTick() { WiFi.reconnect(); }
 static mfbackground::Turn backgroundTurn;
 """
 
