@@ -174,6 +174,15 @@ class RecoveryMenuShortcuts(unittest.TestCase):
         self.assertIn("} else if (key == '#') keypadTestPage = 2;", handler)
         self.assertIn("stopKeypadTestMode();  // Never leave a kiosk in the test view indefinitely.", SOURCE)
 
+    def test_grid_status_band_stays_above_footer(self):
+        # rows end at 66 + 4*40 + 3*6 = 244; band 246..272; text ends 246+15+8 = 269.
+        self.assertIn("KGT_TOP + mfkgt::ROWS * KGT_CELL_H + (mfkgt::ROWS - 1) * KGT_GAP + 2;", SOURCE)
+        self.assertIn("static constexpr int16_t KGT_STATUS_H = FOOTER_Y - KGT_STATUS_Y;", SOURCE)
+        self.assertIn('static_assert(KGT_STATUS_H >= 26,', SOURCE)
+        status = function(SOURCE, "static void drawKeypadGridStatus() {")
+        self.assertIn("tft.fillRect(0, y, SW, KGT_STATUS_H, C_BG);", status)
+        self.assertIn(", y + 15);", status)
+
     def test_tests_own_the_lcd(self):
         ready = function(SOURCE, "void drawReady(uint8_t frame) {")
         self.assertIn("if (keypadTestActive || qrDiagScreen.active) return;", ready)

@@ -160,7 +160,7 @@ char STATION_CODE[40]    = "LASER-01";
 char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
 #define FW_VERSION "5.6.22"
-#define FW_BUILD "20261207.0002"
+#define FW_BUILD "20261207.0003"
 #if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
 #define HW_MODEL "JC4827W543-COMPILE-ONLY"
 #else
@@ -10905,9 +10905,14 @@ static void drawKeypadGridCell(int8_t index) {
   tft.print(mfkgt::KEYS[index]);
 }
 
+// Status band sits between the last grid row and the footer (never paints over it).
+static constexpr int16_t KGT_STATUS_Y = KGT_TOP + mfkgt::ROWS * KGT_CELL_H + (mfkgt::ROWS - 1) * KGT_GAP + 2;
+static constexpr int16_t KGT_STATUS_H = FOOTER_Y - KGT_STATUS_Y;
+static_assert(KGT_STATUS_H >= 26, "keypad grid status band must fit above the footer");
+
 static void drawKeypadGridStatus() {
-  const int16_t y = KGT_TOP + mfkgt::ROWS * (KGT_CELL_H + KGT_GAP) + 2;
-  tft.fillRect(0, y, SW, 34, C_BG);
+  const int16_t y = KGT_STATUS_Y;
+  tft.fillRect(0, y, SW, KGT_STATUS_H, C_BG);
   char line1[48], line2[48];
   snprintf(line1, sizeof(line1), "PHIM CUOI: %c   DA THU: %u/%u", keypadGridState.lastKey,
            static_cast<unsigned>(mfkgt::uniqueCount(keypadGridState)), static_cast<unsigned>(mfkgt::KEY_COUNT));
@@ -10916,10 +10921,10 @@ static void drawKeypadGridStatus() {
   tft.setTextSize(1);
   tft.setTextWrap(false);
   tft.setTextColor(C_TEXT, C_BG);
-  tft.setCursor((SW - static_cast<int16_t>(strlen(line1)) * 6) / 2, y + 4);
+  tft.setCursor((SW - static_cast<int16_t>(strlen(line1)) * 6) / 2, y + 3);
   tft.print(line1);
   tft.setTextColor(keypadTestI2cErrors ? C_ERR : C_MUTED, C_BG);
-  tft.setCursor((SW - static_cast<int16_t>(strlen(line2)) * 6) / 2, y + 18);
+  tft.setCursor((SW - static_cast<int16_t>(strlen(line2)) * 6) / 2, y + 15);  // ends y+23 < FOOTER_Y
   tft.print(line2);
   keypadGridShownI2cErrors = keypadTestI2cErrors;
   keypadGridStatusDrawnAt = millis();
