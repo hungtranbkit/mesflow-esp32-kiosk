@@ -1,5 +1,23 @@
 # ESP Kiosk project context
 
+## Latest handoff — 5.6.22 OTA candidate (2026-12-07, branch feat/recovery-menu-grid-5622-20261207, draft PR #86)
+- **What it is:** #85 (5.6.21 recovery-menu shortcuts) merged with #83 (5.6.19 3x4 keypad grid test).
+  - Menu 4: calibrated → `startKeypadGridTest("RECOVERY_MENU")` (all 12 keys incl. # and * testable; hold * 2 s to exit); uncalibrated → the existing paged `startKeypadTestMode()`.
+  - The grid status band is now 246..272 (`KGT_STATUS_Y/H`, `static_assert`). It used to overlap the footer.
+  - Version 5.6.22 / 20261207.0003. 5.6.19/.20/.21 are taken; .0002 (7564a8f) is superseded and was never uploaded.
+- **Verified at code head bfd0163:**
+  - host rc 0, pytest 273 passed, build rc 0, RELEASE_VERIFY PASS, JC4827 compile rc 0;
+  - app sha256 `eb0df4b873174303182862c2dacbe3a1fe13eac2300d18356185cf72a02a9fa7`, legacy zip `282316e0…0e764cab`;
+  - Codex independent review round 3 PASS.
+  - Receipt: `~/workspace/task-artifacts/esp-ota-5622-20261207/RECEIPT.md`.
+- **NOT deployed.** No OTA, upload or flash. OTA is stopped at these gates:
+  - per-target admin approval (runbook §0: one UUID+MAC+from/to);
+  - physical LCD/keypad acceptance;
+  - owner merge of the draft PR.
+- **Risk:** kiosks 6 (…75:10) and 8 (…3A:88) run private 5.6.20 `.kimex-wifi` builds with local-only Wi-Fi roaming (8fd2792). OTA to 5.6.22 removes the roaming, so the admin must decide first.
+- **Canary candidate:** 40D0 (fe04c6e5, 5.6.18, READY, queue 0). It is the admin's test board, with scanner-window OFF in NVS; OTA keeps that setting.
+- **Supersedes:** #85 and #83 (leave them for the owner to close).
+
 ## Latest handoff — 5.6.21 recovery-menu test shortcuts (2026-12-07, branch feat/recovery-menu-test-shortcuts-20261207)
 - **Base:** main 0f93117 (5.6.18). 5.6.19 (#83) and 5.6.20 (#84) stay open and unmerged, so this uses the next free version: **5.6.21**, build 20261207.0001.
 - **Conflict:** #83 also changes the recovery menu (6→9 grid keypad test), so expect a conflict in `drawRecoveryMenu` / `handleRecoveryMenuKey`.
