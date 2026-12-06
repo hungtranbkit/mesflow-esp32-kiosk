@@ -17,6 +17,13 @@
 - **Risk:** kiosks 6 (…75:10) and 8 (…3A:88) run private 5.6.20 `.kimex-wifi` builds with local-only Wi-Fi roaming (8fd2792). OTA to 5.6.22 removes the roaming, so the admin must decide first.
 - **Canary candidate:** 40D0 (fe04c6e5, 5.6.18, READY, queue 0). It is the admin's test board, with scanner-window OFF in NVS; OTA keeps that setting.
 - **Supersedes:** #85 and #83 (leave them for the owner to close).
+- **Canary 2026-12-07 03:12 ICT (admin-approved, 40D0 fe04c6e5, 5.6.18→5.6.22):**
+  - Agent firmware c41665a7, job `8612c7cb-8c81-4f6c-9db4-ddc888267998`.
+  - The job stays **PENDING**: 40D0 never polls `/agent/api/esp-ota/check`, because it has no effective Agent URL.
+  - The live app does not set `MESFLOW_OTA_AGENT_URL`, so heartbeats advertise none; the other kiosks still use their stored Agent.
+  - Nothing was installed. Unblocking needs an approved config change (40D0 Agent URL, or the server env), or a job cancel.
+  - Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-CANARY-40D0.md`.
+  - The 5.6.18 console treats `status`/`config` as input; use listen-only.
 
 ## Latest handoff — 5.6.21 recovery-menu test shortcuts (2026-12-07, branch feat/recovery-menu-test-shortcuts-20261207)
 - **Base:** main 0f93117 (5.6.18). 5.6.19 (#83) and 5.6.20 (#84) stay open and unmerged, so this uses the next free version: **5.6.21**, build 20261207.0001.
