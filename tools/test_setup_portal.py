@@ -150,6 +150,7 @@ constexpr uint32_t WIFI_SETUP_HOLD_MS=10000, RECOVERY_MENU_HOLD_MS=5000, RECOVER
 int productionKeys=0;
 void openRecoveryMenu(){recoveryMenuActive=true;}
 void drawRecoveryCountdown(int){}
+void drawKeypadTestMode(){}
 void handleKeypadKey(char){++productionKeys;}
 void printKeypadPair(uint8_t){}
 void markKeypadNeedsCalibration(const char*){}

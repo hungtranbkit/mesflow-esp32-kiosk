@@ -158,15 +158,15 @@ char DEVICE_NAME[64]     = "ESP32 Kiosk Demo 01";
 char STATION_CODE[40]    = "LASER-01";
 char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
-#define FW_VERSION "5.6.18"
-#define FW_BUILD "20261205.0001"
+#define FW_VERSION "5.6.21"
+#define FW_BUILD "20261207.0001"
 #if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
 #define HW_MODEL "JC4827W543-COMPILE-ONLY"
 #else
 #define HW_MODEL "ES3C28P"
 #endif
 static const char* USB_PROVISION_PROTOCOL = "MESFLOW-KIOSK-USB-ENROLLMENT-V1";
-const char* APP_VERSION  = "ESP32-KIOSK-5.6.18-KIMEX-INTEGRATED";
+const char* APP_VERSION  = "ESP32-KIOSK-5.6.21-KIMEX-INTEGRATED";
 // Hardware profile + build id are injected per profile by
 // scripts/build-ota-release.sh (generated mesflow_build_profile.h). A plain
 // build has NO profile: the Agent then blocks it as PROFILE_REQUIRED instead
@@ -2662,14 +2662,14 @@ void drawSectionLabel(const char* label) {
               FONT_HEADER, FONT_HEADER, 1, TextAlign::LEFT, C_MUTED, true);
 }
 
-void drawOptionRow(const char* number, const char* label, int16_t y) {
+void drawOptionRow(const char* number, const char* label, int16_t y, int16_t h = 28) {
   constexpr int16_t NUMBER_X = 24;
   constexpr int16_t NUMBER_W = 24;
   constexpr int16_t TEXT_X = 58;
   constexpr int16_t TEXT_W = SW - TEXT_X - SCREEN_RIGHT_MARGIN;
-  drawCenteredTextFit(number, NUMBER_X, y, NUMBER_W, 28,
+  drawCenteredTextFit(number, NUMBER_X, y, NUMBER_W, h,
                       FONT_OPTION, FONT_OPTION, 1, C_INFO, true);
-  drawTextBox(label, TEXT_X, y, TEXT_W, 28,
+  drawTextBox(label, TEXT_X, y, TEXT_W, h,
               FONT_OPTION, FONT_OPTION, 1, TextAlign::LEFT, C_TEXT, true);
 }
 
@@ -6141,6 +6141,9 @@ void drawStatusGlyph(int16_t cx, int16_t cy, uint16_t color, char glyph) {
 
 void drawReady(uint8_t frame) {
   (void)frame;
+  // A keypad/scanner test owns the LCD; network/offline transitions must not
+  // paint READY over it. Both tests redraw the production UI when they exit.
+  if (keypadTestActive || qrDiagScreen.active) return;
   lastScanRenderCache.invalidate();
   lastScanPrivacyExpiredDisplayed = lastScan.count &&
       millis() - lastScan.atMs >= 60000UL;
@@ -7175,6 +7178,9 @@ void recoverUiFromStuck(const char* reason, bool userRequested) {
 void serviceStateWatchdog() {
   if (millis() - lastStateWatchdogAt < STATE_WATCHDOG_CHECK_MS) return;
   lastStateWatchdogAt = millis();
+  // Keypad/scanner tests are local and own the screen: never recover (and
+  // never emit STUCK_STATE) underneath them, e.g. while OFFLINE.
+  if (keypadTestActive || qrDiagScreen.active) return;
   const uint32_t limit = maxStateDurationMs(uiState);
   if (!limit) return;
   const uint32_t age = millis() - stateEnteredAt;
@@ -10137,6 +10143,23 @@ static void clearScannerFrame() {
 static void finishSuppressedScannerFrame(const char* reason) {
   if (!scannerFrameObservedBytes) return;
   scannerFrameCount++;
+  if (qrDiagScreen.active) {
+    // Scanner test (recovery menu 8) is display-only, so the rest window does
+    // not apply: record the masked diagnostic entry exactly like the active
+    // path's DIAG_ONLY branch. No lookup, workflow or production call.
+    const mfqrdiag::Entry diag = mfqrdiag::inspect(scannerFrame, scannerFrameLength, scannerFrameObservedBytes,
+                                                   scannerFrameOverflow, reason, millis());
+    const uint32_t seq = qrDiagRing.record(diag);
+    Serial.printf("[QR DIAG] seq=%lu bytes=%u data=%u valid=%s qr=%s rest=1\n",
+                  static_cast<unsigned long>(seq), static_cast<unsigned>(diag.bytes),
+                  static_cast<unsigned>(diag.dataBytes), mfqrdiag::validityName(diag.validity), diag.masked);
+    qrDiagRing.finish(seq, "DIAG_ONLY", 0, 0, true);
+    qrDiagScreen.age = 0;
+    qrDiagScreen.lastActivity = millis();
+    drawQrDiagScreen();
+    clearScannerFrame();
+    return;
+  }
   const mfls::Result result = scannerFrameOverflow ? mfls::Result::FRAME_ERROR : mfls::Result::REST;
   recordLastScan(scannerFrame, scannerFrameLength, mfls::Source::UART, result,
                  scannerFrameObservedBytes);
@@ -10893,13 +10916,15 @@ static void drawRecoveryMenu() {
   tft.fillScreen(C_BG);
   drawIndustrialHeader(WiFi.status() == WL_CONNECTED ? C_OK : C_ERR);
   drawCenteredTextFit("MENU KHÔI PHỤC", SCREEN_LEFT_MARGIN, 38, 216, 22, FONT_TITLE, FONT_TITLE - 1, 1, C_INFO, true);
-  const char* items[] = {"Thử lại mạng", "Đồng bộ lại", "Cài đặt Wi-Fi", "Quay lại", "Khởi động lại",
-                         "Thông tin thiết bị", "Bảo trì (đổi server)"};
-  for (uint8_t i = 0; i < 7; i++) {
+  // 8 rows of 26 px (MF_FONT_16 line height 21) fit between the title
+  // (ends y=60) and the footer (FOOTER_Y=272): 62 + 8*26 = 270.
+  const char* items[] = {"Thử lại mạng", "Đồng bộ lại", "Cài đặt Wi-Fi", "Kiểm tra bàn phím", "Khởi động lại",
+                         "Thông tin thiết bị", "Bảo trì (đổi server)", "Kiểm tra máy quét"};
+  for (uint8_t i = 0; i < 8; i++) {
     char number[3]; snprintf(number, sizeof(number), "%u", (unsigned)(i + 1));
-    drawOptionRow(number, items[i], 64 + i * 31);
+    drawOptionRow(number, items[i], 62 + i * 26, 26);
   }
-  drawFooter("* GIỮ: WI-FI", "4 QUAY LẠI");
+  drawFooter("* GIỮ: WI-FI", "# QUAY LẠI");
 }
 
 static void drawRecoveryCountdown(int secondsLeft) {
@@ -10972,6 +10997,9 @@ static void serviceQrDiag() {
 }
 
 static void openRecoveryMenu() {
+  // Holding '*' >= 5 s during the keypad test is its exit; otherwise the
+  // test would keep owning every key while the menu is drawn.
+  if (keypadTestActive) stopKeypadTestMode();
   recoveryMenuActive = true;
   recoveryInfoActive = false;
   lastUserActionAt = millis();   // reached by holding '*', not via handleKeypadKey
@@ -10985,13 +11013,20 @@ static void closeRecoveryMenu() {
   redrawProductionUi();
 }
 
+// Scanner test (QR diagnostic): reachable as menu 8 and, unchanged, as
+// Thông tin thiết bị > 8. Display only; frames never reach the business path.
+static void openQrDiagFromRecoveryMenu() {
+  recoveryInfoActive = false;
+  qrDiagScreen.open(millis());
+  Serial.println("[QR DIAG] screen open (scans are NOT dispatched while open)");
+  drawQrDiagScreen();
+}
+
 static void handleRecoveryMenuKey(char key) {
   if (recoveryInfoActive) {
     recoveryInfoActive = false;
     if (key == '8') {   // Thông tin thiết bị > 8: temporary QR diagnostic screen
-      qrDiagScreen.open(millis());
-      Serial.println("[QR DIAG] screen open (scans are NOT dispatched while open)");
-      drawQrDiagScreen();
+      openQrDiagFromRecoveryMenu();
       return;
     }
     drawRecoveryMenu();
@@ -11017,7 +11052,16 @@ static void handleRecoveryMenuKey(char key) {
     case '3':   // Wi-Fi setup portal
       startSetupPortal("Recovery menu");
       break;
-    case '4': case '*': case '#':
+    case '4':   // keypad test (existing startKeypadTestMode; no MES transaction)
+      closeRecoveryMenu();
+      if (!startKeypadTestMode()) {
+        Serial.println("[KEYPAD TEST] Refused from recovery menu: require READY, keypad present and no pending transaction.");
+        drawSimple("KIỂM TRA BÀN PHÍM", "CHƯA THỂ BẮT ĐẦU", "CẦN MÀN HÌNH CHỜ,", "KHÔNG CÓ GIAO DỊCH CHỜ", C_WARN);
+        delay(1500);
+        openRecoveryMenu();
+      }
+      break;
+    case '*': case '#':
       closeRecoveryMenu();
       break;
     case '5':
@@ -11032,6 +11076,9 @@ static void handleRecoveryMenuKey(char key) {
     case '7':
       recoveryMenuActive = false;
       enterMaintenanceMode(false);
+      break;
+    case '8':   // scanner test (QR diagnostic); # or * returns to this menu
+      openQrDiagFromRecoveryMenu();
       break;
     default:
       break;
@@ -11372,8 +11419,10 @@ void serviceKeypad() {
       // the countdown: just restore the screen. The menu stays open on release.
       const uint32_t held = millis() - wifiSetupHoldStartedAt;
       if (!wifiSetupHoldTriggered && !recoveryMenuActive) {
-        if (held >= RECOVERY_COUNTDOWN_FROM_MS) redrawProductionUi();
-        else handleKeypadKey('*');
+        if (held >= RECOVERY_COUNTDOWN_FROM_MS) {
+          if (keypadTestActive) drawKeypadTestMode();  // countdown aborted: back to the test page
+          else redrawProductionUi();
+        } else handleKeypadKey('*');
       }
       recoveryCountdownShown = -1;
       wifiSetupHoldActive = false;

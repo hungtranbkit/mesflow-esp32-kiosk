@@ -46,7 +46,10 @@ def test_ram_only_no_persistence_or_telemetry():
 
 def test_operator_access_and_temporary():
     rec = body("static void handleRecoveryMenuKey(char key) {")
-    assert "key == '8'" in rec and "qrDiagScreen.open(millis())" in rec
+    # 5.6.21: reachable as menu 8 and (unchanged) as Thông tin thiết bị > 8.
+    assert "key == '8'" in rec and "case '8':" in rec
+    assert rec.count("openQrDiagFromRecoveryMenu();") == 2
+    assert "qrDiagScreen.open(millis())" in body("static void openQrDiagFromRecoveryMenu() {")
     assert "Screen::open" not in HEADER  # open() always clears debug
     assert "void open(uint32_t now) { active = true; debug = false;" in HEADER
     assert "serviceQrDiag();" in body("void loop() {")

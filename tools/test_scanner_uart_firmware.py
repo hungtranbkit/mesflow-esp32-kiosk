@@ -105,6 +105,9 @@ class ScannerUartFirmware(unittest.TestCase):
             "duplicate business event dispatched": (
                 "nowMs - lastDispatchedScanAt <= 3000UL) {",
                 "nowMs - lastDispatchedScanAt <= 3000UL && false) {"),
+            "scanner test blocked by the rest window": (
+                '    qrDiagRing.finish(seq, "DIAG_ONLY", 0, 0, true);\n    qrDiagScreen.age = 0;\n    qrDiagScreen.lastActivity = millis();\n    drawQrDiagScreen();\n    clearScannerFrame();\n    return;\n  }\n  const mfls::Result result',
+                '    clearScannerFrame();\n    return;\n  }\n  const mfls::Result result'),
             "raw QR payload logged": (
                 "  scannerText.trim();\n  const uint32_t nowMs",
                 '  scannerText.trim();\n  Serial.printf("%s", scannerText.c_str());\n  const uint32_t nowMs'),
