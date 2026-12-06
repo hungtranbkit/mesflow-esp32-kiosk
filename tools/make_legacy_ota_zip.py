@@ -45,6 +45,11 @@ def convert(release: Path, out_dir: Path) -> list[Path]:
             sha = hashlib.sha256(data).hexdigest()
             if sha != man.get("sha256") or len(data) != man.get("size"):
                 _die("SHA256_MISMATCH")
+            # A private internal build (embedded Wi-Fi default) must never become
+            # an Agent upload, whatever its manifest says.
+            if (b"MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT" in data or man.get("private_factory_wifi_default")
+                    or str(man.get("build_id", "")).endswith(".kimex-wifi")):
+                _die("PRIVATE_WIFI_DEFAULT_BUILD")
             prof = man.get("profile") or {}
             hw = str(prof.get("hardware_model") or "")
             pid = str(prof.get("profile_id") or art.get("profile_id") or "")

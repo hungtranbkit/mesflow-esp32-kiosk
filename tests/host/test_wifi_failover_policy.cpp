@@ -98,5 +98,35 @@ int main() {
   for (int k = 0; k < SLOT_COUNT; ++k) assert(!strcmp(pp[k], "fixture-pw"));
   assert(prov == 0xF8);
 
-  puts("wifi failover policy (8 slots, labels, legacy migration): PASS");
+  // --- Optional internal default network (synthetic dummy password only). ---
+  static_assert(factoryDefaultPasswordValid("dummy-test-pass-0000"), "dummy is valid");
+  static_assert(!factoryDefaultPasswordValid(FACTORY_DEFAULT_PLACEHOLDER), "placeholder refused");
+  static_assert(!factoryDefaultPasswordValid("x-REPLACE_WITH_LOCAL_PASSWORD-x"), "placeholder refused");
+  static_assert(!factoryDefaultPasswordValid("short7c"), "< 8 refused");
+  static_assert(!factoryDefaultPasswordValid(
+      "1234567890123456789012345678901234567890123456789012345678901234"), "64 refused (hex PSK form)");
+  static_assert(!factoryDefaultPasswordValid("tab\tinside-pass"), "control char refused");
+  static_assert(!factoryDefaultPasswordValid(nullptr), "null refused");
+  static_assert(cstrEndsWith("20261206.0001.gabc.kimex-wifi", FACTORY_DEFAULT_BUILD_TAG), "tag");
+  static_assert(!cstrEndsWith("20261206.0001.gabc", FACTORY_DEFAULT_BUILD_TAG), "no tag");
+  const char* DUMMY = "dummy-test-pass-0000";
+  // Fresh device: primary = "mesflow" + default, labels unchanged and unprovisioned.
+  freshDefaults(ss, pp, prov);
+  assert(seedDefaultNetwork(ss, pp, DUMMY));
+  assert(!strcmp(ss[0], DEFAULT_NETWORK_SSID) && !strcmp(ss[0], "mesflow") && !strcmp(pp[0], DUMMY));
+  assert(slotUsable(ss[0], prov, 0) && prov == 0);
+  for (int k = 1; k < SLOT_COUNT; ++k) assert(pp[k][0] == '\0' && !slotUsable(ss[k], prov, k));
+  // Never overwrites a set primary (idempotent).
+  assert(!seedDefaultNetwork(ss, pp, "other-dummy-pass-1"));
+  assert(!strcmp(pp[0], DUMMY));
+  setRow(0, "fixture-own", "fixture-own-pass");
+  assert(!seedDefaultNetwork(ss, pp, DUMMY) && !strcmp(ss[0], "fixture-own") && !strcmp(pp[0], "fixture-own-pass"));
+  setRow(0, "", "fixture-stray");
+  assert(!seedDefaultNetwork(ss, pp, DUMMY) && ss[0][0] == '\0');
+  // Invalid/placeholder password: nothing applied.
+  freshDefaults(ss, pp, prov);
+  assert(!seedDefaultNetwork(ss, pp, FACTORY_DEFAULT_PLACEHOLDER) && ss[0][0] == '\0');
+  assert(!seedDefaultNetwork(ss, pp, "short") && !seedDefaultNetwork(ss, pp, nullptr) && ss[0][0] == '\0');
+
+  puts("wifi failover policy (8 slots, labels, legacy migration, default network): PASS");
 }

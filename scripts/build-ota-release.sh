@@ -13,16 +13,44 @@ SKETCH="$ROOT/esp"
 MODE=ota
 SERIAL_PROFILE=""
 if (( $# )); then
-  [[ $# == 2 && "$1" == --serial-profile && "$2" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "ERROR: usage: $0 [--serial-profile profile-id]" >&2; exit 1; }
+  [[ $# == 2 && ( "$1" == --serial-profile || "$1" == --private-usb-profile ) && "$2" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "ERROR: usage: $0 [--serial-profile profile-id | --private-usb-profile ota-profile-id]" >&2; exit 1; }
   MODE=serial
+  # --private-usb-profile: an A/B (OTA-layout) profile built ONLY as a private
+  # internal app for a fresh USB flash; requires MESFLOW_INTERNAL_WIFI_DEFAULT=1
+  # and never produces an OTA/legacy package.
+  [[ "$1" == --private-usb-profile ]] && MODE=private
   SERIAL_PROFILE="$2"
 fi
 OUT="$ROOT/dist/release"
 [[ "$MODE" == serial ]] && OUT="$ROOT/dist/serial-release"
+[[ "$MODE" == private && "${MESFLOW_INTERNAL_WIFI_DEFAULT:-0}" != 1 ]] && { echo "ERROR: PRIVATE_USB_PROFILE_REQUIRES_INTERNAL_WIFI_DEFAULT" >&2; exit 1; }
+# Optional INTERNAL Kimex build with a factory Wi-Fi default (docs/FACTORY_WIFI_PROVISIONING.md).
+# Off unless MESFLOW_INTERNAL_WIFI_DEFAULT=1; then serial-only, never in CI,
+# private output dir, tagged build id, and the private header must be valid.
+INTERNAL_WIFI="${MESFLOW_INTERNAL_WIFI_DEFAULT:-0}"
+WIFI_DEFAULT_FLAG=""
+WIFI_DEFAULT_HEADER="$SKETCH/wifi_defaults.local.h"
 CA_FILE="${MESFLOW_OTA_CA_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/mesflow/esp-kiosk/root-ca.pem}"
 PROFILE_HEADER="$SKETCH/mesflow_build_profile.h"
 CA_HEADER="$SKETCH/mesflow_ota_ca.h"
 die(){ echo "ERROR: $*" >&2; exit 1; }
+case "$INTERNAL_WIFI" in
+  0) ;;
+  1)
+    [[ "$MODE" == serial || "$MODE" == private ]] || die "INTERNAL_WIFI_DEFAULT_SERIAL_ONLY: never built as an OTA package"
+    [[ -z "${CI:-}" && -z "${GITHUB_ACTIONS:-}" ]] || die "INTERNAL_WIFI_DEFAULT_NOT_IN_CI"
+    [[ -f "$WIFI_DEFAULT_HEADER" && ! -L "$WIFI_DEFAULT_HEADER" ]] || die "INTERNAL_WIFI_DEFAULT_CONFIG_MISSING esp/wifi_defaults.local.h"
+    [[ "$(stat -c %u "$WIFI_DEFAULT_HEADER")" == "$(id -u)" ]] || die "INTERNAL_WIFI_DEFAULT_CONFIG_NOT_OWNED"
+    (( ( 8#$(stat -c %a "$WIFI_DEFAULT_HEADER") & 8#077 ) == 0 )) || die "INTERNAL_WIFI_DEFAULT_CONFIG_PERMISSIONS (chmod 600)"
+    ! git ls-files --error-unmatch -- "$WIFI_DEFAULT_HEADER" >/dev/null 2>&1 || die "INTERNAL_WIFI_DEFAULT_CONFIG_TRACKED"
+    git check-ignore -q -- "$WIFI_DEFAULT_HEADER" || die "INTERNAL_WIFI_DEFAULT_CONFIG_NOT_IGNORED"
+    [[ -z "${MESFLOW_BUILD_TAG:-}" ]] || die "INTERNAL_WIFI_DEFAULT_TAG_FIXED (do not set MESFLOW_BUILD_TAG)"
+    WIFI_DEFAULT_FLAG=" -DMESFLOW_FACTORY_WIFI_DEFAULT=1"
+    OUT="$ROOT/dist/private-internal-wifi"
+    echo "INTERNAL WIFI DEFAULT BUILD: private, local USB flashing only; never upload, OTA or share"
+    ;;
+  *) die "INTERNAL_WIFI_DEFAULT_INVALID (0 or 1)" ;;
+esac
 cleanup(){ rm -f "$PROFILE_HEADER"; [[ "${CA_GENERATED:-0}" == 1 ]] && rm -f "$CA_HEADER"; return 0; }
 trap cleanup EXIT
 command -v arduino-cli >/dev/null || die "ARDUINO_CLI_NOT_FOUND (source esp-kiosk-tools/env.sh or run scripts/setup-arduino.sh)"
@@ -40,6 +68,7 @@ if [[ -n "${MESFLOW_BUILD_TAG:-}" ]]; then
   [[ "$MESFLOW_BUILD_TAG" =~ ^[a-z0-9-]{1,24}$ ]] || die "BUILD_TAG_INVALID"
   build_id="${build_id}.${MESFLOW_BUILD_TAG}"
 fi
+[[ "$INTERNAL_WIFI" == 1 ]] && build_id="${build_id}.kimex-wifi"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "FW_VERSION_INVALID $version"
 if [[ -f "$CA_FILE" ]]; then
   CA_GENERATED=1
@@ -62,9 +91,11 @@ profiles=()
 for pf in "$ROOT"/profiles/*.json; do
   status="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("status",""))' "$pf")"
   pid="$(basename "$pf" .json)"
-  [[ "$MODE" != serial || "$pid" == "$SERIAL_PROFILE" ]] || continue
+  [[ "$MODE" == ota || "$pid" == "$SERIAL_PROFILE" ]] || continue
   delivery="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("delivery","ota"))' "$pf")"
-  if [[ "$MODE" == serial ]]; then
+  if [[ "$MODE" == private ]]; then
+    [[ "$delivery" == ota ]] || die "PRIVATE_USB_PROFILE_REQUIRES_AB_PROFILE $pid (use --serial-profile)"
+  elif [[ "$MODE" == serial ]]; then
     [[ "$delivery" == serial-app-only ]] || die "SERIAL_PROFILE_REQUIRED $pid"
   elif [[ "$delivery" == serial-app-only ]]; then
     echo "SKIP profile $pid: serial-app-only (never packaged for OTA)"
@@ -92,14 +123,14 @@ for pf in "${profiles[@]}"; do
   # any worktree produce the same bytes for the same commit + lock.
   arduino-cli compile --clean --fqbn "$fqbn" --build-path "$bdir/work" --output-dir "$bdir" \
     --build-property "compiler.c.extra_flags=$PREFIX_MAP" \
-    --build-property "compiler.cpp.extra_flags=$PREFIX_MAP" \
+    --build-property "compiler.cpp.extra_flags=$PREFIX_MAP$WIFI_DEFAULT_FLAG" \
     --build-property "compiler.S.extra_flags=$PREFIX_MAP" \
     "$SKETCH" 2>&1 | tee "$log"
   python3 "$ROOT/tools/arduino_toolchain.py" check-build --build-path "$bdir/work" | tee -a "$log"
-  python3 - "$pf" "$bdir" "$log" "$OUT/stage/$pid" "$version" "$build_id" "$commit" "$MODE" <<'PY'
+  python3 - "$pf" "$bdir" "$log" "$OUT/stage/$pid" "$version" "$build_id" "$commit" "$MODE" "$INTERNAL_WIFI" <<'PY'
 import hashlib, json, re, struct, sys
 from pathlib import Path
-pf, bdir, log, stage, version, build, commit, mode = sys.argv[1:]
+pf, bdir, log, stage, version, build, commit, mode, internal = sys.argv[1:]
 prof = json.load(open(pf)); bdir = Path(bdir)
 app = bdir / "esp.ino.bin"; parts = bdir / "esp.ino.partitions.bin"
 assert app.is_file() and parts.is_file(), "BUILD_OUTPUT_MISSING"
@@ -132,8 +163,12 @@ assert data[0] == 0xE9 and struct.unpack_from("<H", data, 12)[0] == 9, "NOT_ESP3
 assert struct.unpack_from("<I", data, 32)[0] == 0xABCD5432, "NOT_APP_IMAGE"
 ident = f"MESFLOW_FW_IDENTITY:version={version};build={build};profile={prof['profile_id']};hw={prof['hardware_model']};end".encode()
 assert ident in data, "IDENTITY_MARKER_MISSING"
+private = b"MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT" in data
+assert private == (internal == "1"), "PRIVATE_WIFI_DEFAULT_MARKER_MISMATCH"
 elf = data[32 + 144:32 + 176].hex()
 p = {k: prof[k] for k in ("profile_id","hardware_model","chip","min_chip_revision","flash_size","psram","partition_table_sha256","board","scanner_interface","fqbn")}
+if mode == "private":
+    assert internal == "1" and private, "PRIVATE_USB_REQUIRES_INTERNAL_BUILD"
 if mode == "serial":
     p.update(delivery="serial-app-only", app_slot_size=cap, app_offset=int(prof["app_offset"]))
 else:
@@ -147,10 +182,21 @@ if mode == "serial":
     manifest.update(schema="mesflow-esp-serial-artifact/1", delivery="serial-app-only",
                     app_offset=int(prof["app_offset"]), ota_capable=False,
                     bootloader_requirement="preserve-existing-verified-esp32s3-bootloader")
+if mode == "private":
+    # Fresh USB flash only (erased otadata boots the first app slot); never OTA.
+    manifest.update(schema="mesflow-esp-private-usb-artifact/1", delivery="private-usb-fresh-flash",
+                    app_offset=app_parts[0][0], ota_capable=False)
+if private:
+    manifest.update(distribution="PRIVATE-LOCAL-USB-ONLY", private_factory_wifi_default=True)
 (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 print(f"ARTIFACT {prof['profile_id']} size={len(data)} sha256={manifest['sha256']} app_elf_sha256={elf}")
 PY
 done
+if [[ "$MODE" == private ]]; then
+  echo "PRIVATE_USB_FRESH_FLASH_ONLY $OUT/stage/$SERIAL_PROFILE (no OTA package; never upload, OTA or share)"
+  sha256sum "$OUT/stage/$SERIAL_PROFILE/app.bin"
+  exit 0
+fi
 if [[ "$MODE" == serial ]]; then
   echo "SERIAL_APP_ONLY $OUT/stage/$SERIAL_PROFILE (no OTA package; preserve bootloader, table, NVS and filesystem)"
   sha256sum "$OUT/stage/$SERIAL_PROFILE/app.bin"

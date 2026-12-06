@@ -62,6 +62,8 @@ def verify(pkg: Path, profiles_dir: Path) -> list[str]:
                 errors.append(f"{tag} APP_ELF_SHA_MISMATCH")
             if m.get("artifact_type") != "app" or m.get("version") != rel.get("version") or m.get("build_id") != rel.get("build_id") or m.get("commit") != rel.get("commit"):
                 errors.append(f"{tag} MANIFEST_RELEASE_MISMATCH")
+            if b"MESFLOW_PRIVATE_FACTORY_WIFI_DEFAULT" in data or ".kimex-wifi" in str(m.get("build_id")) or m.get("private_factory_wifi_default"):
+                errors.append(f"{tag} PRIVATE_WIFI_DEFAULT_BUILD (never OTA/shared)")
             ident = f"MESFLOW_FW_IDENTITY:version={m.get('version')};build={m.get('build_id')};profile={pid};hw={prof.get('hardware_model')};end".encode()
             if ident not in data:
                 errors.append(f"{tag} IDENTITY_MARKER_MISMATCH")
