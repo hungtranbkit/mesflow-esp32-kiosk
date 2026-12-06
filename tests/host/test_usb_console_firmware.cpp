@@ -36,6 +36,8 @@ void handleUsbProvisionConfig(String) {}
 void exitMaintenanceMode() { maintenanceMode = false; }
 bool startKeypadTestMode() { ++starts; keypadTestActive = allowStart; return allowStart; }
 void stopKeypadTestMode() { ++stops; keypadTestActive = false; }
+unsigned gridStarts = 0;
+bool startKeypadGridTest(const char*) { ++gridStarts; keypadTestActive = allowStart; return allowStart; }
 void drawKeypadTestMode() { ++draws; }
 bool handleConsoleCommand(String line) {
   ++consoleCalls;
@@ -56,6 +58,11 @@ int main() {
   assert(keypadTestPage == (MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS ? 0U : 3U));
   handleUsbConsoleLine("test-keypad stop");
   assert(stops == MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS);
+  handleUsbConsoleLine("keypad-test grid");
+  assert(gridStarts == MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS);
+  assert(consoleCalls == 0 && businessCalls == 0);
+  handleUsbConsoleLine("test-keypad stop");
+  assert(stops == 2U * MESFLOW_ENABLE_UNVERIFIED_PERIPHERALS);
   keypadTestActive = false;
   const unsigned previousDraws = draws;
   handleUsbConsoleLine("keypad-test next");

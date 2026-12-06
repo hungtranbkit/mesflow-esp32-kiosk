@@ -69,6 +69,10 @@ unsigned lastUserActionAt=0;
 bool keypadAvailable=true, keypadMappingReady=true;
 unsigned keypadLastPollAt=0, keypadCandidateSince=0;
 int keypadCandidatePair=-1, keypadEmittedPair=-1;
+// Keypad grid test page (production keypad path must bypass it when inactive).
+unsigned keypadTestPage=0, gridSamples=0;
+constexpr unsigned KEYPAD_TEST_PAGE_GRID=4;
+void serviceKeypadGridSample(int) { ++gridSamples; }
 int rawPair=-1;
 int scanKeypadPair() { return rawPair; }
 char keypadPairToKey(uint8_t p) { return p==1?'*':p==2?'#':'3'; }

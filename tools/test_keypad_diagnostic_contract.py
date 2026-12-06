@@ -104,3 +104,39 @@ def test_fast_lcd_avoids_full_redraw_and_tracks_duration():
     assert "tft.print(digits" in body
     assert "tft.fillScreen(" not in body
     assert "keypadTestDrawLastUs = micros()" in body
+
+
+def test_grid_test_owns_star_before_production_hold():
+    runner = section("void serviceKeypad() {", "static mfsetup::Entry setupPortalEntryDecision() {")
+    grid = runner.index("keypadTestPage == KEYPAD_TEST_PAGE_GRID) {\n    serviceKeypadGridSample(")
+    hold = runner.index("if (wifiSetupHoldActive) {")
+    latch = runner.index("if (setupKeyReleaseRequired) {")
+    assert latch < grid < hold
+    assert "mfkgt::idleTimedOut(keypadTestLastActivity, millis())" in runner
+    assert "if (keypadTestActive) ++keypadTestI2cErrors;" in runner
+
+
+def test_grid_exit_swallows_hold_and_has_no_side_effects():
+    body = section("static void serviceKeypadGridSample(int pair) {", "static bool isQuantityInputState() {")
+    exit_part = body.split("mfkgt::Event::EXIT", 1)[1]
+    assert "setupKeyReleaseRequired = true;" in exit_part
+    assert "stopKeypadTestMode();" in exit_part
+    for forbidden in ("emitActionEvent(", "sendHeartbeat(", "handleSerialLine(", "saveKeypadMapping(",
+                      "requestRuntimeKeypadCalibration(", "Preferences", "markKeypadNeedsCalibration(",
+                      "startSession(", "finishSession("):
+        assert forbidden not in body
+
+
+def test_grid_entry_from_device_info_and_console():
+    menu = section("static void handleRecoveryMenuKey(char key) {", "switch (key) {")
+    assert "if (key == '9')" in menu and 'startKeypadGridTest("RECOVERY_MENU")' in menu
+    assert '"8 QR  9 TEST PHÍM"' in SOURCE
+    assert 'cmd == "keypad-test grid"' in SOURCE
+    usb = section("static void handleUsbConsoleLine(String line) {", "void readSerialCommands() {")
+    assert "KeypadCommand::TEST_GRID" in usb and 'startKeypadGridTest("USB")' in usb
+
+
+def test_grid_ignores_injected_console_keys():
+    body = section("static void handleKeypadTestKey(char key) {", "static bool detectBootWifiSetupShortcut() {")
+    grid = body.split("keypadTestPage == KEYPAD_TEST_PAGE_GRID", 1)[1].split("}", 1)[0]
+    assert "return;" in grid

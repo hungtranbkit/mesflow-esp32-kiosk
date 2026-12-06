@@ -9,6 +9,7 @@ enum class KeypadCommand {
   TEST_CONFIRM,
   TEST_STOP,
   TEST_NEXT,
+  TEST_GRID,
   REJECT_DIAGNOSTIC,
 };
 
@@ -23,6 +24,9 @@ inline KeypadCommand classifyKeypadCommand(const char* command) {
     return KeypadCommand::TEST_STOP;
   if (std::strcmp(command, "keypad-test next") == 0)
     return KeypadCommand::TEST_NEXT;
+  if (std::strcmp(command, "keypad-test grid") == 0 ||
+      std::strcmp(command, "test-keypad grid") == 0)
+    return KeypadCommand::TEST_GRID;
   if (std::strncmp(command, "keypad-test", 11) == 0 ||
       std::strncmp(command, "test-keypad", 11) == 0)
     return KeypadCommand::REJECT_DIAGNOSTIC;

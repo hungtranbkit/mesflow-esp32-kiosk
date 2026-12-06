@@ -1,4 +1,4 @@
-"""Recovery menu (5.6.21): 4 = keypad test, 8 = scanner test, footer '# QUAY LẠI'.
+"""Recovery menu (5.6.21+, grid since 5.6.22): 4 = keypad test (3x4 grid when calibrated), 8 = scanner test, footer '# QUAY LẠI'.
 
 Executes the REAL drawRecoveryMenu / handleRecoveryMenuKey / openRecoveryMenu /
 openQrDiagFromRecoveryMenu / serviceStateWatchdog bodies against host stubs,
@@ -73,7 +73,9 @@ void syncOneOfflineEvent() { events += "sync;"; }
 void startSetupPortal(const char*) { events += "portal;"; }
 void enterMaintenanceMode(bool) { events += "maint;"; }
 struct EspStub { void restart() { events += "restart;"; } } ESP;
+bool keypadMappingReady = true;
 bool startKeypadTestMode() { if (!keypadStartAllowed) return false; keypadTestActive = true; events += "kptest;"; return true; }
+bool startKeypadGridTest(const char*) { if (!keypadMappingReady || !keypadStartAllowed) return false; keypadTestActive = true; events += "grid;"; return true; }
 void stopKeypadTestMode() { keypadTestActive = false; events += "kpstop;"; }
 uint32_t maxStateDurationMs(UiState s) { return s == UiState::OFFLINE ? 30000 : 0; }
 void recoverUiFromStuck(const char*, bool) { ++recovered; }
@@ -93,11 +95,16 @@ int main() {
   assert(rows[0].second >= 60 && rows[7].second + 26 <= 272);
   assert(footerLeft == "* GIỮ: WI-FI" && footerRight == "# QUAY LẠI");
 
-  // 4: closes the menu and starts the existing keypad test.
+  // 4 (calibrated): closes the menu and starts the 3x4 grid test (# and * testable, hold * exits).
   recoveryMenuActive = true; handleRecoveryMenuKey('4');
+  assert(!recoveryMenuActive && keypadTestActive && events == "grid;");
+  openRecoveryMenu(); assert(recoveryMenuActive && !keypadTestActive && events == "grid;kpstop;");
+  // 4 (uncalibrated): the existing raw/paged keypad test.
+  events.clear(); keypadMappingReady = false; handleRecoveryMenuKey('4');
   assert(!recoveryMenuActive && keypadTestActive && events == "kptest;");
   // Holding * (openRecoveryMenu) is the keypad-test exit: test stopped first.
   openRecoveryMenu(); assert(recoveryMenuActive && !keypadTestActive && events == "kptest;kpstop;");
+  keypadMappingReady = true;
   // 4 refused (not READY / pending): warning, menu reopened, nothing started.
   events.clear(); keypadStartAllowed = false; handleRecoveryMenuKey('4');
   assert(recoveryMenuActive && !keypadTestActive && events.empty());
@@ -154,6 +161,10 @@ class RecoveryMenuShortcuts(unittest.TestCase):
             self.assertIn("all tests passed", result.stdout)
 
     def test_keypad_test_is_ready_only_and_has_existing_exits(self):
+        menu = function(SOURCE, "static void handleRecoveryMenuKey(char key) {")
+        self.assertIn('keypadMappingReady ? !startKeypadGridTest("RECOVERY_MENU") : !startKeypadTestMode()', menu)
+        grid = function(SOURCE, "static bool startKeypadGridTest(const char* source) {")
+        self.assertIn("if (!startKeypadTestMode()) return false;", grid)  # same READY/pending guard
         start = function(SOURCE, "static bool startKeypadTestMode() {")
         self.assertIn("uiState != UiState::READY || hasPendingTransaction()", start)
         handler = function(SOURCE, "static void handleKeypadTestKey(char key) {")
