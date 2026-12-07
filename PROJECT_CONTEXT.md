@@ -1,5 +1,15 @@
 # ESP Kiosk project context
 
+## 5.6.24 hotfix: single-flight GM65 scan admission (2026-12-07, draft PR #87, NOT merged/flashed/OTA)
+- **Branch:** `fix/scan-single-flight-5624-20261207` (RED 2e01484, GREEN 716c6e9). It is stacked on the local-only 5.6.23 a8896c2, and the PR base is #86.
+- **Root cause:** the synchronous transaction blocks loop() while the GM65 fills the RX buffer, and the 3 s same-QR window counts from the dispatch start.
+  - Server over 3 s: one request per queued frame. Under 3 s: LCD `QUET LAP` overwrites.
+  - A partial tail was dispatched as a wrong employee code.
+- **Fix:** `esp/mesflow_scan_admission.h`. BUSY until the transaction returns, then a 500 ms cooldown; frames in BUSY/cooldown are dropped silently before Last Scan/LCD. A bounded raw drain runs at release. The 3 s window is unchanged.
+- **Tests:** in `tests/host/test_scanner_uart_firmware.cpp` with 5 mutation negatives (`tools/test_scanner_uart_firmware.py`).
+- **Artifact:** app.bin sha256 90eebca1…, OTA zip a3c0c98a…. Evidence on Dell: `task-artifacts/esp-scan-single-flight-5624-20261207/`.
+- **Next:** owner review, then a canary on kiosk 08. Rollback = 5.6.23 (8f2bea75…).
+
 ## Latest handoff: 5.6.23 merge candidate, Wi-Fi seed/roaming carried onto 5.6.22 (2026-12-07, branch feat/wifi-roam-merge-5623-20261207)
 - **Why:** kiosks 06/08 run 5.6.20 .0003 (cd96ed8, local branch feat/wifi-mesflow-default-20261206). 5.6.22 (bfd0163) lacks same-SSID strongest-AP and roaming (8fd2792) and the private factory Wi-Fi seed (55680e2, cd96ed8), so OTA 5.6.22 would drop roaming on 06/08.
 - **Change:**
