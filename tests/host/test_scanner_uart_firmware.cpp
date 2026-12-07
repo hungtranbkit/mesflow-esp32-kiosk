@@ -294,6 +294,69 @@ static void singleFlightScenarios() {
   clockMs += 0xFFFFFF00u; frame(op); assert(businessCalls == 2);
 }
 
+
+// Codex P1 (716c6e9): a frame whose FIRST byte arrives while BUSY/cooling is
+// discarded up to its true delimiter or quiet-gap boundary, even when that
+// boundary falls after the cooldown expired. Measured from the release time.
+static void pushBytes(const std::string& bytes) {
+  for (unsigned char byte : bytes) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
+}
+static uint32_t releasedScan(const std::string& qr) {
+  reset(); frame(qr); assert(businessCalls == 1); return clockMs;  // release == now (latency 0)
+}
+static void cooldownBoundaryScenarios() {
+  const std::string emp = "WF|EMP|NV0001", emp2 = "WF|EMP|NV0002", op = "WF|OPID|3584";
+  const std::string utf8 = "WF|OP|6391 - GHẾ CÓ TAY-KM-967-232006L-01-OP01";
+  // Whole frame at +499 dropped; at +500 / +501 accepted immediately.
+  for (uint32_t at : {499u, 500u, 501u}) {
+    const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + at; frame(op);
+    assert(businessCalls == (at < 500 ? 1u : 2u));
+    if (at < 500) assert(lcdWrites == lcd && lastScan.summary.kind == mfls::Kind::EMPLOYEE);
+  }
+  // Delimited frame started at +499, CR at +500/+501/+520: discarded whole.
+  for (uint32_t end : {500u, 501u, 520u}) {
+    const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + 499; pushBytes("WF|EMP|NV0");
+    clockMs = t + end; pushBytes("002\r");
+    assert(businessCalls == 1 && lcdWrites == lcd);               // no replay of the suffix either
+    assert(lastScan.result == mfls::Result::LOOKUP && lastScan.summary.kind == mfls::Kind::EMPLOYEE);
+    frame(op); assert(businessCalls == 2 && businessLog.back() == op);  // next frame is a new scan
+  }
+  // CRLF straddling the expiry: CR inside, LF after; LF must not start a scan.
+  { const uint32_t t = releasedScan(emp);
+    clockMs = t + 480; pushBytes(emp2 + "\r"); clockMs = t + 520; pushBytes("\n");
+    assert(businessCalls == 1); frame(op); assert(businessCalls == 2 && businessLog.back() == op); }
+  // Delimiterless partial started in cooldown, quiet-gap timeout after expiry
+  // (+499 -> +549): discarded; a valid QR right after the boundary is accepted.
+  { const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + 499; pushBytes("WF|EMP|NV00");
+    clockMs = t + 549; readScannerCommands();
+    assert(businessCalls == 1 && lcdWrites == lcd && scannerFrameObservedBytes == 0);
+    clockMs += 1; frame(utf8);
+    assert(businessCalls == 2 && businessLog.back() == utf8); }      // Unicode bytes intact
+  // Overflowing frame started in cooldown: discarded silently, not FRAME_ERROR.
+  { const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + 490; pushBytes(std::string(300, 'W'));
+    clockMs = t + 600; pushBytes("\r");
+    assert(businessCalls == 1 && lcdWrites == lcd && lastScan.result == mfls::Result::LOOKUP); }
+  // Cooldown is not extended by gated frames: a long gated stream ends at its
+  // boundary and the next scan is accepted at once.
+  { const uint32_t t = releasedScan(emp);
+    for (uint32_t at = 100; at < 500; at += 40) { clockMs = t + at; pushBytes(emp + "\r"); }
+    clockMs = t + 500; frame(emp2); assert(businessCalls == 2 && businessLog.back() == emp2); }
+  // Intentional same-QR rescan after a slow (>3 s) transaction, boundary-crossing
+  // stray first, then the deliberate scan.
+  { reset(); businessLatencyMs = 3500; frame(emp); businessLatencyMs = 0; const uint32_t t = clockMs;
+    clockMs = t + 495; pushBytes("WF|EMP"); clockMs = t + 560; readScannerCommands();
+    assert(businessCalls == 1); frame(emp); assert(businessCalls == 2 && businessLog.back() == emp); }
+  // millis() wrap between frame start (in cooldown) and its timeout.
+  { reset(); clockMs = 0xFFFFFE00u; frame(emp); const uint32_t t = clockMs;
+    clockMs = t + 499; pushBytes("WF|EMP|NV00"); clockMs = t + 560; readScannerCommands();
+    assert(businessCalls == 1); clockMs += 1; frame(op); assert(businessCalls == 2); }
+}
+
 int main() {
   reset();
   emit(UART_NO_ERROR); emit(UART_FRAME_ERROR, 10); emit(UART_PARITY_ERROR);
@@ -482,6 +545,7 @@ int main() {
   clockMs += 1; readScannerCommands(); assert(businessCalls == 1);
 #endif
   singleFlightScenarios();
+  cooldownBoundaryScenarios();
   std::puts("Actual UART callback, recovery, gates, rest-boundary discard, saved/manual mode and UTF8 dispatch: PASS");
   return 0;
 }
