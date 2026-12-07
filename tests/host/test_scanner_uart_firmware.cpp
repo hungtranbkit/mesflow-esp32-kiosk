@@ -166,16 +166,25 @@ void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source,
   lastScan.result = result;
   lastScan.summary = mfls::summarize(bytes, length, SCANNER_FRAME_MAX);
 }
-void drawSimple(const char*, const char*, const char*, const char*, int) {}
+unsigned lcdWrites = 0;
+void drawSimple(const char*, const char*, const char*, const char*, int) { ++lcdWrites; }
 void drawLastScanHeaderRow() {}
-void refreshLastScanDisplay() {}
+void refreshLastScanDisplay() { ++lcdWrites; }
 using mfqr::isOperationQr;
 unsigned businessCalls = 0;
 std::string businessInput;
+// Slow-server model: the synchronous transaction blocks loop() for
+// businessLatencyMs while the GM65 keeps sending into the UART RX buffer.
+uint32_t businessLatencyMs = 0;
+std::string arriveDuringBusiness;
+std::deque<std::string> businessLog;
 void handleSerialLine(const String& value) {
   assert(scannerDispatchInProgress);
   assert(scannerUartPolicy.streak == 0); // Validity must reset before business work.
-  ++businessCalls; businessInput = value;
+  ++businessCalls; businessInput = value; businessLog.push_back(value);
+  for (unsigned char byte : arriveDuringBusiness) ScannerSerial.input.push_back(byte);
+  arriveDuringBusiness.clear();
+  clockMs += businessLatencyMs;
 }
 static void observeScannerUartErrors();
 static bool scannerBaudChangeAllowed();
@@ -202,6 +211,7 @@ void reset() {
   rt = {}; openOpCount = pendingOfflineCountCache = 0; uiState = UiState::READY;
   saved.clear(); nvsWrites = failNvsWrite = 0; nvsAvailable = true;
   businessCalls = 0; businessInput.clear(); logs.clear(); clockMs += 20000;
+  businessLatencyMs = 0; arriveDuringBusiness.clear(); businessLog.clear(); lcdWrites = 0;
 }
 void emit(hardwareSerial_error_t error, unsigned count = 1) {
   callbackActive = true;
@@ -215,6 +225,67 @@ void burst(hardwareSerial_error_t error = UART_FRAME_ERROR) {
 void frame(const std::string& input) {
   for (unsigned char byte : input) ScannerSerial.input.push_back(byte);
   ScannerSerial.input.push_back('\r'); readScannerCommands();
+}
+
+
+// GM65 burst while the server is slow (hotfix 5.6.24). The whole burst arrives
+// in the RX buffer while the synchronous transaction blocks loop(); exactly one
+// request per accepted scan, dropped frames never touch the LCD.
+static unsigned acceptedScanLcdWrites(uint32_t latency) {
+  reset(); businessLatencyMs = latency; frame("WF|EMP|NV0001");
+  assert(businessCalls == 1); return lcdWrites;
+}
+static std::string repeat(const std::string& qr, unsigned n) {
+  std::string out; while (n--) out += qr + "\r\n"; return out;
+}
+static void singleFlightScenarios() {
+  const std::string emp = "WF|EMP|NV0001", op = "WF|OPID|3584";
+  // Burst of the SAME QR, 2..20 frames, server 0.2..5 s.
+  for (uint32_t latency : {200u, 1000u, 2900u, 3500u, 5000u}) {
+    const unsigned baseline = acceptedScanLcdWrites(latency);
+    for (unsigned n : {2u, 5u, 20u}) {
+      reset(); businessLatencyMs = latency; arriveDuringBusiness = repeat(emp, n - 1);
+      frame(emp); clockMs += SCANNER_FRAME_TIMEOUT_MS; readScannerCommands();
+      assert(businessCalls == 1);                 // one request per accepted scan
+      assert(lcdWrites == baseline);              // dropped frames: no LCD write
+      assert(lastScan.result == mfls::Result::LOOKUP && lastScan.summary.kind == mfls::Kind::EMPLOYEE);
+    }
+  }
+  // Scans after the result: inside cooldown dropped silently, after cooldown a
+  // distinct QR (employee -> operation flow) is accepted.
+  reset(); businessLatencyMs = 1000; frame(emp);
+  businessLatencyMs = 0; clockMs += 100; frame(op);
+  assert(businessCalls == 1);
+  clockMs += 500; frame(op);
+  assert(businessCalls == 2 && businessLog.back() == op);
+  // Same QR scanned again on purpose after a slow (>3 s) transaction and the
+  // cooldown is a legitimate new scan, not a permanent dedupe.
+  reset(); businessLatencyMs = 3500; frame(emp);
+  businessLatencyMs = 0; clockMs += 600; frame(emp);
+  assert(businessCalls == 2);
+  // Partial frame left in the RX buffer by the burst must never be dispatched
+  // (it would be a wrong but well-formed employee code) nor prefix the next QR.
+  reset(); businessLatencyMs = 2000; arriveDuringBusiness = repeat(emp, 3) + "WF|EMP|NV00";
+  frame(emp); clockMs += SCANNER_FRAME_TIMEOUT_MS; readScannerCommands();
+  clockMs += 1000; readScannerCommands();
+  assert(businessCalls == 1);
+  frame("WF|EMP|NV0002");
+  assert(businessCalls == 2 && businessLog.back() == "WF|EMP|NV0002");
+  // Timeout / network failure (transaction returns after the existing HTTP
+  // timeout): released, no auto retry, recovery with the next distinct scan.
+  reset(); businessLatencyMs = 15000; arriveDuringBusiness = repeat(emp, 5);
+  frame(emp); clockMs += 50; readScannerCommands();
+  assert(businessCalls == 1);
+  businessLatencyMs = 0; clockMs += 600; frame(op);
+  assert(businessCalls == 2 && businessLog.back() == op);
+  // millis() wrap inside the transaction and inside the cooldown.
+  reset(); clockMs = 0xFFFFFF00u; businessLatencyMs = 400; arriveDuringBusiness = repeat(emp, 4);
+  frame(emp); businessLatencyMs = 0; clockMs += 100; frame(op);
+  assert(businessCalls == 1);
+  clockMs += 500; frame(op); assert(businessCalls == 2);
+  // A cooldown must not re-open after a ~49.7-day idle wrap.
+  reset(); frame(emp); clockMs += 600; readScannerCommands();
+  clockMs += 0xFFFFFF00u; frame(op); assert(businessCalls == 2);
 }
 
 int main() {
@@ -397,6 +468,7 @@ int main() {
   clockMs += 49; readScannerCommands(); assert(businessCalls == 0);
   clockMs += 1; readScannerCommands(); assert(businessCalls == 1);
 #endif
+  singleFlightScenarios();
   std::puts("Actual UART callback, recovery, gates, rest-boundary discard, saved/manual mode and UTF8 dispatch: PASS");
   return 0;
 }
