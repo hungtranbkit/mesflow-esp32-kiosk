@@ -28,6 +28,43 @@
 - **Not done:** no push or merge.
   - Next: admin approves upload, then canary OTA on one kiosk (08 has a full USB backup), then verify version/ACK/heartbeat/Wi-Fi slot/pairing/keypad/scanner, then 06.
   - Public OTA builds carry no default password; fresh boards need the private USB build.
+## Latest handoff — 5.6.22 OTA candidate (2026-12-07, branch feat/recovery-menu-grid-5622-20261207, draft PR #86)
+- **What it is:** #85 (5.6.21 recovery-menu shortcuts) merged with #83 (5.6.19 3x4 keypad grid test).
+  - Menu 4: calibrated → `startKeypadGridTest("RECOVERY_MENU")` (all 12 keys incl. # and * testable; hold * 2 s to exit); uncalibrated → the existing paged `startKeypadTestMode()`.
+  - The grid status band is now 246..272 (`KGT_STATUS_Y/H`, `static_assert`). It used to overlap the footer.
+  - Version 5.6.22 / 20261207.0003. 5.6.19/.20/.21 are taken; .0002 (7564a8f) is superseded and was never uploaded.
+- **Verified at code head bfd0163:**
+  - host rc 0, pytest 273 passed, build rc 0, RELEASE_VERIFY PASS, JC4827 compile rc 0;
+  - app sha256 `eb0df4b873174303182862c2dacbe3a1fe13eac2300d18356185cf72a02a9fa7`, legacy zip `282316e0…0e764cab`;
+  - Codex independent review round 3 PASS.
+  - Receipt: `~/workspace/task-artifacts/esp-ota-5622-20261207/RECEIPT.md`.
+- **NOT deployed.** No OTA, upload or flash. OTA is stopped at these gates:
+  - per-target admin approval (runbook §0: one UUID+MAC+from/to);
+  - physical LCD/keypad acceptance;
+  - owner merge of the draft PR.
+- **Risk:** kiosks 6 (…75:10) and 8 (…3A:88) run private 5.6.20 `.kimex-wifi` builds with local-only Wi-Fi roaming (8fd2792). OTA to 5.6.22 removes the roaming, so the admin must decide first.
+- **Canary candidate:** 40D0 (fe04c6e5, 5.6.18, READY, queue 0). It is the admin's test board, with scanner-window OFF in NVS; OTA keeps that setting.
+- **Supersedes:** #85 and #83 (leave them for the owner to close).
+- **Canary 2026-12-07 03:12 ICT (admin-approved, 40D0 fe04c6e5, 5.6.18→5.6.22):**
+  - Agent firmware c41665a7, job `8612c7cb-8c81-4f6c-9db4-ddc888267998`.
+  - The job stays **PENDING**: 40D0 never polls `/agent/api/esp-ota/check`, because it has no effective Agent URL.
+  - The live app does not set `MESFLOW_OTA_AGENT_URL`, so heartbeats advertise none; the other kiosks still use their stored Agent.
+  - Nothing was installed. Unblocking needs an approved config change (40D0 Agent URL, or the server env), or a job cancel.
+  - **06:28: the admin-approved per-kiosk Agent `https://deploy.mesflow.net/agent` cannot be applied on 5.6.18.**
+    - Maintenance `/maintenance/api-url` is the only per-kiosk setter. It stores the Agent as MANUAL, and `mfota::manualAgentAllowedForServer` requires the same host as the server `https://mesflow.net`, so it returns 409.
+    - USB provisioning has no Agent field.
+    - `https://mesflow.net/agent` reaches the same Agent and is accepted, but needs a new admin decision.
+    - Nothing changed. Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-AGENT-URL-40D0.md`.
+  - **Later the admin set 40D0's Agent via maintenance.** The canary job 8612c7cb then ran to **SUCCESS** (07:15–07:17): 40D0 is on 5.6.22 / 20261207.0003.gbfd01637b6 and READY.
+- **Kiosk 02** (0f2d2ad3, 84:C7:BB:79:39:84): OTA job `436a6c66-ffb9-46c6-9c93-0f136d090a89` **SUCCESS** 07:22, now 5.6.22, READY, queue 0. Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-OTA-02.md`.
+- **Still HOLD:**
+  - 06 and 08: private 5.6.20 kimex-wifi build cd96ed8b23; roaming would be lost;
+  - 01: offline;
+  - 03: 5.5.7 with queue 86;
+  - fc80: PENDING.
+- **Not merged:** PR #86/#85/#83.
+  - Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-CANARY-40D0.md`.
+  - The 5.6.18 console treats `status`/`config` as input; use listen-only.
 
 ## Latest handoff — 5.6.21 recovery-menu test shortcuts (2026-12-07, branch feat/recovery-menu-test-shortcuts-20261207)
 - **Base:** main 0f93117 (5.6.18). 5.6.19 (#83) and 5.6.20 (#84) stay open and unmerged, so this uses the next free version: **5.6.21**, build 20261207.0001.
