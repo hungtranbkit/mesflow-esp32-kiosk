@@ -1,5 +1,23 @@
 # ESP Kiosk project context
 
+## Latest handoff: 5.6.23 merge candidate, Wi-Fi seed/roaming carried onto 5.6.22 (2026-12-07, branch feat/wifi-roam-merge-5623-20261207)
+- **Why:** kiosks 06/08 run 5.6.20 .0003 (cd96ed8, local branch feat/wifi-mesflow-default-20261206). 5.6.22 (bfd0163) lacks same-SSID strongest-AP and roaming (8fd2792) and the private factory Wi-Fi seed (55680e2, cd96ed8), so OTA 5.6.22 would drop roaming on 06/08.
+- **Change:**
+  - cherry-picked 55680e2, 8fd2792, cd96ed8 onto bfd0163;
+  - bumped `FW_VERSION` 5.6.23 / `FW_BUILD` 20261207.0004 (esp/mesflow_app.cpp, tools/test_ota_phase1.py, tools/test_jc4827_full_app_compile_contract.py);
+  - added tools/test_factory_wifi_default.py to the CI list.
+  - The Wi-Fi delta is identical to cd96ed8; no new NVS keys.
+- **Verified at 8533f943e6:**
+  - host tests rc=0; CI pytest 307 passed; targeted Wi-Fi/menu tests 59 passed;
+  - public build rc=0, RELEASE_VERIFY PASS;
+  - app sha256 8f2bea752f31e9a3ec80613bec5ee0307fba5f609e98c8a8c150bc3228b46e54, no secret or private marker;
+  - Codex review: no P0/P1.
+  - Receipt: ~/workspace/task-artifacts/esp-roam-merge-5623-20261207/RECEIPT-5623-merge.md.
+- **Known P2, pre-existing (same as cd96ed8):** roam/preferred scans are gated only on READY and pending; the switch is fully gated. The recovery menu and keypad test keep uiState READY.
+- **Not done:** no push, upload, OTA or hardware acceptance.
+  - Next: admin approves upload, then canary OTA on one kiosk (08 has a full USB backup), then verify version/ACK/heartbeat/Wi-Fi slot/pairing/keypad/scanner, then 06.
+  - Public OTA builds carry no default password; fresh boards need the private USB build.
+
 ## Latest handoff — 5.6.21 recovery-menu test shortcuts (2026-12-07, branch feat/recovery-menu-test-shortcuts-20261207)
 - **Base:** main 0f93117 (5.6.18). 5.6.19 (#83) and 5.6.20 (#84) stay open and unmerged, so this uses the next free version: **5.6.21**, build 20261207.0001.
 - **Conflict:** #83 also changes the recovery menu (6→9 grid keypad test), so expect a conflict in `drawRecoveryMenu` / `handleRecoveryMenuKey`.
