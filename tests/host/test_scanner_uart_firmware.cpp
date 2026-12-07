@@ -131,6 +131,7 @@ size_t scannerFrameLength = 0;
 uint32_t scannerFrameObservedBytes = 0, scannerLastByteAt = 0, scannerByteCount = 0;
 uint32_t scannerFrameCount = 0, scannerSuppressedByteCount = 0;
 bool scannerFrameOverflow = false;
+bool scannerFrameGated = false;
 bool scannerSuppressed = false, maintenanceMode = false, setupPortalActive = false;
 bool scannerRestScheduleSuppressed = false, scannerRestBoundaryDiscarding = false;
 uint32_t scannerRestBoundaryLastByteAt = 0;

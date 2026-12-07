@@ -162,7 +162,7 @@ char STATION_CODE[40]    = "LASER-01";
 char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
 #define FW_VERSION "5.6.24"
-#define FW_BUILD "20261207.0005"
+#define FW_BUILD "20261207.0006"
 #if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
 #define HW_MODEL "JC4827W543-COMPILE-ONLY"
 #else
@@ -398,6 +398,9 @@ static uint8_t scannerFrame[SCANNER_FRAME_MAX] = {0};
 static size_t scannerFrameLength = 0;
 static uint32_t scannerFrameObservedBytes = 0;
 static bool scannerFrameOverflow = false;
+// Latched at the frame's first byte: it arrived while the single-flight scan
+// admission was BUSY/cooling, so the whole frame is discarded at its boundary.
+static bool scannerFrameGated = false;
 static uint32_t scannerLastByteAt = 0;
 static uint32_t scannerByteCount = 0;
 static uint32_t scannerFrameCount = 0;
@@ -10262,6 +10265,7 @@ static void clearScannerFrame() {
   scannerFrameLength = 0;
   scannerFrameObservedBytes = 0;
   scannerFrameOverflow = false;
+  scannerFrameGated = false;
 }
 
 static void finishSuppressedScannerFrame(const char* reason) {
@@ -10352,7 +10356,7 @@ void dispatchScannerFrame(const char* reason) {
       return;
     }
     qrDiagFinishSeq = seq;
-    if (scanAdmission.blocked(millis())) {
+    if (scannerFrameGated || scanAdmission.blocked(millis())) {
       // BUSY/cooldown: drop silently. No Last Scan/LCD write, no queue, no
       // replay; a valid frame still proves the receiver baud.
       if (scanAdmission.dropped < UINT32_MAX) ++scanAdmission.dropped;
@@ -10467,6 +10471,9 @@ void readScannerCommands() {
     scannerLastByteAt = millis();
     if (scannerRestBoundaryDiscarding)
       scannerRestBoundaryLastByteAt = scannerLastByteAt;
+    // A frame that STARTS while BUSY/cooling stays discarded up to its CR/LF
+    // or quiet-gap boundary, even if that boundary is after the cooldown.
+    if (scannerFrameObservedBytes == 0) scannerFrameGated = scanAdmission.blocked(scannerLastByteAt);
     if (scannerFrameObservedBytes < UINT32_MAX) ++scannerFrameObservedBytes;
     if (scannerFrameLength < SCANNER_FRAME_MAX) scannerFrame[scannerFrameLength++] = value;
     else scannerFrameOverflow = true;

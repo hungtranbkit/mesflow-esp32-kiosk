@@ -111,8 +111,8 @@ class ScannerUartFirmware(unittest.TestCase):
                 '    qrDiagRing.finish(seq, "DIAG_ONLY", 0, 0, true);\n    qrDiagScreen.age = 0;\n    qrDiagScreen.lastActivity = millis();\n    drawQrDiagScreen();\n    clearScannerFrame();\n    return;\n  }\n  const mfls::Result result',
                 '    clearScannerFrame();\n    return;\n  }\n  const mfls::Result result'),
             "single-flight gate bypassed": (
-                "    if (scanAdmission.blocked(millis())) {",
-                "    if (false && scanAdmission.blocked(millis())) {"),
+                "    if (scannerFrameGated || scanAdmission.blocked(millis())) {",
+                "    if (false) {"),
             "admission never released": (
                 "    drainScannerBacklog();\n    scanAdmission.release(millis());",
                 "    drainScannerBacklog();"),
@@ -125,6 +125,12 @@ class ScannerUartFirmware(unittest.TestCase):
             "cooldown not expired every loop (millis wrap)": (
                 "  scanAdmission.expire(millis());\n  updateScannerRest();",
                 "  updateScannerRest();"),
+            "frame gate not latched at the first byte (Codex P1)": (
+                "    if (scannerFrameObservedBytes == 0) scannerFrameGated = scanAdmission.blocked(scannerLastByteAt);",
+                "    if (false) scannerFrameGated = scanAdmission.blocked(scannerLastByteAt);"),
+            "latched frame gate ignored at dispatch (Codex P1)": (
+                "    if (scannerFrameGated || scanAdmission.blocked(millis())) {",
+                "    if (scanAdmission.blocked(millis())) {"),
             "raw QR payload logged": (
                 "  scannerText.trim();\n  const uint32_t nowMs",
                 '  scannerText.trim();\n  Serial.printf("%s", scannerText.c_str());\n  const uint32_t nowMs'),
