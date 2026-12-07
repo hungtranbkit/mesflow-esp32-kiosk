@@ -76,6 +76,63 @@ inline void migrateLegacy(char (*ssid)[SSID_CAP], char (*pass)[PASS_CAP], uint8_
   addLabels(ssid, pass, provisioned, FACTORY_LABELS, FACTORY_LABEL_COUNT);
 }
 
+// ---- Optional factory default (private internal builds only) --------------
+// Public/CI/OTA builds have no default (see mesflow_factory_wifi_default.h). An
+// opted-in internal build gives the locally supplied shared password to the 4
+// Kimex factory label slots (FACTORY_LABELS, slots 4-7), ONLY on a device whose
+// NVS has never held Wi-Fi (no "wifi_ssid" key: first boot after a fresh or
+// erased flash). Every intentional clear stores an empty "wifi_ssid", so a
+// cleared/reset device is never re-seeded; stored Wi-Fi (incl. a wrong password
+// or an absent AP) is never touched. The primary slot stays empty; the normal
+// multi-SSID selection (chooseKnownNetwork) and the driver's strongest-AP
+// choice per SSID apply.
+constexpr const char* FACTORY_DEFAULT_PLACEHOLDER = "REPLACE_WITH_LOCAL_PASSWORD";
+constexpr const char* FACTORY_DEFAULT_BUILD_TAG = ".kimex-wifi";
+
+constexpr size_t cstrLen(const char* s) { size_t n = 0; while (s[n]) ++n; return n; }
+constexpr bool cstrContains(const char* s, const char* needle) {
+  const size_t n = cstrLen(s), m = cstrLen(needle);
+  for (size_t i = 0; i + m <= n; ++i) {
+    size_t j = 0;
+    while (j < m && s[i + j] == needle[j]) ++j;
+    if (j == m) return true;
+  }
+  return false;
+}
+constexpr bool cstrEndsWith(const char* s, const char* tail) {
+  const size_t n = cstrLen(s), m = cstrLen(tail);
+  if (m > n) return false;
+  for (size_t j = 0; j < m; ++j) if (s[n - m + j] != tail[j]) return false;
+  return true;
+}
+// WPA2 passphrase: 8..63 printable ASCII; never the template placeholder.
+constexpr bool factoryDefaultPasswordValid(const char* pw) {
+  if (!pw) return false;
+  const size_t n = cstrLen(pw);
+  if (n < 8 || n > 63) return false;
+  for (size_t i = 0; i < n; ++i) if (pw[i] < 0x20 || pw[i] > 0x7E) return false;
+  return !cstrContains(pw, FACTORY_DEFAULT_PLACEHOLDER);
+}
+
+// Call only for a fresh device, after freshDefaults(). Fills each factory
+// label slot (slot >= 3, exact label SSID, not provisioned, empty password);
+// returns the mask of slots filled (0 for an invalid password).
+inline uint8_t seedFactoryLabels(char (*ssid)[SSID_CAP], char (*pass)[PASS_CAP], uint8_t& provisioned,
+                                 const char* password) {
+  if (!factoryDefaultPasswordValid(password)) return 0;
+  uint8_t changed = 0;
+  for (int8_t i = 0; i < FACTORY_LABEL_COUNT; ++i) {
+    const int8_t k = findSsid(ssid, FACTORY_LABELS[i]);
+    if (k < LEGACY_SLOT_COUNT) continue;
+    const uint8_t bit = static_cast<uint8_t>(1u << k);
+    if ((provisioned & bit) || pass[k][0]) continue;
+    strncpy(pass[k], password, PASS_CAP - 1); pass[k][PASS_CAP - 1] = '\0';
+    provisioned |= bit;
+    changed |= bit;
+  }
+  return changed;
+}
+
 inline int8_t chooseKnownNetwork(const bool configured[SLOT_COUNT], const int32_t strongestRssi[SLOT_COUNT]) {
   for (int8_t i = 0; i < SLOT_COUNT; ++i)
     if (configured[i] && strongestRssi[i] >= GOOD_RSSI_DBM) return i;

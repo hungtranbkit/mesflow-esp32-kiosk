@@ -21,7 +21,7 @@ def test_cancel_is_non_destructive():
                       'clearRuntimeSelection', 'LittleFS.', 'ESP.restart', 'resetForNextWorker'):
         assert forbidden not in cancel
     for required in ('captiveDns.stop()', 'setupWeb.stop()', 'WiFi.softAPdisconnect(true)',
-                     'WiFi.begin(WIFI_SSID, WIFI_PASSWORD)', 'UiState::OFFLINE'):
+                     'wifiStartStation(WIFI_SSID, WIFI_PASSWORD)', 'UiState::OFFLINE'):
         assert required in cancel
 
 PREFIX = r'''
@@ -107,6 +107,8 @@ struct WifiFake {
   void setSleep(bool) {}
   void begin(const char* s, const char* p) { assert(!persistentValue); ++begins; ssid=s; password=p; }
 } WiFi;
+// The firmware's station start (native AP selection); same observable begin here.
+static void wifiStartStation(const char* s, const char* p) { WiFi.begin(s, p); }
 struct WebServer {
   bool active=false; int code=0, localIp=4, registrations=0;
   std::string nonce;

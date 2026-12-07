@@ -12,6 +12,7 @@
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_ab.h"
 #include "mesflow_qr_diag.h"
+#include "mesflow_scan_admission.h"
 mfscanab::Capture scannerAbCapture;
 bool scannerAbDraining=false;
 uint32_t scannerAbDrainAt=0;
@@ -130,6 +131,7 @@ size_t scannerFrameLength = 0;
 uint32_t scannerFrameObservedBytes = 0, scannerLastByteAt = 0, scannerByteCount = 0;
 uint32_t scannerFrameCount = 0, scannerSuppressedByteCount = 0;
 bool scannerFrameOverflow = false;
+bool scannerFrameGated = false;
 bool scannerSuppressed = false, maintenanceMode = false, setupPortalActive = false;
 bool scannerRestScheduleSuppressed = false, scannerRestBoundaryDiscarding = false;
 uint32_t scannerRestBoundaryLastByteAt = 0;
@@ -147,6 +149,7 @@ UiState uiState = UiState::READY;
 struct Runtime { bool hasWorker = false, hasOperation = false; int activeSessionId = 0; } rt;
 struct LastScan { mfls::Result result = mfls::Result::NONE; mfls::Summary summary; int httpStatus = 0; uint32_t lookupMs = 0; } lastScan;
 mfqrdiag::Ring qrDiagRing;
+mfadmit::Gate scanAdmission;
 mfqrdiag::Screen qrDiagScreen;
 uint32_t qrDiagFinishSeq = 0;
 unsigned qrDiagDraws = 0;
@@ -166,16 +169,25 @@ void recordLastScan(const uint8_t* bytes, size_t length, mfls::Source,
   lastScan.result = result;
   lastScan.summary = mfls::summarize(bytes, length, SCANNER_FRAME_MAX);
 }
-void drawSimple(const char*, const char*, const char*, const char*, int) {}
+unsigned lcdWrites = 0;
+void drawSimple(const char*, const char*, const char*, const char*, int) { ++lcdWrites; }
 void drawLastScanHeaderRow() {}
-void refreshLastScanDisplay() {}
+void refreshLastScanDisplay() { ++lcdWrites; }
 using mfqr::isOperationQr;
 unsigned businessCalls = 0;
 std::string businessInput;
+// Slow-server model: the synchronous transaction blocks loop() for
+// businessLatencyMs while the GM65 keeps sending into the UART RX buffer.
+uint32_t businessLatencyMs = 0;
+std::string arriveDuringBusiness;
+std::deque<std::string> businessLog;
 void handleSerialLine(const String& value) {
   assert(scannerDispatchInProgress);
   assert(scannerUartPolicy.streak == 0); // Validity must reset before business work.
-  ++businessCalls; businessInput = value;
+  ++businessCalls; businessInput = value; businessLog.push_back(value);
+  for (unsigned char byte : arriveDuringBusiness) ScannerSerial.input.push_back(byte);
+  arriveDuringBusiness.clear();
+  clockMs += businessLatencyMs;
 }
 static void observeScannerUartErrors();
 static bool scannerBaudChangeAllowed();
@@ -202,6 +214,8 @@ void reset() {
   rt = {}; openOpCount = pendingOfflineCountCache = 0; uiState = UiState::READY;
   saved.clear(); nvsWrites = failNvsWrite = 0; nvsAvailable = true;
   businessCalls = 0; businessInput.clear(); logs.clear(); clockMs += 20000;
+  businessLatencyMs = 0; arriveDuringBusiness.clear(); businessLog.clear(); lcdWrites = 0;
+  scanAdmission = {};
 }
 void emit(hardwareSerial_error_t error, unsigned count = 1) {
   callbackActive = true;
@@ -215,6 +229,133 @@ void burst(hardwareSerial_error_t error = UART_FRAME_ERROR) {
 void frame(const std::string& input) {
   for (unsigned char byte : input) ScannerSerial.input.push_back(byte);
   ScannerSerial.input.push_back('\r'); readScannerCommands();
+}
+
+
+// GM65 burst while the server is slow (hotfix 5.6.24). The whole burst arrives
+// in the RX buffer while the synchronous transaction blocks loop(); exactly one
+// request per accepted scan, dropped frames never touch the LCD.
+static unsigned acceptedScanLcdWrites(uint32_t latency) {
+  reset(); businessLatencyMs = latency; frame("WF|EMP|NV0001");
+  assert(businessCalls == 1); return lcdWrites;
+}
+static std::string repeat(const std::string& qr, unsigned n) {
+  std::string out; while (n--) out += qr + "\r\n"; return out;
+}
+static void singleFlightScenarios() {
+  const std::string emp = "WF|EMP|NV0001", op = "WF|OPID|3584";
+  // Burst of the SAME QR, 2..20 frames, server 0.2..5 s.
+  for (uint32_t latency : {200u, 1000u, 2900u, 3500u, 5000u}) {
+    const unsigned baseline = acceptedScanLcdWrites(latency);
+    for (unsigned n : {2u, 5u, 20u}) {
+      reset(); businessLatencyMs = latency; arriveDuringBusiness = repeat(emp, n - 1);
+      frame(emp); clockMs += SCANNER_FRAME_TIMEOUT_MS; readScannerCommands();
+      assert(businessCalls == 1);                 // one request per accepted scan
+      assert(lcdWrites == baseline);              // dropped frames: no LCD write
+      // The backlog is drained raw at release: never parsed, logged per frame
+      // or pushed into the QR diagnostic ring.
+      assert(ScannerSerial.input.empty() && scanAdmission.dropped == 0 && scannerFrameObservedBytes == 0);
+      assert(lastScan.result == mfls::Result::LOOKUP && lastScan.summary.kind == mfls::Kind::EMPLOYEE);
+    }
+  }
+  // Scans after the result: inside cooldown dropped silently, after cooldown a
+  // distinct QR (employee -> operation flow) is accepted.
+  reset(); businessLatencyMs = 1000; frame(emp);
+  businessLatencyMs = 0; clockMs += 100; frame(op);
+  assert(businessCalls == 1);
+  clockMs += 500; frame(op);
+  assert(businessCalls == 2 && businessLog.back() == op);
+  // Same QR scanned again on purpose after a slow (>3 s) transaction and the
+  // cooldown is a legitimate new scan, not a permanent dedupe.
+  reset(); businessLatencyMs = 3500; frame(emp);
+  businessLatencyMs = 0; clockMs += 600; frame(emp);
+  assert(businessCalls == 2);
+  // Partial frame left in the RX buffer by the burst must never be dispatched
+  // (it would be a wrong but well-formed employee code) nor prefix the next QR.
+  reset(); businessLatencyMs = 2000; arriveDuringBusiness = repeat(emp, 3) + "WF|EMP|NV00";
+  frame(emp); clockMs += SCANNER_FRAME_TIMEOUT_MS; readScannerCommands();
+  clockMs += 1000; readScannerCommands();
+  assert(businessCalls == 1);
+  frame("WF|EMP|NV0002");
+  assert(businessCalls == 2 && businessLog.back() == "WF|EMP|NV0002");
+  // Timeout / network failure (transaction returns after the existing HTTP
+  // timeout): released, no auto retry, recovery with the next distinct scan.
+  reset(); businessLatencyMs = 15000; arriveDuringBusiness = repeat(emp, 5);
+  frame(emp); clockMs += 50; readScannerCommands();
+  assert(businessCalls == 1);
+  businessLatencyMs = 0; clockMs += 600; frame(op);
+  assert(businessCalls == 2 && businessLog.back() == op);
+  // millis() wrap inside the transaction and inside the cooldown.
+  reset(); clockMs = 0xFFFFFF00u; businessLatencyMs = 400; arriveDuringBusiness = repeat(emp, 4);
+  frame(emp); businessLatencyMs = 0; clockMs += 100; frame(op);
+  assert(businessCalls == 1);
+  clockMs += 500; frame(op); assert(businessCalls == 2);
+  // A cooldown must not re-open after a ~49.7-day idle wrap.
+  reset(); frame(emp); clockMs += 600; readScannerCommands();
+  clockMs += 0xFFFFFF00u; frame(op); assert(businessCalls == 2);
+}
+
+
+// Codex P1 (716c6e9): a frame whose FIRST byte arrives while BUSY/cooling is
+// discarded up to its true delimiter or quiet-gap boundary, even when that
+// boundary falls after the cooldown expired. Measured from the release time.
+static void pushBytes(const std::string& bytes) {
+  for (unsigned char byte : bytes) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
+}
+static uint32_t releasedScan(const std::string& qr) {
+  reset(); frame(qr); assert(businessCalls == 1); return clockMs;  // release == now (latency 0)
+}
+static void cooldownBoundaryScenarios() {
+  const std::string emp = "WF|EMP|NV0001", emp2 = "WF|EMP|NV0002", op = "WF|OPID|3584";
+  const std::string utf8 = "WF|OP|6391 - GHẾ CÓ TAY-KM-967-232006L-01-OP01";
+  // Whole frame at +499 dropped; at +500 / +501 accepted immediately.
+  for (uint32_t at : {499u, 500u, 501u}) {
+    const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + at; frame(op);
+    assert(businessCalls == (at < 500 ? 1u : 2u));
+    if (at < 500) assert(lcdWrites == lcd && lastScan.summary.kind == mfls::Kind::EMPLOYEE);
+  }
+  // Delimited frame started at +499, CR at +500/+501/+520: discarded whole.
+  for (uint32_t end : {500u, 501u, 520u}) {
+    const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + 499; pushBytes("WF|EMP|NV0");
+    clockMs = t + end; pushBytes("002\r");
+    assert(businessCalls == 1 && lcdWrites == lcd);               // no replay of the suffix either
+    assert(lastScan.result == mfls::Result::LOOKUP && lastScan.summary.kind == mfls::Kind::EMPLOYEE);
+    frame(op); assert(businessCalls == 2 && businessLog.back() == op);  // next frame is a new scan
+  }
+  // CRLF straddling the expiry: CR inside, LF after; LF must not start a scan.
+  { const uint32_t t = releasedScan(emp);
+    clockMs = t + 480; pushBytes(emp2 + "\r"); clockMs = t + 520; pushBytes("\n");
+    assert(businessCalls == 1); frame(op); assert(businessCalls == 2 && businessLog.back() == op); }
+  // Delimiterless partial started in cooldown, quiet-gap timeout after expiry
+  // (+499 -> +549): discarded; a valid QR right after the boundary is accepted.
+  { const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + 499; pushBytes("WF|EMP|NV00");
+    clockMs = t + 549; readScannerCommands();
+    assert(businessCalls == 1 && lcdWrites == lcd && scannerFrameObservedBytes == 0);
+    clockMs += 1; frame(utf8);
+    assert(businessCalls == 2 && businessLog.back() == utf8); }      // Unicode bytes intact
+  // Overflowing frame started in cooldown: discarded silently, not FRAME_ERROR.
+  { const uint32_t t = releasedScan(emp); const unsigned lcd = lcdWrites;
+    clockMs = t + 490; pushBytes(std::string(300, 'W'));
+    clockMs = t + 600; pushBytes("\r");
+    assert(businessCalls == 1 && lcdWrites == lcd && lastScan.result == mfls::Result::LOOKUP); }
+  // Cooldown is not extended by gated frames: a long gated stream ends at its
+  // boundary and the next scan is accepted at once.
+  { const uint32_t t = releasedScan(emp);
+    for (uint32_t at = 100; at < 500; at += 40) { clockMs = t + at; pushBytes(emp + "\r"); }
+    clockMs = t + 500; frame(emp2); assert(businessCalls == 2 && businessLog.back() == emp2); }
+  // Intentional same-QR rescan after a slow (>3 s) transaction, boundary-crossing
+  // stray first, then the deliberate scan.
+  { reset(); businessLatencyMs = 3500; frame(emp); businessLatencyMs = 0; const uint32_t t = clockMs;
+    clockMs = t + 495; pushBytes("WF|EMP"); clockMs = t + 560; readScannerCommands();
+    assert(businessCalls == 1); frame(emp); assert(businessCalls == 2 && businessLog.back() == emp); }
+  // millis() wrap between frame start (in cooldown) and its timeout.
+  { reset(); clockMs = 0xFFFFFE00u; frame(emp); const uint32_t t = clockMs;
+    clockMs = t + 499; pushBytes("WF|EMP|NV00"); clockMs = t + 560; readScannerCommands();
+    assert(businessCalls == 1); clockMs += 1; frame(op); assert(businessCalls == 2); }
 }
 
 int main() {
@@ -334,6 +475,13 @@ int main() {
   assert(nvsWrites == 1);
   assert(logs.find(qr) == std::string::npos);
   burst(); assert(scannerUartPolicy.streak == 1);
+  // Within the 500 ms single-flight cooldown: dropped silently, but a valid
+  // frame still resets UART evidence.
+  emit(UART_PARITY_ERROR); frame(qr);
+  assert(businessCalls == 1 && lastScan.result == mfls::Result::LOOKUP && scanAdmission.dropped == 1);
+  assert(scannerUartPolicy.streak == 0 && scannerUartPolicy.recoveries == 0);
+  // After the cooldown, the original 3 s same-QR window still applies.
+  burst(); assert(scannerUartPolicy.streak == 1);
   emit(UART_PARITY_ERROR); frame(qr);
   assert(businessCalls == 1 && lastScan.result == mfls::Result::DUPLICATE);
   assert(scannerUartPolicy.streak == 0 && scannerUartPolicy.recoveries == 0);
@@ -397,6 +545,8 @@ int main() {
   clockMs += 49; readScannerCommands(); assert(businessCalls == 0);
   clockMs += 1; readScannerCommands(); assert(businessCalls == 1);
 #endif
+  singleFlightScenarios();
+  cooldownBoundaryScenarios();
   std::puts("Actual UART callback, recovery, gates, rest-boundary discard, saved/manual mode and UTF8 dispatch: PASS");
   return 0;
 }

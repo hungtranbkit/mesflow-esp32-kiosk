@@ -1,5 +1,33 @@
 # ESP Kiosk project context
 
+## 5.6.24 hotfix: single-flight GM65 scan admission (2026-12-07, draft PR #87, NOT merged/flashed/OTA)
+- **Branch:** `fix/scan-single-flight-5624-20261207` (RED 2e01484, GREEN 716c6e9). It is stacked on the local-only 5.6.23 a8896c2, and the PR base is #86.
+- **Root cause:** the synchronous transaction blocks loop() while the GM65 fills the RX buffer, and the 3 s same-QR window counts from the dispatch start.
+  - Server over 3 s: one request per queued frame. Under 3 s: LCD `QUET LAP` overwrites.
+  - A partial tail was dispatched as a wrong employee code.
+- **Fix:** `esp/mesflow_scan_admission.h`. BUSY until the transaction returns, then a 500 ms cooldown; frames in BUSY/cooldown are dropped silently before Last Scan/LCD. A bounded raw drain runs at release. The 3 s window is unchanged.
+- **Tests:** in `tests/host/test_scanner_uart_firmware.cpp` with 5 mutation negatives (`tools/test_scanner_uart_firmware.py`).
+- **Artifact:** app.bin sha256 90eebca1…, OTA zip a3c0c98a…. Evidence on Dell: `task-artifacts/esp-scan-single-flight-5624-20261207/`.
+- **Next:** owner review, then a canary on kiosk 08. Rollback = 5.6.23 (8f2bea75…).
+
+## Latest handoff: 5.6.23 merge candidate, Wi-Fi seed/roaming carried onto 5.6.22 (2026-12-07, branch feat/wifi-roam-merge-5623-20261207)
+- **Why:** kiosks 06/08 run 5.6.20 .0003 (cd96ed8, local branch feat/wifi-mesflow-default-20261206). 5.6.22 (bfd0163) lacks same-SSID strongest-AP and roaming (8fd2792) and the private factory Wi-Fi seed (55680e2, cd96ed8), so OTA 5.6.22 would drop roaming on 06/08.
+- **Change:**
+  - cherry-picked 55680e2, 8fd2792, cd96ed8 onto bfd0163;
+  - bumped `FW_VERSION` 5.6.23 / `FW_BUILD` 20261207.0004 (esp/mesflow_app.cpp, tools/test_ota_phase1.py, tools/test_jc4827_full_app_compile_contract.py);
+  - added tools/test_factory_wifi_default.py to the CI list.
+  - The Wi-Fi delta is identical to cd96ed8; no new NVS keys.
+- **Verified at 8533f943e6:**
+  - host tests rc=0; CI pytest 307 passed; targeted Wi-Fi/menu tests 59 passed;
+  - public build rc=0, RELEASE_VERIFY PASS;
+  - app sha256 8f2bea752f31e9a3ec80613bec5ee0307fba5f609e98c8a8c150bc3228b46e54, no secret or private marker;
+  - Codex review: no P0/P1.
+  - Receipt: ~/workspace/task-artifacts/esp-roam-merge-5623-20261207/RECEIPT-5623-merge.md.
+- **Known P2, pre-existing (same as cd96ed8):** roam/preferred scans are gated only on READY and pending; the switch is fully gated. The recovery menu and keypad test keep uiState READY.
+- **Deployed 2026-12-07:** canary OTA to kiosk 08 (B8:1F:3F:C4:3A:88) only, via the Agent legacy path. Job 944ac3c8-c7ea-48f2-aac0-3db462447354 SUCCESS: 5.6.23 running, READY, queue 0. Receipt: canary-08/RECEIPT-canary-08.md. Admin hardware checks (keypad, QR, menu) are pending. 06 and the rest are not OTA'd.
+- **Not done:** no push or merge.
+  - Next: admin approves upload, then canary OTA on one kiosk (08 has a full USB backup), then verify version/ACK/heartbeat/Wi-Fi slot/pairing/keypad/scanner, then 06.
+  - Public OTA builds carry no default password; fresh boards need the private USB build.
 ## Latest handoff — 5.6.22 OTA candidate (2026-12-07, branch feat/recovery-menu-grid-5622-20261207, draft PR #86)
 - **What it is:** #85 (5.6.21 recovery-menu shortcuts) merged with #83 (5.6.19 3x4 keypad grid test).
   - Menu 4: calibrated → `startKeypadGridTest("RECOVERY_MENU")` (all 12 keys incl. # and * testable; hold * 2 s to exit); uncalibrated → the existing paged `startKeypadTestMode()`.

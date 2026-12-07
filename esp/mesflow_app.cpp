@@ -41,6 +41,7 @@
 #include "mesflow_keypad_policy.h"
 #include "mesflow_keypad_grid_test.h"
 #include "mesflow_scanner_rest_policy.h"
+#include "mesflow_scan_admission.h"
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_scanner_uart_policy.h"
 #include "mesflow_scanner_ab.h"
@@ -51,6 +52,7 @@
 #define MESFLOW_SCANNER_AB_DIAGNOSTIC 0
 #endif
 #include "mesflow_wifi_failover_policy.h"
+#include "mesflow_wifi_roam_policy.h"
 #include "mesflow_bind_status.h"
 #include "mesflow_setup_entry_policy.h"
 #include "mesflow_lookup_key_buffer.h"
@@ -159,15 +161,15 @@ char DEVICE_NAME[64]     = "ESP32 Kiosk Demo 01";
 char STATION_CODE[40]    = "LASER-01";
 char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
-#define FW_VERSION "5.6.22"
-#define FW_BUILD "20261207.0003"
+#define FW_VERSION "5.6.24"
+#define FW_BUILD "20261207.0006"
 #if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
 #define HW_MODEL "JC4827W543-COMPILE-ONLY"
 #else
 #define HW_MODEL "ES3C28P"
 #endif
 static const char* USB_PROVISION_PROTOCOL = "MESFLOW-KIOSK-USB-ENROLLMENT-V1";
-const char* APP_VERSION  = "ESP32-KIOSK-5.6.22-KIMEX-INTEGRATED";
+const char* APP_VERSION  = "ESP32-KIOSK-5.6.24-KIMEX-INTEGRATED";
 // Hardware profile + build id are injected per profile by
 // scripts/build-ota-release.sh (generated mesflow_build_profile.h). A plain
 // build has NO profile: the Agent then blocks it as PROFILE_REQUIRED instead
@@ -192,6 +194,8 @@ const char* APP_VERSION  = "ESP32-KIOSK-5.6.22-KIMEX-INTEGRATED";
 // Embedded identity the Agent reads from the binary itself at upload.
 extern "C" __attribute__((used)) const char MESFLOW_FW_IDENTITY[] =
     "MESFLOW_FW_IDENTITY:version=" FW_VERSION ";build=" MESFLOW_BUILD_ID ";profile=" MESFLOW_HW_PROFILE ";hw=" HW_MODEL ";end";
+// Optional internal-only default network (off in public builds).
+#include "mesflow_factory_wifi_default.h"
 #ifdef CONFIG_IDF_FIRMWARE_CHIP_ID
 static const uint16_t OTA_EXPECTED_CHIP_ID = CONFIG_IDF_FIRMWARE_CHIP_ID;
 #else
@@ -394,6 +398,9 @@ static uint8_t scannerFrame[SCANNER_FRAME_MAX] = {0};
 static size_t scannerFrameLength = 0;
 static uint32_t scannerFrameObservedBytes = 0;
 static bool scannerFrameOverflow = false;
+// Latched at the frame's first byte: it arrived while the single-flight scan
+// admission was BUSY/cooling, so the whole frame is discarded at its boundary.
+static bool scannerFrameGated = false;
 static uint32_t scannerLastByteAt = 0;
 static uint32_t scannerByteCount = 0;
 static uint32_t scannerFrameCount = 0;
@@ -3180,6 +3187,24 @@ static bool setFactoryGroupPassword(const String& password, String& error) {
   return ok;
 }
 
+// Internal builds only (mesflow_factory_wifi_default.h). Persists the 4 Kimex
+// factory slots seeded in RAM on a device whose NVS never held Wi-Fi. Commit
+// point = "wifi_ssid", written LAST: until it sticks the device still reads as
+// fresh and the next boot retries. Writes only Wi-Fi keys. Logs a slot count
+// only, never the password.
+static void persistSeededWifiDefault(int n) {
+  Preferences p;
+  const bool opened = p.begin("mesflow_cfg", false);
+  bool ok = opened;
+  for (int8_t k = 1; ok && k < mfwifi::SLOT_COUNT; ++k) ok = persistWifiSlot(p, k);
+  ok = ok && persistWifiMeta(p);
+  ok = ok && putVerifiedString(p, "wifi_pass", wifiPassBuf(0));
+  ok = ok && putVerifiedString(p, "wifi_ssid", wifiSsidBuf(0));
+  if (opened) p.end();
+  Serial.printf("[WIFI] Kimex factory networks seeded (internal build, fresh NVS): %d slot(s) %s [%s]\n",
+                n, ok ? "stored" : "WRITE FAILED, retry next boot", FACTORY_WIFI_DEFAULT_NOTICE);
+}
+
 bool loadDeviceConfig() {
   prefs.begin("mesflow_cfg", true);
   String ssid = prefs.getString("wifi_ssid", "");
@@ -3205,7 +3230,12 @@ bool loadDeviceConfig() {
   }
   prefs.end();
   const bool migrate = wifiStored && wifiVer < mfwifi::SLOT_SCHEMA_VERSION;
-  if (!wifiStored) mfwifi::freshDefaults(ss, pp, provisioned);
+  uint8_t seeded = 0;
+  if (!wifiStored) {
+    mfwifi::freshDefaults(ss, pp, provisioned);
+    // Internal build only: never-configured NVS -> the 4 Kimex factory networks.
+    seeded = FACTORY_WIFI_DEFAULT_PASSWORD ? mfwifi::seedFactoryLabels(ss, pp, provisioned, FACTORY_WIFI_DEFAULT_PASSWORD) : 0;
+  }
   else if (migrate) mfwifi::migrateLegacy(ss, pp, provisioned);
   for (int8_t k = 0; k < mfwifi::SLOT_COUNT; ++k) {
     strlcpy(wifiSsidBuf(k), ss[k], mfwifi::SSID_CAP);
@@ -3213,6 +3243,7 @@ bool loadDeviceConfig() {
   }
   wifiProvisioned = provisioned;
   if (migrate) migrateWifiSlotsInNvs();
+  if (seeded) persistSeededWifiDefault(__builtin_popcount(seeded));
   copyConfigValue(SERVER_BASE, sizeof(SERVER_BASE), server);
   migrateOtaConfig(otaAgent);
   copyConfigValue(OTA_AGENT_BASE, sizeof(OTA_AGENT_BASE), otaAgent);
@@ -7753,21 +7784,93 @@ static bool wifiDriverSsidIs(const char* ssid) {
          !strncmp(reinterpret_cast<const char*>(conf.sta.ssid), ssid, 32);
 }
 
-static void wifiBeginSlot(int8_t slot) {
+static_assert(mfroam::AUTH_OPEN == WIFI_AUTH_OPEN && mfroam::AUTH_WPA2_PSK == WIFI_AUTH_WPA2_PSK &&
+              mfroam::AUTH_WPA_WPA2_PSK == WIFI_AUTH_WPA_WPA2_PSK && mfroam::AUTH_WPA3_PSK == WIFI_AUTH_WPA3_PSK &&
+              mfroam::AUTH_WPA2_WPA3_PSK == WIFI_AUTH_WPA2_WPA3_PSK && mfroam::AUTH_WPA3_EXT_PSK == WIFI_AUTH_WPA3_EXT_PSK &&
+              mfroam::AUTH_WPA3_EXT_PSK_MIXED == WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE,
+              "mesflow_wifi_roam_policy.h auth values must match the SDK");
+// True while the driver config holds a one-attempt BSSID (DHCP-failure retry
+// on another AP). RAM only; the next unpinned start clears it.
+static bool wifiStationPinned = false;
+
+// The ONLY way the firmware starts the station. Native same-SSID AP choice:
+// all-channel scan sorted by RSSI (Arduino's default FAST_SCAN joins the first
+// AP heard), failure_retry_cnt moves to the next AP of the SSID when auth or
+// association fails. The driver keeps this config for its own auto-reconnect.
+// Never persisted (WiFi.persistent(false)); a BSSID is set only when given.
+static void wifiStartStation(const char* ssid, const char* pass, const uint8_t* bssid = nullptr) {
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.begin(ssid, pass, 0, bssid, false);
+  wifi_config_t conf;
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) == ESP_OK) {
+    conf.sta.failure_retry_cnt = bssid ? 0 : mfroam::AP_FAILURE_RETRY_CNT;
+    esp_wifi_set_config(WIFI_IF_STA, &conf);
+  }
+  wifiStationPinned = bssid != nullptr;
+  esp_wifi_connect();
+}
+
+static void wifiBeginSlot(int8_t slot, const uint8_t* bssid = nullptr) {
   if (slot < 0 || slot >= mfwifi::SLOT_COUNT || !wifiSlotSsid(slot)[0]) return;
   wifiSlot = slot;
   wifiPreferredCheckAt = millis();
-  Serial.printf("[NETWORK] Connecting configured WiFi priority %d\n", slot + 1);
+  Serial.printf("[NETWORK] Connecting configured WiFi priority %d%s\n", slot + 1,
+                bssid ? " (one attempt on another AP of the same SSID)" : "");
   // Stop a pending reconnect before applying another STA config. Verify the
   // driver accepted it; otherwise do not assume the bookkeeping changed.
   for (uint8_t attempt = 0; attempt < 3; ++attempt) {
     WiFi.disconnect(false, false);
     delay(150);
-    WiFi.begin(wifiSlotSsid(slot), wifiSlotPass(slot));
+    wifiStartStation(wifiSlotSsid(slot), wifiSlotPass(slot), bssid);
     if (wifiDriverSsidIs(wifiSlotSsid(slot))) return;
     delay(500);
   }
   Serial.printf("[NETWORK] Driver rejected configured WiFi priority %d\n", slot + 1);
+}
+
+// One async scan at a time, owned by the code that started it.
+enum class WifiScanOwner : uint8_t { NONE, PREFERRED, NO_IP };
+static WifiScanOwner wifiScanOwner = WifiScanOwner::NONE;
+static uint32_t wifiScanStartedAt = 0;
+static bool wifiScanStart(WifiScanOwner owner) {
+  if (wifiScanOwner != WifiScanOwner::NONE) return false;
+  if (WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) return false;
+  wifiScanOwner = owner;
+  wifiScanStartedAt = millis();
+  return true;
+}
+// >= 0: `owner`'s scan finished with n results (caller reads, then scanDelete).
+// WIFI_SCAN_RUNNING: still running or not `owner`'s. WIFI_SCAN_FAILED: failed
+// or abandoned after SCAN_TIMEOUT_MS (results already freed).
+static int16_t wifiScanPoll(WifiScanOwner owner) {
+  if (wifiScanOwner != owner) return WIFI_SCAN_RUNNING;
+  const int16_t n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) {
+    if (!mfroam::elapsed(millis(), wifiScanStartedAt, mfroam::SCAN_TIMEOUT_MS)) return WIFI_SCAN_RUNNING;
+    WiFi.scanDelete();
+    wifiScanOwner = WifiScanOwner::NONE;
+    return WIFI_SCAN_FAILED;
+  }
+  wifiScanOwner = WifiScanOwner::NONE;
+  if (n < 0) { WiFi.scanDelete(); return WIFI_SCAN_FAILED; }
+  return n;
+}
+
+// Strongest compatible AP of `slot`'s SSID in a finished scan, other than
+// `exclude`. Unknown SSIDs are never returned. No heap/stack arrays.
+static bool wifiScanBestSameSsid(int16_t n, int8_t slot, const uint8_t* exclude, uint8_t outBssid[6], int32_t& outRssi) {
+  const char* ssid = wifiSlotSsid(slot);
+  const bool hasPassword = wifiSlotPass(slot)[0] != '\0';
+  bool have = false;
+  for (int16_t i = 0; i < n; ++i) {
+    String apSsid; uint8_t auth = 0; int32_t rssi = -127, channel = 0; uint8_t* bssid = nullptr;
+    if (!WiFi.getNetworkInfo(i, apSsid, auth, rssi, bssid, channel)) continue;
+    const mfroam::ScanAp ap{apSsid.c_str(), bssid, rssi, auth};
+    if (!mfroam::candidateEligible(ap, ssid, hasPassword, exclude)) continue;
+    if (!have || rssi > outRssi) { have = true; outRssi = rssi; memcpy(outBssid, bssid, 6); }
+  }
+  return have;
 }
 
 static void wifiSyncSlotFromDriver() {
@@ -9630,7 +9733,7 @@ static bool handleConsoleCommand(String line) {
     const bool saved=p.putUChar("abn_boots",0)==sizeof(uint8_t);p.end();
     if(!saved){Serial.println("[SAFE MODE] cannot persist clear; mode retained");return true;}
     abnormalBootStreak=0;safeDegradedMode=false;safeModeReason[0]='\0';
-    WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);if(WIFI_SSID[0])WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
+    WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);if(WIFI_SSID[0])wifiStartStation(WIFI_SSID,WIFI_PASSWORD);
     Serial.println("[SAFE MODE] cleared by maintenance; reconnect started; journal retained");
     return true;
   }
@@ -10162,6 +10265,7 @@ static void clearScannerFrame() {
   scannerFrameLength = 0;
   scannerFrameObservedBytes = 0;
   scannerFrameOverflow = false;
+  scannerFrameGated = false;
 }
 
 static void finishSuppressedScannerFrame(const char* reason) {
@@ -10204,6 +10308,32 @@ struct QrDiagFinish {
   }
 };
 
+// Single-flight scan admission (mesflow_scan_admission.h): one business
+// transaction per accepted GM65 frame; everything seen while BUSY/cooling is
+// dropped silently. Same thread as readScannerCommands() (loop task only).
+static mfadmit::Gate scanAdmission;
+
+// Discard the GM65 backlog that queued while loop() was blocked by the
+// transaction, including any partial frame. Bounded like reattachScanner().
+static void drainScannerBacklog() {
+  uint32_t drained = 0;
+  while (drained < mfadmit::DRAIN_MAX_BYTES && ScannerSerial.available() > 0) {
+    if (ScannerSerial.read() < 0) break;
+    ++drained;
+  }
+  if (drained)
+    Serial.printf("[SCANNER FRAME] source=UART result=BUSY_DRAIN bytes=%lu\n",
+                  static_cast<unsigned long>(drained));
+}
+
+// Releases the admission on every return path of the dispatch branch.
+struct ScanAdmissionRelease {
+  ~ScanAdmissionRelease() {
+    drainScannerBacklog();
+    scanAdmission.release(millis());
+  }
+};
+
 void dispatchScannerFrame(const char* reason) {
   if (!scannerFrameObservedBytes) return;
   scannerFrameCount++;
@@ -10226,6 +10356,17 @@ void dispatchScannerFrame(const char* reason) {
       return;
     }
     qrDiagFinishSeq = seq;
+    if (scannerFrameGated || scanAdmission.blocked(millis())) {
+      // BUSY/cooldown: drop silently. No Last Scan/LCD write, no queue, no
+      // replay; a valid frame still proves the receiver baud.
+      if (scanAdmission.dropped < UINT32_MAX) ++scanAdmission.dropped;
+      if (diag.validity == mfqrdiag::Validity::OK) noteScannerFrameValid();
+      qrDiagRing.finish(seq, "BUSY_DROP", 0, 0, false);
+      Serial.printf("[SCANNER FRAME] source=UART result=BUSY_DROP bytes=%lu reason=%s\n",
+                    static_cast<unsigned long>(scannerFrameObservedBytes), reason);
+      clearScannerFrame();
+      return;
+    }
   }
   QrDiagFinish qrDiagFinish{qrDiagFinishSeq};
   if (scannerFrameOverflow) {
@@ -10294,6 +10435,8 @@ void dispatchScannerFrame(const char* reason) {
     lastScan.result = mfls::Result::REJECTED;
     otaScanRefusedAt = millis();
   } else if (acceptedFormat) {
+    scanAdmission.tryAcquire(millis());
+    ScanAdmissionRelease admissionRelease;
     lastInputWasVirtual = false;
     lastInputWasKeypad = false;
     scannerDispatchInProgress = true;
@@ -10316,6 +10459,7 @@ void dispatchScannerFrame(const char* reason) {
 }
 
 void readScannerCommands() {
+  scanAdmission.expire(millis());
   updateScannerRest();
   if (serviceScannerAbCapture()) return;
   observeScannerUartErrors();
@@ -10327,6 +10471,9 @@ void readScannerCommands() {
     scannerLastByteAt = millis();
     if (scannerRestBoundaryDiscarding)
       scannerRestBoundaryLastByteAt = scannerLastByteAt;
+    // A frame that STARTS while BUSY/cooling stays discarded up to its CR/LF
+    // or quiet-gap boundary, even if that boundary is after the cooldown.
+    if (scannerFrameObservedBytes == 0) scannerFrameGated = scanAdmission.blocked(scannerLastByteAt);
     if (scannerFrameObservedBytes < UINT32_MAX) ++scannerFrameObservedBytes;
     if (scannerFrameLength < SCANNER_FRAME_MAX) scannerFrame[scannerFrameLength++] = value;
     else scannerFrameOverflow = true;
@@ -11687,7 +11834,7 @@ static void cancelSetupPortal() {
   WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   // Asynchronous: never trap the operator in connectWifi's 20-second wait.
-  if (WIFI_SSID[0]) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  if (WIFI_SSID[0]) wifiStartStation(WIFI_SSID, WIFI_PASSWORD);
   wifiSetupHoldActive = wifiSetupHoldTriggered = false;
   wifiSetupHoldStartedAt = 0;
   recoveryCountdownShown = -1;
@@ -11782,27 +11929,110 @@ static void serviceSetupPortalInput() {
   if (setupCancelRequested) cancelSetupPortal();
 }
 
+static mfroam::RoamTracker wifiRoam;
+static mfroam::NoIpTracker wifiNoIp;
+static uint8_t wifiNoIpBssid[6] = {};
+
+// A proactive switch (higher-priority SSID or same-SSID roam) drops the link
+// for a moment: only when nothing is in flight or waiting -- no pending
+// transaction, no queued offline event, no scanner bytes, no recent operator
+// action, no catalog job, no OTA. A real disconnect never waits for this.
+static bool wifiProactiveSwitchAllowed() {
+  return WiFi.status() == WL_CONNECTED && uiState == UiState::READY && !hasPendingTransaction() &&
+         countPendingOfflineEvents() == 0 && scannerFrameLength == 0 && ScannerSerial.available() == 0 &&
+         !(lastUserActionAt && millis() - lastUserActionAt < 1500UL) && !catalogJobBusy() &&
+         !otaCheckTaskRunning && !otaInstallInProgress;
+}
+
+// Connected-state Wi-Fi housekeeping, one async scan at most:
+//  * back to a higher-priority configured SSID (every WIFI_PRIMARY_RECHECK_MS);
+//  * same-SSID roam: RSSI < -75 dBm for 30 s, candidate >= 15 dB stronger,
+//    120 s cooldown (mesflow_wifi_roam_policy.h). The reconnect is unpinned:
+//    the driver's all-channel scan joins the strongest AP of the SSID.
 static void serviceWifiPreferredNetwork() {
   if(safeDegradedMode)return;
-  static bool scanning = false;
-  if (wifiSlot == 0 || !wifiExtraNetworks()) { scanning = false; return; }
-  if (!scanning) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  wifiRoam.observe(millis(), WiFi.RSSI());
+  const bool preferredApplies = wifiSlot != 0 && wifiExtraNetworks();
+  if (wifiScanOwner != WifiScanOwner::PREFERRED) {
+    if (wifiScanOwner != WifiScanOwner::NONE) return;
     if (uiState != UiState::READY || millis() - stateEnteredAt < 20000 || hasPendingTransaction()) return;
-    if (millis() - wifiPreferredCheckAt < WIFI_PRIMARY_RECHECK_MS) return;
-    wifiPreferredCheckAt = millis();
-    if (WiFi.scanNetworks(true) == WIFI_SCAN_FAILED) return;
-    scanning = true;
+    const uint32_t now = millis();
+    const bool preferredDue = preferredApplies && now - wifiPreferredCheckAt >= WIFI_PRIMARY_RECHECK_MS;
+    const bool roamDue = wifiSlotSsid(wifiSlot)[0] && wifiRoam.scanDue(now);
+    if (!preferredDue && !roamDue) return;
+    if (preferredDue) wifiPreferredCheckAt = now;
+    if (roamDue) wifiRoam.noteScan(now);
+    wifiScanStart(WifiScanOwner::PREFERRED);
     return;
   }
-  const int16_t n = WiFi.scanComplete();
-  if (n == WIFI_SCAN_RUNNING) return;
-  scanning = false;
-  const int8_t pick = n > 0 ? pickKnownNetwork(n) : -1;
+  const int16_t n = wifiScanPoll(WifiScanOwner::PREFERRED);
+  if (n < 0) return;   // running, failed or abandoned
+  const int8_t pick = preferredApplies ? pickKnownNetwork(n) : -1;
+  uint8_t current[6] = {};
+  const bool haveCurrent = WiFi.BSSID(current) != nullptr;
+  uint8_t candidate[6] = {};
+  int32_t candidateRssi = -127;
+  const bool haveCandidate = wifiScanBestSameSsid(n, wifiSlot, haveCurrent ? current : nullptr, candidate, candidateRssi);
   WiFi.scanDelete();
-  if (pick < 0 || pick >= wifiSlot) return;
-  if (uiState != UiState::READY || hasPendingTransaction()) return;
-  Serial.printf("[NETWORK] Higher-priority WiFi returned; switching to priority %d\n", pick + 1);
-  wifiBeginSlot(pick);
+  if (!wifiProactiveSwitchAllowed()) return;
+  if (pick >= 0 && pick < wifiSlot) {
+    Serial.printf("[NETWORK] Higher-priority WiFi returned; switching to priority %d\n", pick + 1);
+    wifiRoam.noteSwitch(millis());
+    wifiBeginSlot(pick);
+    return;
+  }
+  const int32_t rssi = WiFi.RSSI();
+  if (!wifiRoam.shouldSwitch(millis(), rssi, haveCandidate, candidateRssi)) return;
+  Serial.printf("[NETWORK] Roam: RSSI %ld dBm weak >= %lus; another AP of the same SSID at %ld dBm -> reconnect\n",
+                static_cast<long>(rssi), static_cast<unsigned long>(mfroam::ROAM_WEAK_MS / 1000),
+                static_cast<long>(candidateRssi));
+  wifiRoam.noteSwitch(millis());
+  wifiBeginSlot(wifiSlot);
+}
+
+// ---- Hooks for the disconnected branch of maintainConnection() ----------
+static bool wifiScanBusy() { return wifiScanOwner != WifiScanOwner::NONE; }
+static bool wifiNoIpScanPending() { return wifiScanOwner == WifiScanOwner::NO_IP; }
+// Link down: restart the roam window; a connected-state scan cut short by the
+// outage is dropped, never acted on later.
+static void wifiNoteLinkDown() {
+  wifiRoam.reset();
+  if (wifiScanOwner == WifiScanOwner::PREFERRED && wifiScanPoll(WifiScanOwner::PREFERRED) >= 0) WiFi.scanDelete();
+}
+// Link up: DHCP strikes cleared; a leftover DHCP-retry scan is discarded.
+static void wifiNoteLinkUp() {
+  wifiNoIp.reset();
+  if (wifiScanOwner == WifiScanOwner::NO_IP && wifiScanPoll(WifiScanOwner::NO_IP) >= 0) WiFi.scanDelete();
+}
+// DHCP-failure retry, once its async scan finished: ONE attempt on the
+// strongest OTHER AP of the same SSID (BSSID pinned for that attempt only; the
+// next reconnect check starts unpinned). Returns true once it acted.
+static bool wifiServiceNoIpScan() {
+  const int16_t n = wifiScanPoll(WifiScanOwner::NO_IP);
+  if (n == WIFI_SCAN_RUNNING) return false;
+  uint8_t other[6] = {};
+  int32_t otherRssi = -127;
+  const bool haveOther = n > 0 && wifiScanBestSameSsid(n, wifiSlot, wifiNoIpBssid, other, otherRssi);
+  if (n >= 0) WiFi.scanDelete();
+  if (haveOther) wifiBeginSlot(wifiSlot, other);
+  else WiFi.reconnect();
+  return true;
+}
+// The bounded reconnect request (every WIFI_RECONNECT_INTERVAL_MS while down).
+// Associated but still no IP on consecutive checks = DHCP/L3 failure on this
+// AP: look for another AP of the same SSID (async, no loop block). Otherwise a
+// plain reconnect -- unpinned if the last attempt was a one-AP pin.
+static void wifiReconnectTick() {
+  wifi_ap_record_t ap;
+  const bool associated = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+  if (wifiNoIp.check(associated) && wifiScanStart(WifiScanOwner::NO_IP)) {
+    memcpy(wifiNoIpBssid, ap.bssid, 6);
+    Serial.println("[NETWORK] Associated without IP (DHCP); scanning for another AP of the same SSID");
+    return;
+  }
+  if (wifiStationPinned) wifiBeginSlot(wifiSlot);   // never keep a one-attempt BSSID
+  else WiFi.reconnect();
 }
 
 // Recheck hardware input at the actual dispatch boundary, including UART bytes
@@ -11879,10 +12109,15 @@ void maintainConnection() {
       if (uiState == UiState::READY) drawReady(0);
     }
 
+    wifiNoteLinkDown();
+    if (wifiNoIpScanPending()) {
+      if (wifiServiceNoIpScan()) lastWifiAttempt = millis();
+      return;
+    }
     // Never call WiFi.disconnect() here: it turns a transient status change
     // into a real disconnect. Let the ESP-IDF auto reconnect first, then issue
     // a non-destructive reconnect request at a controlled interval.
-    if (wifiExtraNetworks() && disconnectedFor >= WIFI_SWITCH_AFTER_MS &&
+    if (wifiExtraNetworks() && disconnectedFor >= WIFI_SWITCH_AFTER_MS && !wifiScanBusy() &&
         (!lastSsidSwitchAt || millis() - lastSsidSwitchAt >= WIFI_SWITCH_AFTER_MS)) {
       if (!tryStartBackgroundWork(mfbackground::Work::WIFI_SCAN)) return;
       BackgroundWorkTiming timing;
@@ -11910,10 +12145,11 @@ void maintainConnection() {
       Serial.printf("[NETWORK] WiFi mat %lu ms, yeu cau reconnect. status=%d\n",
                     static_cast<unsigned long>(disconnectedFor),
                     static_cast<int>(WiFi.status()));
-      WiFi.reconnect();
+      wifiReconnectTick();
     }
     return;
   }
+  wifiNoteLinkUp();
 
   // Close out a confirmed outage exactly once, before wifiLostAt is cleared.
   if (wifiLostAt) {

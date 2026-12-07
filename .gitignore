@@ -15,3 +15,5 @@ playwright-report/
 __pycache__/
 *.pyc
 esp/mesflow_build_profile.h
+# Private internal factory Wi-Fi default (never commit; see docs/FACTORY_WIFI_PROVISIONING.md)
+esp/wifi_defaults.local.h
