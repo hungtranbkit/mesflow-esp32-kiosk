@@ -27,6 +27,14 @@
     - USB provisioning has no Agent field.
     - `https://mesflow.net/agent` reaches the same Agent and is accepted, but needs a new admin decision.
     - Nothing changed. Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-AGENT-URL-40D0.md`.
+  - **Later the admin set 40D0's Agent via maintenance.** The canary job 8612c7cb then ran to **SUCCESS** (07:15–07:17): 40D0 is on 5.6.22 / 20261207.0003.gbfd01637b6 and READY.
+- **Kiosk 02** (0f2d2ad3, 84:C7:BB:79:39:84): OTA job `436a6c66-ffb9-46c6-9c93-0f136d090a89` **SUCCESS** 07:22, now 5.6.22, READY, queue 0. Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-OTA-02.md`.
+- **Still HOLD:**
+  - 06 and 08: private 5.6.20 kimex-wifi build cd96ed8b23; roaming would be lost;
+  - 01: offline;
+  - 03: 5.5.7 with queue 86;
+  - fc80: PENDING.
+- **Not merged:** PR #86/#85/#83.
   - Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-CANARY-40D0.md`.
   - The 5.6.18 console treats `status`/`config` as input; use listen-only.
 
