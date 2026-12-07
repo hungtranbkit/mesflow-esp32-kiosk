@@ -12,6 +12,7 @@
 #include "mesflow_scanner_rest_policy.h"
 #include "mesflow_scanner_ab.h"
 #include "mesflow_qr_diag.h"
+#include "mesflow_scan_admission.h"
 mfscanab::Capture scannerAbCapture;
 bool scannerAbDraining=false;
 uint32_t scannerAbDrainAt=0;
@@ -147,6 +148,7 @@ UiState uiState = UiState::READY;
 struct Runtime { bool hasWorker = false, hasOperation = false; int activeSessionId = 0; } rt;
 struct LastScan { mfls::Result result = mfls::Result::NONE; mfls::Summary summary; int httpStatus = 0; uint32_t lookupMs = 0; } lastScan;
 mfqrdiag::Ring qrDiagRing;
+mfadmit::Gate scanAdmission;
 mfqrdiag::Screen qrDiagScreen;
 uint32_t qrDiagFinishSeq = 0;
 unsigned qrDiagDraws = 0;
@@ -212,6 +214,7 @@ void reset() {
   saved.clear(); nvsWrites = failNvsWrite = 0; nvsAvailable = true;
   businessCalls = 0; businessInput.clear(); logs.clear(); clockMs += 20000;
   businessLatencyMs = 0; arriveDuringBusiness.clear(); businessLog.clear(); lcdWrites = 0;
+  scanAdmission = {};
 }
 void emit(hardwareSerial_error_t error, unsigned count = 1) {
   callbackActive = true;
@@ -248,6 +251,9 @@ static void singleFlightScenarios() {
       frame(emp); clockMs += SCANNER_FRAME_TIMEOUT_MS; readScannerCommands();
       assert(businessCalls == 1);                 // one request per accepted scan
       assert(lcdWrites == baseline);              // dropped frames: no LCD write
+      // The backlog is drained raw at release: never parsed, logged per frame
+      // or pushed into the QR diagnostic ring.
+      assert(ScannerSerial.input.empty() && scanAdmission.dropped == 0 && scannerFrameObservedBytes == 0);
       assert(lastScan.result == mfls::Result::LOOKUP && lastScan.summary.kind == mfls::Kind::EMPLOYEE);
     }
   }
@@ -404,6 +410,13 @@ int main() {
   assert(scannerUartPolicy.confirmed && saved["scan_baud"] == scannerBaud);
   assert(nvsWrites == 1);
   assert(logs.find(qr) == std::string::npos);
+  burst(); assert(scannerUartPolicy.streak == 1);
+  // Within the 500 ms single-flight cooldown: dropped silently, but a valid
+  // frame still resets UART evidence.
+  emit(UART_PARITY_ERROR); frame(qr);
+  assert(businessCalls == 1 && lastScan.result == mfls::Result::LOOKUP && scanAdmission.dropped == 1);
+  assert(scannerUartPolicy.streak == 0 && scannerUartPolicy.recoveries == 0);
+  // After the cooldown, the original 3 s same-QR window still applies.
   burst(); assert(scannerUartPolicy.streak == 1);
   emit(UART_PARITY_ERROR); frame(qr);
   assert(businessCalls == 1 && lastScan.result == mfls::Result::DUPLICATE);

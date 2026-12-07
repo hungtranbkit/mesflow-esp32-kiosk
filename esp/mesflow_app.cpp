@@ -41,6 +41,7 @@
 #include "mesflow_keypad_policy.h"
 #include "mesflow_keypad_grid_test.h"
 #include "mesflow_scanner_rest_policy.h"
+#include "mesflow_scan_admission.h"
 #include "mesflow_scanner_qr_policy.h"
 #include "mesflow_scanner_uart_policy.h"
 #include "mesflow_scanner_ab.h"
@@ -160,15 +161,15 @@ char DEVICE_NAME[64]     = "ESP32 Kiosk Demo 01";
 char STATION_CODE[40]    = "LASER-01";
 char DEVICE_UUID[40]      = "";   // identity vinh vien, namespace mf_identity
 char DEVICE_SECRET[65]    = "";   // 256-bit secret; khong hien tren UI/log
-#define FW_VERSION "5.6.23"
-#define FW_BUILD "20261207.0004"
+#define FW_VERSION "5.6.24"
+#define FW_BUILD "20261207.0005"
 #if defined(MESFLOW_PROFILE_JC4827_COMPILE_ONLY)
 #define HW_MODEL "JC4827W543-COMPILE-ONLY"
 #else
 #define HW_MODEL "ES3C28P"
 #endif
 static const char* USB_PROVISION_PROTOCOL = "MESFLOW-KIOSK-USB-ENROLLMENT-V1";
-const char* APP_VERSION  = "ESP32-KIOSK-5.6.23-KIMEX-INTEGRATED";
+const char* APP_VERSION  = "ESP32-KIOSK-5.6.24-KIMEX-INTEGRATED";
 // Hardware profile + build id are injected per profile by
 // scripts/build-ota-release.sh (generated mesflow_build_profile.h). A plain
 // build has NO profile: the Agent then blocks it as PROFILE_REQUIRED instead
@@ -10303,6 +10304,32 @@ struct QrDiagFinish {
   }
 };
 
+// Single-flight scan admission (mesflow_scan_admission.h): one business
+// transaction per accepted GM65 frame; everything seen while BUSY/cooling is
+// dropped silently. Same thread as readScannerCommands() (loop task only).
+static mfadmit::Gate scanAdmission;
+
+// Discard the GM65 backlog that queued while loop() was blocked by the
+// transaction, including any partial frame. Bounded like reattachScanner().
+static void drainScannerBacklog() {
+  uint32_t drained = 0;
+  while (drained < mfadmit::DRAIN_MAX_BYTES && ScannerSerial.available() > 0) {
+    if (ScannerSerial.read() < 0) break;
+    ++drained;
+  }
+  if (drained)
+    Serial.printf("[SCANNER FRAME] source=UART result=BUSY_DRAIN bytes=%lu\n",
+                  static_cast<unsigned long>(drained));
+}
+
+// Releases the admission on every return path of the dispatch branch.
+struct ScanAdmissionRelease {
+  ~ScanAdmissionRelease() {
+    drainScannerBacklog();
+    scanAdmission.release(millis());
+  }
+};
+
 void dispatchScannerFrame(const char* reason) {
   if (!scannerFrameObservedBytes) return;
   scannerFrameCount++;
@@ -10325,6 +10352,17 @@ void dispatchScannerFrame(const char* reason) {
       return;
     }
     qrDiagFinishSeq = seq;
+    if (scanAdmission.blocked(millis())) {
+      // BUSY/cooldown: drop silently. No Last Scan/LCD write, no queue, no
+      // replay; a valid frame still proves the receiver baud.
+      if (scanAdmission.dropped < UINT32_MAX) ++scanAdmission.dropped;
+      if (diag.validity == mfqrdiag::Validity::OK) noteScannerFrameValid();
+      qrDiagRing.finish(seq, "BUSY_DROP", 0, 0, false);
+      Serial.printf("[SCANNER FRAME] source=UART result=BUSY_DROP bytes=%lu reason=%s\n",
+                    static_cast<unsigned long>(scannerFrameObservedBytes), reason);
+      clearScannerFrame();
+      return;
+    }
   }
   QrDiagFinish qrDiagFinish{qrDiagFinishSeq};
   if (scannerFrameOverflow) {
@@ -10393,6 +10431,8 @@ void dispatchScannerFrame(const char* reason) {
     lastScan.result = mfls::Result::REJECTED;
     otaScanRefusedAt = millis();
   } else if (acceptedFormat) {
+    scanAdmission.tryAcquire(millis());
+    ScanAdmissionRelease admissionRelease;
     lastInputWasVirtual = false;
     lastInputWasKeypad = false;
     scannerDispatchInProgress = true;
@@ -10415,6 +10455,7 @@ void dispatchScannerFrame(const char* reason) {
 }
 
 void readScannerCommands() {
+  scanAdmission.expire(millis());
   updateScannerRest();
   if (serviceScannerAbCapture()) return;
   observeScannerUartErrors();
