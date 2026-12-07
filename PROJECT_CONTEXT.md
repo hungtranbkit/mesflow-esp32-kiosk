@@ -14,7 +14,8 @@
   - Codex review: no P0/P1.
   - Receipt: ~/workspace/task-artifacts/esp-roam-merge-5623-20261207/RECEIPT-5623-merge.md.
 - **Known P2, pre-existing (same as cd96ed8):** roam/preferred scans are gated only on READY and pending; the switch is fully gated. The recovery menu and keypad test keep uiState READY.
-- **Not done:** no push, upload, OTA or hardware acceptance.
+- **Deployed 2026-12-07:** canary OTA to kiosk 08 (B8:1F:3F:C4:3A:88) only, via the Agent legacy path. Job 944ac3c8-c7ea-48f2-aac0-3db462447354 SUCCESS: 5.6.23 running, READY, queue 0. Receipt: canary-08/RECEIPT-canary-08.md. Admin hardware checks (keypad, QR, menu) are pending. 06 and the rest are not OTA'd.
+- **Not done:** no push or merge.
   - Next: admin approves upload, then canary OTA on one kiosk (08 has a full USB backup), then verify version/ACK/heartbeat/Wi-Fi slot/pairing/keypad/scanner, then 06.
   - Public OTA builds carry no default password; fresh boards need the private USB build.
 
