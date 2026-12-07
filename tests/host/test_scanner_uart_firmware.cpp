@@ -361,6 +361,22 @@ int main() {
   for (unsigned char byte : std::string("WF|EMP|REST-QUEUED\r")) ScannerSerial.input.push_back(byte);
   readScannerCommands();
   assert(lastScan.result == mfls::Result::REST && businessCalls == 0 && !scannerUartPolicy.confirmed);
+  // Scanner test (recovery menu 8) is not blocked by the rest window: the
+  // frame is captured/displayed DIAG_ONLY and never reaches the workflow.
+  reset(); scannerRestScheduleSuppressed = true; scannerSuppressed = true; qrDiagScreen.open(clockMs);
+  {
+    const unsigned drawsBefore = qrDiagDraws;
+    for (unsigned char byte : std::string("WF|EMP|NV0077\r")) ScannerSerial.input.push_back(byte);
+    readScannerCommands();
+    assert(businessCalls == 0 && qrDiagDraws > drawsBefore);
+    assert(qrDiagRing.at(0)->diagOnly && std::string(qrDiagRing.at(0)->result) == "DIAG_ONLY");
+    assert(std::string(qrDiagRing.at(0)->masked) == "WF|EMP|**77");
+    assert(logs.find("NV0077") == std::string::npos);
+  }
+  qrDiagScreen.close();
+  for (unsigned char byte : std::string("WF|EMP|REST-AFTER-DIAG\r")) ScannerSerial.input.push_back(byte);
+  readScannerCommands();
+  assert(lastScan.result == mfls::Result::REST && businessCalls == 0);
   reset(); scannerRestBoundaryDiscarding = true; scannerSuppressed = true;
   scannerRestBoundaryLastByteAt = clockMs;
   for (unsigned char byte : std::string("WF|EMP|REST-EXIT-QUEUED\r")) ScannerSerial.input.push_back(byte);

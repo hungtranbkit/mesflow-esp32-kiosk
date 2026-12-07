@@ -1,5 +1,70 @@
 # ESP Kiosk project context
 
+## Latest handoff — 5.6.22 OTA candidate (2026-12-07, branch feat/recovery-menu-grid-5622-20261207, draft PR #86)
+- **What it is:** #85 (5.6.21 recovery-menu shortcuts) merged with #83 (5.6.19 3x4 keypad grid test).
+  - Menu 4: calibrated → `startKeypadGridTest("RECOVERY_MENU")` (all 12 keys incl. # and * testable; hold * 2 s to exit); uncalibrated → the existing paged `startKeypadTestMode()`.
+  - The grid status band is now 246..272 (`KGT_STATUS_Y/H`, `static_assert`). It used to overlap the footer.
+  - Version 5.6.22 / 20261207.0003. 5.6.19/.20/.21 are taken; .0002 (7564a8f) is superseded and was never uploaded.
+- **Verified at code head bfd0163:**
+  - host rc 0, pytest 273 passed, build rc 0, RELEASE_VERIFY PASS, JC4827 compile rc 0;
+  - app sha256 `eb0df4b873174303182862c2dacbe3a1fe13eac2300d18356185cf72a02a9fa7`, legacy zip `282316e0…0e764cab`;
+  - Codex independent review round 3 PASS.
+  - Receipt: `~/workspace/task-artifacts/esp-ota-5622-20261207/RECEIPT.md`.
+- **NOT deployed.** No OTA, upload or flash. OTA is stopped at these gates:
+  - per-target admin approval (runbook §0: one UUID+MAC+from/to);
+  - physical LCD/keypad acceptance;
+  - owner merge of the draft PR.
+- **Risk:** kiosks 6 (…75:10) and 8 (…3A:88) run private 5.6.20 `.kimex-wifi` builds with local-only Wi-Fi roaming (8fd2792). OTA to 5.6.22 removes the roaming, so the admin must decide first.
+- **Canary candidate:** 40D0 (fe04c6e5, 5.6.18, READY, queue 0). It is the admin's test board, with scanner-window OFF in NVS; OTA keeps that setting.
+- **Supersedes:** #85 and #83 (leave them for the owner to close).
+- **Canary 2026-12-07 03:12 ICT (admin-approved, 40D0 fe04c6e5, 5.6.18→5.6.22):**
+  - Agent firmware c41665a7, job `8612c7cb-8c81-4f6c-9db4-ddc888267998`.
+  - The job stays **PENDING**: 40D0 never polls `/agent/api/esp-ota/check`, because it has no effective Agent URL.
+  - The live app does not set `MESFLOW_OTA_AGENT_URL`, so heartbeats advertise none; the other kiosks still use their stored Agent.
+  - Nothing was installed. Unblocking needs an approved config change (40D0 Agent URL, or the server env), or a job cancel.
+  - **06:28: the admin-approved per-kiosk Agent `https://deploy.mesflow.net/agent` cannot be applied on 5.6.18.**
+    - Maintenance `/maintenance/api-url` is the only per-kiosk setter. It stores the Agent as MANUAL, and `mfota::manualAgentAllowedForServer` requires the same host as the server `https://mesflow.net`, so it returns 409.
+    - USB provisioning has no Agent field.
+    - `https://mesflow.net/agent` reaches the same Agent and is accepted, but needs a new admin decision.
+    - Nothing changed. Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-AGENT-URL-40D0.md`.
+  - **Later the admin set 40D0's Agent via maintenance.** The canary job 8612c7cb then ran to **SUCCESS** (07:15–07:17): 40D0 is on 5.6.22 / 20261207.0003.gbfd01637b6 and READY.
+- **Kiosk 02** (0f2d2ad3, 84:C7:BB:79:39:84): OTA job `436a6c66-ffb9-46c6-9c93-0f136d090a89` **SUCCESS** 07:22, now 5.6.22, READY, queue 0. Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-OTA-02.md`.
+- **Still HOLD:**
+  - 06 and 08: private 5.6.20 kimex-wifi build cd96ed8b23; roaming would be lost;
+  - 01: offline;
+  - 03: 5.5.7 with queue 86;
+  - fc80: PENDING.
+- **Not merged:** PR #86/#85/#83.
+  - Receipt: `task-artifacts/esp-ota-5622-20261207/RECEIPT-CANARY-40D0.md`.
+  - The 5.6.18 console treats `status`/`config` as input; use listen-only.
+
+## Latest handoff — 5.6.21 recovery-menu test shortcuts (2026-12-07, branch feat/recovery-menu-test-shortcuts-20261207)
+- **Base:** main 0f93117 (5.6.18). 5.6.19 (#83) and 5.6.20 (#84) stay open and unmerged, so this uses the next free version: **5.6.21**, build 20261207.0001.
+- **Conflict:** #83 also changes the recovery menu (6→9 grid keypad test), so expect a conflict in `drawRecoveryMenu` / `handleRecoveryMenuKey`.
+- **MENU KHÔI PHỤC:**
+  - Items: 1 Thử lại mạng, 2 Đồng bộ lại, 3 Cài đặt Wi-Fi, 4 **Kiểm tra bàn phím**, 5 Khởi động lại, 6 Thông tin thiết bị, 7 Bảo trì, 8 **Kiểm tra máy quét**.
+  - Layout: 8 rows of 26 px (y 62–270, MF_FONT_16 line height 21).
+  - Footer: `* GIỮ: WI-FI` / `# QUAY LẠI`. `#` and `*` close the menu; `4` no longer does.
+- **4 (keypad test):** reuses `startKeypadTestMode()`, still READY-only with no pending transaction. On refusal it shows a notice and reopens the menu.
+  - Exits are the existing ones: page-0 `*`, the last-page `#`, USB `keypad-test stop`, and the 10-minute idle timeout.
+  - New exit: hold `*` → `openRecoveryMenu()` stops the test first. A countdown abort redraws the test page.
+  - **Offline not enabled.** An OFFLINE→READY transition (`setUi(READY)` near `setupResumePending`) would leave the test running behind a READY screen.
+- **8 (scanner test):** the same QR diagnostic as before; 6 > 8 is kept.
+  - During the scanner rest window, `finishSuppressedScannerFrame()` records the frame DIAG_ONLY when the diagnostic screen is open. It never dispatches.
+- **While either test owns the LCD:**
+  - `serviceStateWatchdog()` does not recover, so no STUCK_STATE event is emitted;
+  - `drawReady()` does not paint over the test.
+- **Tests:**
+  - new `tools/test_recovery_menu_shortcuts.py`: real menu bodies, layout and watchdog; 5 mutations all killed. Added to CI;
+  - `test_scanner_uart_firmware`: rest + diagnostic behaviour plus a mutation;
+  - qr_diag and setup_portal contracts adjusted.
+- **Verified locally at 9dd533b:**
+  - all CI host steps rc=0; pytest 268 passed;
+  - `build-ota-release.sh` rc=0: app 1,553,968 B, sha256 af4ce6201d723d113d2d9060ad261bd96565ceeb37e28dbdf0cae637305745f0;
+  - zip `esp-kiosk-5.6.21+20261207.0001.g9dd533bd1c.ota.zip`, sha256 8b8232af672e53d1ec037b63ed1fa14c8e7e064b866dc3cbd0ceefc28d118df6, RELEASE_VERIFY PASS;
+  - JC4827 compile rc=0.
+- **Not done:** no flash, no OTA, no LCD check on hardware. 40D0 was deliberately left on 5.6.18 because the admin is testing on it.
+
 ## Latest handoff — offline op cache: resolver parity + server working set (2026-12-05)
 - #74 (projection resolver for -44) was MERGED by the owner account at 50c7fe4. Independent review then found further parity defects, now fixed in follow-up **PR #78** (`fix/legacy-qr-casefold-utf8-evidence-20261205` @ baaedbe):
   - `resolve()` folds ASCII case like the server's `upper()`;
@@ -237,3 +302,13 @@ _Text supplied by the hardware/device-release lane (workspace-5d) and added here
 - Tests: deterministic executable C++ harness in `tests/host/test_bounded_dns_policy.cpp`; seven mutation-negative checks in `tools/test_bounded_dns_executable.py`; CI compiles/runs both. Workflow-selected local run passed 161 Python + 5 subtests and all 17 native C++ suites.
 - Exact M910 dual-slot local release build/verifier PASS: build `20261128.0007.g5740dea865`, 1,504,896/3,342,336 bytes, app SHA256 `a2922ac3e0fe8818ba3080d4e613ae319be733c2541ac4f496abb2ee80f791b7`, ELF SHA256 `a132272b1d899f972c8fcc4c0d5186b43e76f6f5ea9529b9da8ebe2fb067804c`, OTA ZIP SHA256 `40b74915937cd8d030423d082bcee6e1d52760bce5565723e2c31bc504cee536`. Serial-only profile built at 1,504,864/3,145,728 bytes, SHA256 `17b3d57a5b65e7d41bf0c03454ab62a59746310ada3ea9a7d0977219516d2793`, manifest `ota_capable=false`.
 - Exact-head firmware CI run `46692536628` passed all four jobs; operation-cache run `46692536581` passed. Issue #30 comment `7317994223` records evidence and requests HP re-review. PR #39 remains draft/open; no deployment or flash. Keep #30 open for review and pilot/hardware verification/soak.
+
+## Keypad grid test — feat/keypad-grid-test-20261205 (2026-12-05, draft PR, NOT released)
+- New esp/mesflow_keypad_grid_test.h (pure state machine) + grid page (KEYPAD_TEST_PAGE_GRID=4) of the existing keypad test mode in esp/mesflow_app.cpp.
+- Entry: hold * 5 s → MENU KHÔI PHỤC → 6 Thông tin thiết bị → 9; or USB/web `keypad-test grid`. Requires READY + a saved mapping + no pending transaction (startKeypadTestMode guard).
+- Exit: hold * 2 s (fires while held; then setupKeyReleaseRequired swallows the hold, so the production 5 s menu / 10 s Wi-Fi portal cannot start); `keypad-test stop`; 120 s idle; also the existing 10 min cap; keypad lost (250 I2C errors).
+- Short * registers on release; multi-key/unmapped never counts; injected serial `key X` is ignored in grid. No NVS, calibration, business input, MES or network (loop isolation via keypadTestActive).
+- Why not `*` from idle: tap * = delete/back, hold 3 s countdown, 5 s recovery menu, 10 s Wi-Fi portal, * at boot = Wi-Fi shortcut → a conflict, so the entry is via the device-info screen.
+- Tests: host test_keypad_grid_test 32/32; USB policy 14/14; USB firmware harness; contract guards (tools/test_keypad_diagnostic_contract.py); setup-portal harness stubs; full CI host suite green locally (268 pytest + 33 subtests, all g++ host tests, unittests). CI step added.
+- Version bumped to **5.6.19** (FW_BUILD 20261205.0002, CHANGELOG_v5_6_19.md); 5.6.19 is unused in tags/branches/history/PRs (Deploy Agent catalog not checkable: no admin login). Build at ad717cd: build_id 20261205.0002.gad717cdb74, app sha256 4405dc4877097d4ec74f59c7cd49607ec35c6042db06bc3e7ab07f4caf199bce (package zip = esp.ino.bin, independently re-hashed), OTA zip 2e9c8d3d…6f06, legacy zip 65d2cbc4…35e4, RELEASE_VERIFY PASS. Copies + SHA256SUMS-5.6.19 in ~/workspace/task-artifacts/esp-keypad-grid-test-20261205/. Not flashed or deployed.
+- OTA not started (owner: build only). The remaining blocker for a B81F-only OTA: Deploy Agent 2.24.37 admin login (upload + job with kiosk_ids=[B81F]). The version gate is cleared (5.6.19 > 5.6.18). Per-kiosk isolation: job kiosk_ids + DOWNLOAD_NOT_ASSIGNED.

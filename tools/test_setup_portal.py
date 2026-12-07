@@ -69,6 +69,10 @@ unsigned lastUserActionAt=0;
 bool keypadAvailable=true, keypadMappingReady=true;
 unsigned keypadLastPollAt=0, keypadCandidateSince=0;
 int keypadCandidatePair=-1, keypadEmittedPair=-1;
+// Keypad grid test page (production keypad path must bypass it when inactive).
+unsigned keypadTestPage=0, gridSamples=0;
+constexpr unsigned KEYPAD_TEST_PAGE_GRID=4;
+void serviceKeypadGridSample(int) { ++gridSamples; }
 int rawPair=-1;
 int scanKeypadPair() { return rawPair; }
 char keypadPairToKey(uint8_t p) { return p==1?'*':p==2?'#':'3'; }
@@ -150,6 +154,7 @@ constexpr uint32_t WIFI_SETUP_HOLD_MS=10000, RECOVERY_MENU_HOLD_MS=5000, RECOVER
 int productionKeys=0;
 void openRecoveryMenu(){recoveryMenuActive=true;}
 void drawRecoveryCountdown(int){}
+void drawKeypadTestMode(){}
 void handleKeypadKey(char){++productionKeys;}
 void printKeypadPair(uint8_t){}
 void markKeypadNeedsCalibration(const char*){}
